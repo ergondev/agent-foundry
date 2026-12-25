@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Validate Agent Foundry JSON Schemas, fixtures, and generic public-repo hygiene."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA_PATH = ROOT / "schemas" / "message-delivery-v1.schema.json"
+FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "message-delivery-v1"
+VALID_DIR = FIXTURES_DIR / "valid"
+INVALID_DIR = FIXTURES_DIR / "invalid"
+EVENTS_VALID_DIR = FIXTURES_DIR / "events" / "valid"
+EVENTS_INVALID_DIR = FIXTURES_DIR / "events" / "invalid"
+
+SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
+DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
+UINT64_MAX = (1 << 64) - 1
+
+REQUIRED_ENVELOPE_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "clientMessageId",
+        "messageId",
+        "deliveryState",
+        "boundRunId",
+        "sequenceOrdinal",
+        "queuePosition",
+        "failureReason",
+        "updatedAt",
+    }
+)
+REQUIRED_EVENT_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "eventId",
+        "clientMessageId",
+        "messageId",
+        "fromState",
+        "toState",
+        "occurredAt",
+        "envelope",
+    }
+)
+DELIVERY_STATES = frozenset({"sending", "queued", "steering", "committed", "failed"})
+ALLOWED_TRANSITIONS: dict[str | None, frozenset[str]] = {
+    None: frozenset({"sending"}),
+    "sending": frozenset({"queued", "steering", "committed", "failed"}),
+    "queued": frozenset({"steering", "committed", "failed"}),
+    "steering": frozenset({"committed"}),
+    "failed": frozenset({"sending"}),
+    "committed": frozenset(),
+}
+
+RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z"
+)
+
+# Generic public-repository hygiene patterns only (no private host or org names).
+GENERIC_HYGIENE_PATTERNS = [
+    re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/"),
+    re.compile(r"\bt3-thread://"),
+    re.compile(r"^\s*Co-Authored-By:", re.IGNORECASE),
+    re.compile(r"https?://[A-Za-z0-9.-]+\.(?:internal|local)\b", re.IGNORECASE),
+]
+
+TEXT_EXTENSIONS = {
+    "",
+    ".md",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".py",
+    ".sh",
+    ".toml",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".go",
+    ".rs",
+    ".txt",
+    ".svg",
+}
+
+
+def is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and len(value) >= 1 and bool(value.strip())
+
+
+def is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_rfc3339(value: object) -> bool:
+    if not isinstance(value, str) or not RFC3339_RE.match(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def validate_envelope_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing MessageDeliveryEnvelopeV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["envelope must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = REQUIRED_ENVELOPE_FIELDS - keys
+    extra = keys - REQUIRED_ENVELOPE_FIELDS
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {SCHEMA_VERSION!r}")
+
+    if not is_non_empty_str(data["clientMessageId"]):
+        errors.append("clientMessageId must be a non-empty non-whitespace string")
+
+    if not is_rfc3339(data["updatedAt"]):
+        errors.append("updatedAt must be a valid RFC 3339 date-time string")
+
+    state = data["deliveryState"]
+    if not isinstance(state, str) or state not in DELIVERY_STATES:
+        errors.append(f"unknown deliveryState: {state!r}")
+        return errors
+
+    msg_id = data["messageId"]
+    bound_run_id = data["boundRunId"]
+    seq_ord = data["sequenceOrdinal"]
+    queue_pos = data["queuePosition"]
+    failure_reason = data["failureReason"]
+
+    if msg_id is not None and not is_non_empty_str(msg_id):
+        errors.append("messageId must be null or a non-empty non-whitespace string")
+    if bound_run_id is not None and not is_non_empty_str(bound_run_id):
+        errors.append("boundRunId must be null or a non-empty non-whitespace string")
+    if seq_ord is not None and not (is_strict_int(seq_ord) and 0 <= seq_ord <= UINT64_MAX):
+        errors.append("sequenceOrdinal must be null or a uint64 integer")
+    if queue_pos is not None and not (is_strict_int(queue_pos) and 1 <= queue_pos <= UINT64_MAX):
+        errors.append("queuePosition must be null or a uint64 integer >= 1")
+    if failure_reason is not None and not is_non_empty_str(failure_reason):
+        errors.append("failureReason must be null or a non-empty non-whitespace string")
+
+    if state == "sending":
+        for field in ("messageId", "boundRunId", "sequenceOrdinal", "queuePosition", "failureReason"):
+            if data[field] is not None:
+                errors.append(f"sending requires {field} to be null")
+    elif state == "queued":
+        if not is_non_empty_str(msg_id):
+            errors.append("queued requires non-empty messageId")
+        if bound_run_id is not None:
+            errors.append("queued requires boundRunId to be null")
+        if seq_ord is not None:
+            errors.append("queued requires sequenceOrdinal to be null")
+        if not (is_strict_int(queue_pos) and 1 <= queue_pos <= UINT64_MAX):
+            errors.append("queued requires queuePosition >= 1")
+        if failure_reason is not None:
+            errors.append("queued requires failureReason to be null")
+    elif state in ("steering", "committed"):
+        if not is_non_empty_str(msg_id):
+            errors.append(f"{state} requires non-empty messageId")
+        if not is_non_empty_str(bound_run_id):
+            errors.append(f"{state} requires non-empty boundRunId")
+        if not (is_strict_int(seq_ord) and 0 <= seq_ord <= UINT64_MAX):
+            errors.append(f"{state} requires uint64 sequenceOrdinal")
+        if queue_pos is not None:
+            errors.append(f"{state} requires queuePosition to be null")
+        if failure_reason is not None:
+            errors.append(f"{state} requires failureReason to be null")
+    elif state == "failed":
+        if bound_run_id is not None:
+            errors.append("failed requires boundRunId to be null")
+        if seq_ord is not None:
+            errors.append("failed requires sequenceOrdinal to be null")
+        if queue_pos is not None:
+            errors.append("failed requires queuePosition to be null")
+        if not is_non_empty_str(failure_reason):
+            errors.append("failed requires non-empty failureReason")
+
+    return errors
+
+
+def validate_event_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing DeliveryTransitionEventV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["event must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = REQUIRED_EVENT_FIELDS - keys
+    extra = keys - REQUIRED_EVENT_FIELDS
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {SCHEMA_VERSION!r}")
+    if not is_non_empty_str(data["eventId"]):
+        errors.append("eventId must be a non-empty non-whitespace string")
+    if not is_non_empty_str(data["clientMessageId"]):
+        errors.append("clientMessageId must be a non-empty non-whitespace string")
+    if data["messageId"] is not None and not is_non_empty_str(data["messageId"]):
+        errors.append("messageId must be null or a non-empty non-whitespace string")
+    if not is_rfc3339(data["occurredAt"]):
+        errors.append("occurredAt must be a valid RFC 3339 date-time string")
+
+    from_state = data["fromState"]
+    to_state = data["toState"]
+    if from_state is not None and (not isinstance(from_state, str) or from_state not in DELIVERY_STATES):
+        errors.append(f"unknown fromState: {from_state!r}")
+    if not isinstance(to_state, str) or to_state not in DELIVERY_STATES:
+        errors.append(f"unknown toState: {to_state!r}")
+
+    if not errors:
+        allowed_targets = ALLOWED_TRANSITIONS.get(from_state, frozenset())
+        if to_state not in allowed_targets:
+            errors.append(f"forbidden transition: {from_state!r} -> {to_state!r}")
+
+    envelope = data["envelope"]
+    env_errors = validate_envelope_stdlib(envelope)
+    if env_errors:
+        errors.extend(f"envelope: {e}" for e in env_errors)
+    elif isinstance(envelope, dict):
+        if envelope["deliveryState"] != to_state:
+            errors.append(
+                f"envelope.deliveryState ({envelope['deliveryState']!r}) != toState ({to_state!r})"
+            )
+        if envelope["clientMessageId"] != data["clientMessageId"]:
+            errors.append("envelope.clientMessageId != event.clientMessageId")
+        if envelope["messageId"] != data["messageId"]:
+            errors.append("envelope.messageId != event.messageId")
+
+    return errors
+
+
+def iter_repo_files() -> list[Path]:
+    """Return tracked repository files (falling back to rglob outside git)."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+        )
+        return [
+            ROOT / entry
+            for entry in proc.stdout.decode("utf-8", errors="replace").split("\0")
+            if entry
+        ]
+    except (OSError, subprocess.SubprocessError):
+        return sorted(p for p in ROOT.rglob("*") if p.is_file())
+
+
+def check_hygiene() -> list[str]:
+    """Scan tracked repo text files for generic personal paths, internal links, or AI attribution."""
+    errors: list[str] = []
+    self_path = Path(__file__).resolve()
+    for path in iter_repo_files():
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT)
+        if ".git" in rel.parts or ".claude" in rel.parts:
+            continue
+        if path.resolve() == self_path:
+            continue
+        if path.suffix.lower() not in TEXT_EXTENSIONS:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            for pattern in GENERIC_HYGIENE_PATTERNS:
+                if pattern.search(line):
+                    errors.append(f"hygiene violation in {rel}:{line_no}: matched {pattern.pattern!r}")
+    return errors
+
+
+def run_fixture_suite(
+    label: str,
+    valid_dir: Path,
+    invalid_dir: Path,
+    stdlib_fn,
+    js_validator,
+    min_invalid: int,
+    failures: list[str],
+) -> tuple[int, int]:
+    valid_files = sorted(valid_dir.glob("*.json"))
+    invalid_files = sorted(invalid_dir.glob("*.json"))
+    if not valid_files:
+        failures.append(f"{label}: no valid fixtures found in {valid_dir.relative_to(ROOT)}")
+    if len(invalid_files) < min_invalid:
+        failures.append(
+            f"{label}: expected at least {min_invalid} invalid fixtures, found {len(invalid_files)}"
+        )
+
+    for path in valid_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        case_failures: list[str] = []
+        stdlib_errors = stdlib_fn(payload)
+        if stdlib_errors:
+            case_failures.append(f"VALID {label} failed stdlib check ({path.name}): {stdlib_errors}")
+        if js_validator is not None:
+            js_errors = [e.message for e in js_validator.iter_errors(payload)]
+            if js_errors:
+                case_failures.append(f"VALID {label} failed jsonschema ({path.name}): {js_errors}")
+        if case_failures:
+            failures.extend(case_failures)
+            print(f"  [{label}:valid]   {path.name}: FAILED")
+        else:
+            print(f"  [{label}:valid]   {path.name}: OK")
+
+    for path in invalid_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        case_failures = []
+        stdlib_errors = stdlib_fn(payload)
+        if not stdlib_errors:
+            case_failures.append(f"INVALID {label} passed stdlib check ({path.name})")
+        if js_validator is not None:
+            js_errors = [e.message for e in js_validator.iter_errors(payload)]
+            if not js_errors:
+                case_failures.append(f"INVALID {label} passed jsonschema ({path.name})")
+        if case_failures:
+            failures.extend(case_failures)
+            print(f"  [{label}:invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [{label}:invalid] {path.name}: rejected as expected")
+
+    return len(valid_files), len(invalid_files)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate Agent Foundry schemas and fixtures.")
+    parser.add_argument(
+        "--require-jsonschema",
+        action="store_true",
+        help="Fail if the jsonschema package cannot be imported (recommended in CI).",
+    )
+    args = parser.parse_args()
+
+    failures: list[str] = []
+
+    if not SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {SCHEMA_PATH}")
+        return 1
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    if schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"schema $schema must be {DRAFT_2020_12}")
+    defs = schema.get("$defs", {})
+    for required_def in ("DeliveryState", "MessageDeliveryEnvelopeV1", "DeliveryTransitionEventV1"):
+        if required_def not in defs:
+            failures.append(f"schema missing $defs.{required_def}")
+
+    envelope_validator = None
+    event_validator = None
+    try:
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        Draft202012Validator.check_schema(schema)
+        format_checker = FormatChecker()
+        envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
+        event_schema = {
+            "$schema": DRAFT_2020_12,
+            "$ref": "#/$defs/DeliveryTransitionEventV1",
+            "$defs": defs,
+        }
+        Draft202012Validator.check_schema(event_schema)
+        event_validator = Draft202012Validator(event_schema, format_checker=format_checker)
+        js_version = importlib.metadata.version("jsonschema")
+        print(f"jsonschema {js_version} Draft 2020-12 check: OK")
+    except ImportError as exc:
+        if args.require_jsonschema:
+            print(f"ERROR: --require-jsonschema set, but jsonschema import failed: {exc}")
+            return 1
+        print("jsonschema not installed; running built-in stdlib validator")
+
+    env_valid, env_invalid = run_fixture_suite(
+        label="envelope",
+        valid_dir=VALID_DIR,
+        invalid_dir=INVALID_DIR,
+        stdlib_fn=validate_envelope_stdlib,
+        js_validator=envelope_validator,
+        min_invalid=5,
+        failures=failures,
+    )
+    evt_valid, evt_invalid = run_fixture_suite(
+        label="event",
+        valid_dir=EVENTS_VALID_DIR,
+        invalid_dir=EVENTS_INVALID_DIR,
+        stdlib_fn=validate_event_stdlib,
+        js_validator=event_validator,
+        min_invalid=3,
+        failures=failures,
+    )
+
+    hygiene_errors = check_hygiene()
+    if hygiene_errors:
+        failures.extend(hygiene_errors)
+    else:
+        print("public-repo hygiene check: OK")
+
+    if failures:
+        print("\nVALIDATION FAILED:")
+        for err in failures:
+            print(f"  - {err}")
+        return 1
+
+    print(
+        f"\nAll checks passed ({env_valid} valid / {env_invalid} invalid envelopes, "
+        f"{evt_valid} valid / {evt_invalid} invalid events)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

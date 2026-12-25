@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.message-delivery.v1",
+  "clientMessageId": "cmsg_01j9invalid0004",
+  "messageId": null,
+  "deliveryState": "sending",
+  "boundRunId": null,
+  "sequenceOrdinal": null,
+  "queuePosition": 1,
+  "failureReason": null,
+  "updatedAt": "2026-12-26T00:00:08Z"
+}
