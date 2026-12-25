@@ -1,0 +1,294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/message-delivery-v1.schema.json",
+  "title": "MessageDeliveryEnvelopeV1",
+  "description": "Canonical v1 wire envelope and transition event schema for user-message delivery states and race-free transcript ordering.",
+  "$ref": "#/$defs/MessageDeliveryEnvelopeV1",
+  "$defs": {
+    "DeliveryState": {
+      "type": "string",
+      "enum": [
+        "sending",
+        "queued",
+        "steering",
+        "committed",
+        "failed"
+      ]
+    },
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "Uint64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "QueuePosition": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "MessageDeliveryEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "clientMessageId",
+        "messageId",
+        "deliveryState",
+        "boundRunId",
+        "sequenceOrdinal",
+        "queuePosition",
+        "failureReason",
+        "updatedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.message-delivery.v1"
+        },
+        "clientMessageId": {
+          "$ref": "#/$defs/NonEmptyString",
+          "description": "Client-generated idempotency key."
+        },
+        "messageId": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ],
+          "description": "Server-assigned durable message ID. May be null only in sending or failed."
+        },
+        "deliveryState": {
+          "$ref": "#/$defs/DeliveryState"
+        },
+        "boundRunId": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ],
+          "description": "Run ID to which the message is bound. Non-null only in steering and committed."
+        },
+        "sequenceOrdinal": {
+          "anyOf": [
+            { "$ref": "#/$defs/Uint64" },
+            { "type": "null" }
+          ],
+          "description": "Monotonic uint64 transcript position. Non-null only in steering and committed."
+        },
+        "queuePosition": {
+          "anyOf": [
+            { "$ref": "#/$defs/QueuePosition" },
+            { "type": "null" }
+          ],
+          "description": "One-based FIFO queue position. Non-null only in queued."
+        },
+        "failureReason": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ],
+          "description": "Non-empty error reason. Non-null only in failed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 timestamp of the latest state update."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "deliveryState": { "const": "sending" } },
+            "required": ["deliveryState"]
+          },
+          "then": {
+            "properties": {
+              "messageId": { "type": "null" },
+              "boundRunId": { "type": "null" },
+              "sequenceOrdinal": { "type": "null" },
+              "queuePosition": { "type": "null" },
+              "failureReason": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "deliveryState": { "const": "queued" } },
+            "required": ["deliveryState"]
+          },
+          "then": {
+            "properties": {
+              "messageId": { "$ref": "#/$defs/NonEmptyString" },
+              "boundRunId": { "type": "null" },
+              "sequenceOrdinal": { "type": "null" },
+              "queuePosition": { "$ref": "#/$defs/QueuePosition" },
+              "failureReason": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "deliveryState": { "const": "steering" } },
+            "required": ["deliveryState"]
+          },
+          "then": {
+            "properties": {
+              "messageId": { "$ref": "#/$defs/NonEmptyString" },
+              "boundRunId": { "$ref": "#/$defs/NonEmptyString" },
+              "sequenceOrdinal": { "$ref": "#/$defs/Uint64" },
+              "queuePosition": { "type": "null" },
+              "failureReason": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "deliveryState": { "const": "committed" } },
+            "required": ["deliveryState"]
+          },
+          "then": {
+            "properties": {
+              "messageId": { "$ref": "#/$defs/NonEmptyString" },
+              "boundRunId": { "$ref": "#/$defs/NonEmptyString" },
+              "sequenceOrdinal": { "$ref": "#/$defs/Uint64" },
+              "queuePosition": { "type": "null" },
+              "failureReason": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "deliveryState": { "const": "failed" } },
+            "required": ["deliveryState"]
+          },
+          "then": {
+            "properties": {
+              "messageId": {
+                "anyOf": [
+                  { "$ref": "#/$defs/NonEmptyString" },
+                  { "type": "null" }
+                ]
+              },
+              "boundRunId": { "type": "null" },
+              "sequenceOrdinal": { "type": "null" },
+              "queuePosition": { "type": "null" },
+              "failureReason": { "$ref": "#/$defs/NonEmptyString" }
+            }
+          }
+        }
+      ]
+    },
+    "DeliveryTransitionEventV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "eventId",
+        "clientMessageId",
+        "messageId",
+        "fromState",
+        "toState",
+        "occurredAt",
+        "envelope"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.message-delivery.v1"
+        },
+        "eventId": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "clientMessageId": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "messageId": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "fromState": {
+          "anyOf": [
+            { "$ref": "#/$defs/DeliveryState" },
+            { "type": "null" }
+          ]
+        },
+        "toState": {
+          "$ref": "#/$defs/DeliveryState"
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "envelope": {
+          "$ref": "#/$defs/MessageDeliveryEnvelopeV1"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "fromState": { "type": "null" } },
+            "required": ["fromState"]
+          },
+          "then": {
+            "properties": { "toState": { "const": "sending" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "fromState": { "const": "sending" } },
+            "required": ["fromState"]
+          },
+          "then": {
+            "properties": {
+              "toState": {
+                "enum": ["queued", "steering", "committed", "failed"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "fromState": { "const": "queued" } },
+            "required": ["fromState"]
+          },
+          "then": {
+            "properties": {
+              "toState": {
+                "enum": ["steering", "committed", "failed"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "fromState": { "const": "steering" } },
+            "required": ["fromState"]
+          },
+          "then": {
+            "properties": {
+              "toState": { "const": "committed" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "fromState": { "const": "failed" } },
+            "required": ["fromState"]
+          },
+          "then": {
+            "properties": {
+              "toState": { "const": "sending" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "fromState": { "const": "committed" } },
+            "required": ["fromState"]
+          },
+          "then": false
+        }
+      ]
+    }
+  }
+}
