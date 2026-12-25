@@ -17,7 +17,8 @@
     },
     "NonEmptyString": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "\\S"
     },
     "Uint64": {
       "type": "integer",
@@ -26,7 +27,8 @@
     },
     "QueuePosition": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 18446744073709551615
     },
     "MessageDeliveryEnvelopeV1": {
       "type": "object",
@@ -287,6 +289,76 @@
             "required": ["fromState"]
           },
           "then": false
+        },
+        {
+          "if": {
+            "properties": { "toState": { "const": "sending" } },
+            "required": ["toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": { "deliveryState": { "const": "sending" } },
+                "required": ["deliveryState"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "toState": { "const": "queued" } },
+            "required": ["toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": { "deliveryState": { "const": "queued" } },
+                "required": ["deliveryState"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "toState": { "const": "steering" } },
+            "required": ["toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": { "deliveryState": { "const": "steering" } },
+                "required": ["deliveryState"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "toState": { "const": "committed" } },
+            "required": ["toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": { "deliveryState": { "const": "committed" } },
+                "required": ["deliveryState"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "toState": { "const": "failed" } },
+            "required": ["toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": { "deliveryState": { "const": "failed" } },
+                "required": ["deliveryState"]
+              }
+            }
+          }
         }
       ]
     }

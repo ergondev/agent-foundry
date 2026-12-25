@@ -29,12 +29,12 @@ A user message MUST occupy exactly one of the five canonical states below.
 
 ### 2.1 Field Rules
 
-- `clientMessageId`: Client idempotency key. Non-empty string. Servers MUST deduplicate retries that share the same `clientMessageId` within the same thread scope.
-- `messageId`: Durable server-assigned identifier. MUST be `null` in `sending`. MUST be a non-empty string in `queued`, `steering`, and `committed`. May be a non-empty string or `null` in `failed` depending on whether failure occurred before or after server persistence.
-- `boundRunId`: Identifier of the run that owns the message. MUST be a non-empty string only in `steering` and `committed`. MUST be `null` in all other states.
+- `clientMessageId`: Client idempotency key. Non-empty string containing at least one non-whitespace character (`\S`). Servers MUST deduplicate retries that share the same `clientMessageId` within the same thread scope.
+- `messageId`: Durable server-assigned identifier. MUST be `null` in `sending`. MUST be a non-empty string (`\S`) in `queued`, `steering`, and `committed`. May be a non-empty string or `null` in `failed` depending on whether failure occurred before or after server persistence.
+- `boundRunId`: Identifier of the run that owns the message. MUST be a non-empty string (`\S`) only in `steering` and `committed`. MUST be `null` in all other states.
 - `sequenceOrdinal`: Zero-based monotonic `uint64` integer (`0` to `18446744073709551615`). MUST be present only in `steering` and `committed`. MUST be `null` in all other states.
-- `queuePosition`: One-based integer (`>= 1`) indicating FIFO position in the thread queue lane. MUST be present only in `queued`. MUST be `null` in all other states.
-- `failureReason`: Human-readable non-empty error summary. MUST be present only in `failed`. MUST be `null` in all other states.
+- `queuePosition`: One-based `uint64` integer (`1` to `18446744073709551615`) indicating FIFO position in the thread queue lane. MUST be present only in `queued`. MUST be `null` in all other states.
+- `failureReason`: Human-readable non-empty error summary (`\S`). MUST be present only in `failed`. MUST be `null` in all other states.
 - `updatedAt`: RFC 3339 date-time string with timezone designator.
 
 ## 3. Allowed Transitions
@@ -122,10 +122,10 @@ Emitted when a message moves between delivery states.
 
 Invariants for `DeliveryTransitionEventV1`:
 
-- `fromState` -> `toState` MUST match Section 3.
-- `envelope.deliveryState` MUST equal `toState`.
-- `envelope.clientMessageId` MUST equal `clientMessageId`.
-- `envelope.messageId` MUST equal `messageId`.
+- `fromState` -> `toState` MUST match Section 3 (enforced by JSON Schema).
+- `envelope.deliveryState` MUST equal `toState` (enforced by JSON Schema).
+- `envelope.clientMessageId` MUST equal `clientMessageId`. Because JSON Schema cannot compare sibling fields, consumers MUST verify this equality in application code before applying the event.
+- `envelope.messageId` MUST equal `messageId`. Because JSON Schema cannot compare sibling fields, consumers MUST verify this equality in application code before applying the event.
 
 ## 5. Race-Free Ordering Invariants
 
