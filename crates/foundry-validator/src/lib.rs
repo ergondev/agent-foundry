@@ -27,8 +27,12 @@ pub const COMPATIBILITY_SCHEMA_VERSION: &str = "agent-foundry.compatibility.v1";
 pub const COMPATIBILITY_REPOSITORY: &str = "ergondev/agent-foundry";
 
 /// Required contract keys in `compatibility.json`.
-pub const REQUIRED_CONTRACTS: &[&str] =
-    &["message-delivery-v1", "stop-hook-v1", "compatibility-v1"];
+pub const REQUIRED_CONTRACTS: &[&str] = &[
+    "message-delivery-v1",
+    "stop-hook-v1",
+    "agent-dots-v1",
+    "compatibility-v1",
+];
 
 /// Required ecosystem peer keys in `compatibility.json`.
 pub const REQUIRED_PEERS: &[&str] = &[

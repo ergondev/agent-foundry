@@ -16,6 +16,12 @@
       "schemaPath": "schemas/stop-hook-v1.schema.json",
       "specPath": "specs/stop-hook-v1.md"
     },
+    "agent-dots-v1": {
+      "schemaVersion": "agent-foundry.agent-dots.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/agent-dots-v1.schema.json",
+      "specPath": "specs/agent-dots-v1.md"
+    },
     "compatibility-v1": {
       "schemaVersion": "agent-foundry.compatibility.v1",
       "version": "1.0.0",
@@ -71,6 +77,7 @@
       "repository": "ergondev/agent-dots",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": [
+        "agent-dots-v1",
         "compatibility-v1"
       ]
     },

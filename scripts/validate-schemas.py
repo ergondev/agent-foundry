@@ -30,11 +30,18 @@ STOP_DEC_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "invalid"
 COMPAT_SCHEMA_PATH = ROOT / "schemas" / "compatibility-v1.schema.json"
 COMPAT_MANIFEST_PATH = ROOT / "compatibility.json"
 
+AGENT_DOTS_SCHEMA_PATH = ROOT / "schemas" / "agent-dots-v1.schema.json"
+AGENT_DOTS_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "agent-dots-v1"
+AGENT_DOTS_VALID_DIR = AGENT_DOTS_FIXTURES_DIR / "valid"
+AGENT_DOTS_INVALID_DIR = AGENT_DOTS_FIXTURES_DIR / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 COMPAT_REPOSITORY = "ergondev/agent-foundry"
-EXPECTED_COMPAT_CONTRACTS = frozenset({"message-delivery-v1", "stop-hook-v1", "compatibility-v1"})
+EXPECTED_COMPAT_CONTRACTS = frozenset(
+    {"message-delivery-v1", "stop-hook-v1", "agent-dots-v1", "compatibility-v1"}
+)
 EXPECTED_COMPAT_PEERS = frozenset(
     {
         "agent-toolset",
@@ -52,6 +59,32 @@ SEMVER_RE = re.compile(
     r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
     r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z"
 )
+AGENT_DOTS_SCHEMA_VERSION = 1
+AGENT_DOTS_ALLOWED_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "id",
+        "extends",
+        "selectors",
+        "meta",
+        "settings",
+        "instructions",
+        "permissions",
+        "plugins",
+        "plugin_bundles",
+        "skills",
+        "hooks",
+        "mcp_servers",
+        "dotfiles",
+        "package_hooks",
+        "overlays",
+        "source",
+        "field_spans",
+    }
+)
+AGENT_DOTS_TRUST_ZONES = frozenset({"host-trusted", "pod-writable", "repo-tracked"})
+AGENT_DOTS_SECRET_URI_RE = re.compile(r"^secret://[^/\s]+/[^\s]+\Z")
+AGENT_DOTS_REL_PATH_RE = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))\S.*\Z")
 DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
 UINT64_MAX = (1 << 64) - 1
 
@@ -558,6 +591,88 @@ def validate_compatibility_stdlib(data: object) -> list[str]:
     return errors
 
 
+def validate_agent_dots_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing core agent-dots v1 node manifest invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["agent-dots node manifest must be a JSON object"]
+
+    keys = set(data.keys())
+    extra = keys - AGENT_DOTS_ALLOWED_TOP_KEYS
+    if extra:
+        errors.append(f"unexpected top-level fields: {sorted(extra)}")
+    if not is_strict_int(data.get("schema_version")) or data.get("schema_version") != AGENT_DOTS_SCHEMA_VERSION:
+        errors.append(f"schema_version must equal {AGENT_DOTS_SCHEMA_VERSION}")
+    if not is_non_empty_str(data.get("id")):
+        errors.append("id must be a non-empty non-whitespace string")
+
+    meta = data.get("meta")
+    if meta is not None:
+        if not isinstance(meta, dict):
+            errors.append("meta must be an object")
+        else:
+            tz = meta.get("trust_zone")
+            if tz is not None and tz not in AGENT_DOTS_TRUST_ZONES:
+                errors.append(f"meta.trust_zone invalid: {tz!r}")
+
+    settings = data.get("settings")
+    if isinstance(settings, dict):
+        for k, entry in settings.items():
+            if not isinstance(entry, dict):
+                errors.append(f"settings.{k} must be an object")
+                continue
+            if entry.get("tombstone") is True:
+                continue
+            val = entry.get("value")
+            if isinstance(val, str) and val.startswith("secret://") and not AGENT_DOTS_SECRET_URI_RE.match(val):
+                errors.append(f"settings.{k}.value has malformed secret:// URI")
+
+    instructions = data.get("instructions")
+    if isinstance(instructions, list):
+        for idx, section in enumerate(instructions):
+            if not isinstance(section, dict):
+                errors.append(f"instructions[{idx}] must be an object")
+                continue
+            if not is_non_empty_str(section.get("id")):
+                errors.append(f"instructions[{idx}].id must be non-empty")
+            has_content = isinstance(section.get("content"), str)
+            has_file = isinstance(section.get("content_file"), str)
+            if section.get("tombstone") is True and (has_content or has_file):
+                errors.append(f"instructions[{idx}] tombstone cannot include content or content_file")
+            if has_content and has_file:
+                errors.append(f"instructions[{idx}] cannot include both content and content_file")
+            if has_file and not AGENT_DOTS_REL_PATH_RE.match(section["content_file"]):
+                errors.append(f"instructions[{idx}].content_file must be a safe relative path")
+
+    dotfiles = data.get("dotfiles")
+    if isinstance(dotfiles, dict):
+        for name, entry in dotfiles.items():
+            if not isinstance(entry, dict):
+                errors.append(f"dotfiles.{name} must be an object")
+                continue
+            if entry.get("tombstone") is True:
+                continue
+            has_content = isinstance(entry.get("content"), str)
+            has_src = isinstance(entry.get("source_path"), str)
+            if has_content == has_src:
+                errors.append(f"dotfiles.{name} must specify exactly one of content or source_path")
+            if has_src and not AGENT_DOTS_REL_PATH_RE.match(entry["source_path"]):
+                errors.append(f"dotfiles.{name}.source_path must be a safe relative path")
+
+    for bundle_field in ("plugin_bundles", "skills"):
+        bundles = data.get(bundle_field)
+        if isinstance(bundles, list):
+            for idx, bundle in enumerate(bundles):
+                if not isinstance(bundle, dict):
+                    errors.append(f"{bundle_field}[{idx}] must be an object")
+                    continue
+                src_dir = bundle.get("source_dir")
+                if not isinstance(src_dir, str) or not AGENT_DOTS_REL_PATH_RE.match(src_dir):
+                    errors.append(f"{bundle_field}[{idx}].source_dir must be a safe relative path")
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -679,6 +794,9 @@ def main() -> int:
     if not COMPAT_MANIFEST_PATH.is_file():
         print(f"ERROR: manifest not found: {COMPAT_MANIFEST_PATH}")
         return 1
+    if not AGENT_DOTS_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {AGENT_DOTS_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -704,17 +822,27 @@ def main() -> int:
         if required_def not in compat_defs:
             failures.append(f"compatibility schema missing $defs.{required_def}")
 
+    agent_dots_schema = json.loads(AGENT_DOTS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if agent_dots_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"agent-dots schema $schema must be {DRAFT_2020_12}")
+    agent_dots_defs = agent_dots_schema.get("$defs", {})
+    for required_def in ("RawNode", "TrustZone", "Priority", "RawMeta", "Tombstone"):
+        if required_def not in agent_dots_defs:
+            failures.append(f"agent-dots schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
     stop_dec_validator = None
     compat_validator = None
+    agent_dots_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
         Draft202012Validator.check_schema(schema)
         Draft202012Validator.check_schema(stop_schema)
         Draft202012Validator.check_schema(compat_schema)
+        Draft202012Validator.check_schema(agent_dots_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -735,6 +863,7 @@ def main() -> int:
         stop_dec_validator = Draft202012Validator(stop_dec_schema, format_checker=format_checker)
 
         compat_validator = Draft202012Validator(compat_schema, format_checker=format_checker)
+        agent_dots_validator = Draft202012Validator(agent_dots_schema, format_checker=format_checker)
 
         js_version = importlib.metadata.version("jsonschema")
         print(f"jsonschema {js_version} Draft 2020-12 check: OK")
@@ -778,6 +907,15 @@ def main() -> int:
         stdlib_fn=validate_stop_hook_decision_stdlib,
         js_validator=stop_dec_validator,
         min_invalid=4,
+        failures=failures,
+    )
+    ad_valid, ad_invalid = run_fixture_suite(
+        label="agent-dots",
+        valid_dir=AGENT_DOTS_VALID_DIR,
+        invalid_dir=AGENT_DOTS_INVALID_DIR,
+        stdlib_fn=validate_agent_dots_stdlib,
+        js_validator=agent_dots_validator,
+        min_invalid=5,
         failures=failures,
     )
 
@@ -829,6 +967,7 @@ def main() -> int:
         f"{evt_valid} valid / {evt_invalid} invalid events, "
         f"{stop_req_valid} valid / {stop_req_invalid} invalid stop requests, "
         f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions, "
+        f"{ad_valid} valid / {ad_invalid} invalid agent-dots manifests, "
         f"compatibility.json OK)."
     )
     return 0
