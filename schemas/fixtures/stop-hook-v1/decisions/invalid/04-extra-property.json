@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "decision": "allow",
+  "gateId": null,
+  "reason": null,
+  "severity": "enforce",
+  "extra": "not-allowed"
+}

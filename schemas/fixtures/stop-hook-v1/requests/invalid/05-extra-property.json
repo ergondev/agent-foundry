@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "opencode",
+  "sessionId": "sess-bad-5",
+  "threadId": "thr-1",
+  "runId": "run-1",
+  "role": "worker",
+  "delegated": false,
+  "pinnedSkills": [],
+  "stopHookAttempt": 0,
+  "maxStopHookAttempts": 1,
+  "stopHookActive": false,
+  "assistantOutput": "Extra field must be rejected.",
+  "toolCallsInTurn": [],
+  "transcriptPath": null,
+  "pendingQuestionIds": [],
+  "unexpectedField": true
+}

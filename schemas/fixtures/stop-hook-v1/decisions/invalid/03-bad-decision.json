@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "decision": "continue",
+  "gateId": "openui-enforcement",
+  "reason": "Provider-specific continue must not appear in canonical StopHookDecisionV1.",
+  "severity": "enforce"
+}

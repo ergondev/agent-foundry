@@ -5,11 +5,14 @@ Agent Foundry repository under `ergondev`.
 ## Specifications (`specs/`)
 
 - [`specs/message-delivery-v1.md`](specs/message-delivery-v1.md): Canonical User-Message Delivery States and Race-Free Transcript Ordering (`agent-foundry.message-delivery.v1`), aligned 1:1 with `ergondev/agent-surfaces`.
+- [`specs/stop-hook-v1.md`](specs/stop-hook-v1.md): Standardised Turn-End Stop Hooks (`agent-foundry.stop-hook.v1`) for runtime-agnostic mechanical turn-end gates.
 
 ## Schemas (`schemas/`)
 
 - [`schemas/message-delivery-v1.schema.json`](schemas/message-delivery-v1.schema.json): JSON Schema Draft 2020-12 contract for `MessageDeliveryEnvelopeV1`, `DeliveryState`, and `DeliveryTransitionEventV1`.
 - [`schemas/fixtures/message-delivery-v1/`](schemas/fixtures/message-delivery-v1/): Valid and invalid test fixtures covering all delivery states and field invariants.
+- [`schemas/stop-hook-v1.schema.json`](schemas/stop-hook-v1.schema.json): JSON Schema Draft 2020-12 contract for `StopHookRequestV1`, `ToolCallSummaryV1`, and `StopHookDecisionV1`.
+- [`schemas/fixtures/stop-hook-v1/`](schemas/fixtures/stop-hook-v1/): Valid and invalid test fixtures covering request and decision invariants.
 
 ## Validation
 

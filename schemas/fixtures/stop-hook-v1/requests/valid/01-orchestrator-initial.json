@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "claude-code",
+  "sessionId": "sess-001",
+  "threadId": "thr-orch-001",
+  "runId": "run-042",
+  "role": "orchestrator",
+  "delegated": false,
+  "pinnedSkills": [
+    "orchestrator",
+    "openui"
+  ],
+  "stopHookAttempt": 0,
+  "maxStopHookAttempts": 1,
+  "stopHookActive": false,
+  "assistantOutput": "Status summary rendered.",
+  "toolCallsInTurn": [
+    {
+      "toolName": "html_preview",
+      "status": "ok",
+      "callId": "call-1"
+    },
+    {
+      "toolName": "html_render",
+      "status": "ok",
+      "callId": "call-2"
+    }
+  ],
+  "transcriptPath": null,
+  "pendingQuestionIds": []
+}
