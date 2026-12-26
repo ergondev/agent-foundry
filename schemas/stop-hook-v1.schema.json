@@ -15,7 +15,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[^,]*\\S[^,]*$"
+      "pattern": "^[^,]*[^,\\s][^,]*$"
     },
     "NonEmptyString256": {
       "type": "string",
@@ -255,7 +255,7 @@
             {
               "type": "string",
               "minLength": 1,
-              "maxLength": 16384,
+              "maxLength": 8192,
               "pattern": "\\S"
             }
           ]
@@ -307,7 +307,7 @@
               "reason": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 16384,
+                "maxLength": 8192,
                 "pattern": "\\S"
               }
             }

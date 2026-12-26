@@ -437,8 +437,8 @@ def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
     elif decision == "block":
         if not is_non_empty_str(gate_id) or len(gate_id) > 128:
             errors.append("block requires non-empty gateId <= 128 chars")
-        if not is_non_empty_str(reason) or len(reason) > 16384:
-            errors.append("block requires non-empty reason <= 16384 chars")
+        if not is_non_empty_str(reason) or len(reason) > 8192:
+            errors.append("block requires non-empty reason <= 8192 chars")
 
     return errors
 

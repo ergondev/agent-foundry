@@ -71,6 +71,7 @@ To prevent oversized agent output or high tool-call counts from producing an inv
 1. `assistantOutput`: If longer than `262144` characters, keep the final `262144` characters (tail truncation) and set `truncated.assistantOutput = true`.
 2. `toolCallsInTurn`: If longer than `2048` items, keep the most recent `2048` tool calls in chronological order and set `truncated.toolCallsInTurn = true`.
 3. `pendingQuestionIds`: If longer than `128` items, keep the first `128` items and set `truncated.pendingQuestionIds = true`.
+4. **Serialised byte budget (`<= 2 MiB`):** After steps 1–3, producers MUST measure the final serialised UTF-8 JSON byte length (accounting for UTF-8 multi-byte characters and JSON escaping). If the serialised payload still exceeds `2,097,152` bytes, producers MUST iteratively drop the oldest `toolCallsInTurn` entries (setting `truncated.toolCallsInTurn = true`) and then trim the head of `assistantOutput` (setting `truncated.assistantOutput = true`) until the serialised payload fits within `2,097,152` bytes.
 
 Evaluators MUST still evaluate truncated requests normally rather than failing open.
 
@@ -85,7 +86,7 @@ Returned by the hook command on `stdout` (raw stdout payload MUST be capped at `
 | `schemaVersion` | string | Yes | MUST equal `"agent-foundry.stop-hook.v1"`. |
 | `decision` | string | Yes | `"allow"` or `"block"`. |
 | `gateId` | string or `null` | Yes | MUST be `null` when `decision == "allow"`. MUST be a non-empty gate identifier (`\S`, max 128 chars) when `decision == "block"`. |
-| `reason` | string or `null` | Yes | MUST be `null` when `decision == "allow"`. MUST be a non-empty actionable remediation prompt (`\S`, max 16384 chars) when `decision == "block"`. MUST be static or template-generated remediation text and MUST NOT echo raw untrusted assistant output or secrets. |
+| `reason` | string or `null` | Yes | MUST be `null` when `decision == "allow"`. MUST be a non-empty actionable remediation prompt (`\S`, max 8192 chars) when `decision == "block"`. MUST be static or template-generated remediation text and MUST NOT echo raw untrusted assistant output or secrets. |
 | `severity` | string | Yes | `"enforce"` or `"warn"`. When `decision == "allow"`, `severity` MUST be `"enforce"`. When `decision == "block"` and `severity == "warn"`, the runtime logs telemetry and allows turn end without re-prompting. |
 
 ## 5. Provider Flavour Mapping
@@ -95,7 +96,7 @@ Runtimes that cannot speak canonical `StopHookDecisionV1` natively use a thin fl
 | Flavour / Runtime | Canonical `allow` | Canonical `block` (`severity: "warn"`) | Canonical `block` (`severity: "enforce"`) |
 | --- | --- | --- | --- |
 | Canonical (`stop-hook-v1`) | exit `0`, `decision: "allow"` | exit `0`, `decision: "block", severity: "warn"` (runtime allows turn end) | exit `0`, `decision: "block", severity: "enforce"` |
-| `claude` / `codex` | exit `0`, empty stdout or `{"decision": "allow"}` | exit `0`, empty stdout or `{"decision": "allow"}` (telemetry logged) | exit `0`, `{"decision": "block", "reason": "<reason>"}` |
+| `claude` / `codex` | exit `0`, empty stdout | exit `0`, empty stdout (telemetry logged) | exit `0`, `{"decision": "block", "reason": "<reason>"}` |
 | `agy-stop` (Antigravity) | exit `0`, empty stdout | exit `0`, empty stdout (telemetry logged) | exit `0`, `{"decision": "continue", "reason": "<reason>"}` |
 | `exit2` (generic shell) | exit `0` | exit `0` (telemetry logged) | exit `2`, `<reason>` on `stderr` |
 
@@ -116,7 +117,7 @@ Multi-gate evaluators run gates in deterministic order:
 3. `openui-enforcement`
 4. Custom declarative policy gates in configured order
 
-**Short-circuit rule:** Only a blocking gate with `severity: "enforce"` short-circuits evaluation and returns `decision: "block", severity: "enforce"`. Gates configured with `severity: "warn"` MUST record telemetry and continue evaluating all remaining gates so a warning never hides an enforced gate.
+**Short-circuit rule:** Only a blocking gate with `severity: "enforce"` short-circuits evaluation and returns `decision: "block", severity: "enforce"`. Gates configured with `severity: "warn"` MUST record telemetry and continue evaluating all remaining gates so a warning never hides an enforced gate. If all `enforce` gates pass after one or more `warn` gates fire, a multi-gate evaluator returns `decision: "allow", severity: "enforce"` (with warning telemetry emitted out-of-band), whereas a single-gate evaluator MAY return `decision: "block", severity: "warn"`; in both cases the runtime allows turn end.
 
 ### 6.3 Timeout and Hook-Level `failClosed` Semantics
 
@@ -124,7 +125,7 @@ Each hook registration in the runtime launcher configures:
 - `timeoutSeconds`: wall-clock timeout per invocation (default `5`).
 - `failClosed`: boolean configured **per hook registration** (default `false`).
 
-On hook timeout, crash, invalid JSON, or stdout exceeding `64 KiB`:
+On hook timeout, unexpected non-zero exit (other than intentional exit `2` under `exit2`), process crash, oversized stdin (`> 2,097,152` bytes), invalid JSON, valid JSON that fails `StopHookDecisionV1` schema validation, or stdout exceeding `64 KiB` (`65,536` bytes):
 - If `failClosed` is `false` (default): the runtime emits a structured warning and fails open (`allow`).
 - If `failClosed` is `true` AND `stopHookAttempt < maxStopHookAttempts`: the runtime synthesises a canonical blocking decision with `gateId: "stop-hook-runtime-error"`, `severity: "enforce"`, and a fixed safe `reason` (`"Stop hook verification failed due to a hook runtime error; verify outputs before ending the turn."`) without echoing raw `stderr`.
 - **Loop bound precedence:** When `stopHookAttempt >= maxStopHookAttempts`, the mandatory loop bound ALWAYS wins over `failClosed: true` and the runtime MUST allow turn end so a permanently broken hook cannot loop forever.
