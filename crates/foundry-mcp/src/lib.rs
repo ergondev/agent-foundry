@@ -1,5 +1,7 @@
 //! In-process JSON-RPC 2.0 handler for the `foundry-mcp` stdio server.
 
+use std::io::{self, BufRead, Write};
+
 use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
@@ -9,9 +11,85 @@ use foundry_stop_hook::{
     validate_request,
 };
 use foundry_validator::{
-    CompatibilityManifestV1, check_peer_compatibility, validate_compatibility,
+    CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility, validate_compatibility,
 };
 use serde_json::{Value, json};
+
+/// Maximum bytes allowed for a single JSON-RPC line on stdio (2 MiB).
+pub const MAX_LINE_BYTES: usize = MAX_INPUT_BYTES;
+
+/// Result of reading one bounded newline-delimited frame from stdio.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineRead {
+    /// Complete UTF-8 line (with trailing `\r\n` or `\n` stripped).
+    Line(String),
+    /// Line exceeded the configured byte limit; remainder through `\n` was discarded.
+    TooLarge,
+    /// Line contained invalid UTF-8 bytes.
+    InvalidUtf8,
+    /// Clean end-of-file with no remaining bytes.
+    Eof,
+}
+
+/// Reads one newline-delimited line from `reader` without ever buffering more
+/// than `max_bytes`. If a line exceeds `max_bytes`, the remaining bytes up to
+/// the next `\n` (or EOF) are discarded in fixed-size buffer chunks.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut discarding = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(LineRead::Eof);
+            }
+            if discarding {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        }
+        saw_any = true;
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if !discarding {
+                let slice = &available[..nl_pos];
+                if buf.len().saturating_add(slice.len()) > max_bytes {
+                    discarding = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(slice);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if discarding {
+                return Ok(LineRead::TooLarge);
+            }
+            break;
+        } else {
+            let chunk_len = available.len();
+            if !discarding {
+                if buf.len().saturating_add(chunk_len) > max_bytes {
+                    discarding = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(chunk_len);
+        }
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(LineRead::Line(s)),
+        Err(_) => Ok(LineRead::InvalidUtf8),
+    }
+}
 
 /// Embedded copy of the repository's canonical `compatibility.json`.
 pub const DEFAULT_COMPATIBILITY_JSON: &str = include_str!("../../../compatibility.json");
@@ -45,8 +123,55 @@ impl FoundryMcpServer {
         Self { manifest }
     }
 
+    /// Serves newline-delimited JSON-RPC 2.0 messages over bounded stdio streams.
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        loop {
+            match read_bounded_line(reader, MAX_LINE_BYTES)? {
+                LineRead::Eof => break,
+                LineRead::TooLarge => {
+                    let err = json_rpc_error(
+                        Value::Null,
+                        -32600,
+                        &format!("request exceeds maximum allowed size of {MAX_LINE_BYTES} bytes"),
+                    );
+                    writeln!(writer, "{err}")?;
+                    writer.flush()?;
+                }
+                LineRead::InvalidUtf8 => {
+                    let err = json_rpc_error(Value::Null, -32700, "parse error: invalid UTF-8");
+                    writeln!(writer, "{err}")?;
+                    writer.flush()?;
+                }
+                LineRead::Line(line) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(reply) = self.handle_line(&line) {
+                        writeln!(writer, "{reply}")?;
+                        writer.flush()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Handles a single raw JSON-RPC 2.0 line. Returns `None` for notifications.
     pub fn handle_line(&self, line: &str) -> Option<String> {
+        if line.len() > MAX_LINE_BYTES {
+            return Some(
+                json_rpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("request exceeds maximum allowed size of {MAX_LINE_BYTES} bytes"),
+                )
+                .to_string(),
+            );
+        }
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
@@ -68,7 +193,26 @@ impl FoundryMcpServer {
             ));
         };
 
-        let id = obj.get("id").cloned();
+        let id = match obj.get("id") {
+            None => None,
+            Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+            Some(_) => {
+                return Some(json_rpc_error(
+                    Value::Null,
+                    -32600,
+                    "id must be a string, number, or null",
+                ));
+            }
+        };
+
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(json_rpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "jsonrpc must equal '2.0'",
+            ));
+        }
+
         let method = match obj.get("method").and_then(Value::as_str) {
             Some(m) => m,
             None => {
@@ -108,13 +252,19 @@ impl FoundryMcpServer {
     }
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
+        let Some(params_obj) = params.as_object() else {
+            return json_rpc_error(id, -32602, "tools/call params must be an object");
+        };
+        let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
             return json_rpc_error(id, -32602, "tools/call requires string parameter 'name'");
         };
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = match params_obj.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return json_rpc_error(id, -32602, "tools/call 'arguments' must be an object");
+            }
+        };
 
         let outcome = match name {
             "foundry_validate_delivery" => call_validate_delivery(&args),
@@ -141,8 +291,8 @@ impl FoundryMcpServer {
     }
 
     fn call_compatibility(&self, args: &Value) -> Result<(bool, Value), String> {
-        let peer = args.get("peer").and_then(Value::as_str);
-        let version = args.get("version").and_then(Value::as_str);
+        let peer = optional_str_arg(args, "peer")?;
+        let version = optional_str_arg(args, "version")?;
 
         match (peer, version) {
             (None, None) => Ok((
@@ -171,14 +321,19 @@ impl FoundryMcpServer {
     }
 }
 
+fn optional_str_arg<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match args.get(field) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("argument '{field}' must be a string")),
+    }
+}
+
 fn call_validate_delivery(args: &Value) -> Result<(bool, Value), String> {
     let payload = args
         .get("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("envelope");
+    let kind = optional_str_arg(args, "kind")?.unwrap_or("envelope");
 
     match kind {
         "envelope" => {
@@ -219,10 +374,7 @@ fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
     let payload = args
         .get("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("request");
+    let kind = optional_str_arg(args, "kind")?.unwrap_or("request");
 
     match kind {
         "request" => {
@@ -249,7 +401,7 @@ fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
                     )),
                     Ok(()) => {
                         let mut body = json!({ "valid": true, "kind": "decision" });
-                        if let Some(flavour_str) = args.get("flavour").and_then(Value::as_str) {
+                        if let Some(flavour_str) = optional_str_arg(args, "flavour")? {
                             let flavour: ProviderFlavour = flavour_str.parse()?;
                             let rendered =
                                 format_for_flavour(&dec, flavour).map_err(|e| e.to_string())?;

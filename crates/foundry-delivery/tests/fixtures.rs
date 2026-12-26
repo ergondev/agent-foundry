@@ -247,3 +247,45 @@ fn coordinator_monotonic_ordinals_under_concurrency() {
         assert_eq!(env.sequence_ordinal, Some(idx as u64));
     }
 }
+
+#[test]
+fn strict_deserialization_rejects_missing_required_nullables_and_arrays() {
+    // Missing the five nullable fields required in MessageDeliveryEnvelopeV1.
+    let incomplete_env = r#"{
+        "schemaVersion": "agent-foundry.message-delivery.v1",
+        "clientMessageId": "c1",
+        "deliveryState": "sending",
+        "updatedAt": "2026-12-26T00:00:00Z"
+    }"#;
+    assert!(serde_json::from_str::<MessageDeliveryEnvelopeV1>(incomplete_env).is_err());
+
+    // Array instead of object.
+    let array_env = r#"["agent-foundry.message-delivery.v1","c1",null,"sending",null,null,null,null,"2026-12-26T00:00:00Z"]"#;
+    assert!(serde_json::from_str::<MessageDeliveryEnvelopeV1>(array_env).is_err());
+
+    // Event missing `fromState` and `messageId`.
+    let incomplete_evt = r#"{
+        "schemaVersion": "agent-foundry.message-delivery.v1",
+        "eventId": "evt_1",
+        "clientMessageId": "c1",
+        "toState": "sending",
+        "occurredAt": "2026-12-26T00:00:00Z",
+        "envelope": {
+            "schemaVersion": "agent-foundry.message-delivery.v1",
+            "clientMessageId": "c1",
+            "messageId": null,
+            "deliveryState": "sending",
+            "boundRunId": null,
+            "sequenceOrdinal": null,
+            "queuePosition": null,
+            "failureReason": null,
+            "updatedAt": "2026-12-26T00:00:00Z"
+        }
+    }"#;
+    assert!(serde_json::from_str::<DeliveryTransitionEventV1>(incomplete_evt).is_err());
+
+    // complete_run rejects invalid RFC 3339 timestamps.
+    let coord = ThreadDeliveryCoordinator::new("thr_ts");
+    coord.begin_run("run_1").expect("begin");
+    assert!(coord.complete_run("run_1", "not-a-timestamp").is_err());
+}

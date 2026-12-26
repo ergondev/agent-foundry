@@ -222,3 +222,63 @@ fn flavour_formatting_maps_warn_to_native_allow() {
     assert_eq!(canon.exit_code, 0);
     assert!(canon.stdout.contains("\"severity\":\"warn\""));
 }
+
+#[test]
+fn strict_deserialization_rejects_missing_required_nullables_arrays_and_null_optionals() {
+    // Missing `gateId` and `reason` on allow decision.
+    let missing_decision = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "decision": "allow",
+        "severity": "enforce"
+    }"#;
+    assert!(serde_json::from_str::<StopHookDecisionV1>(missing_decision).is_err());
+
+    // Array instead of object.
+    let array_decision = r#"["agent-foundry.stop-hook.v1","allow",null,null,"enforce"]"#;
+    assert!(serde_json::from_str::<StopHookDecisionV1>(array_decision).is_err());
+
+    // Missing `transcriptPath` on request.
+    let missing_transcript = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "event": "stop",
+        "runtime": "claude-code",
+        "sessionId": "s",
+        "threadId": "t",
+        "runId": "r",
+        "role": "orchestrator",
+        "delegated": false,
+        "pinnedSkills": [],
+        "stopHookAttempt": 0,
+        "maxStopHookAttempts": 1,
+        "stopHookActive": false,
+        "assistantOutput": "",
+        "toolCallsInTurn": [],
+        "pendingQuestionIds": []
+    }"#;
+    assert!(serde_json::from_str::<StopHookRequestV1>(missing_transcript).is_err());
+
+    // Explicit `callId: null` and `truncated: null` are forbidden by schema.
+    let null_call_id = r#"{"toolName":"x","status":"ok","callId":null}"#;
+    assert!(serde_json::from_str::<ToolCallSummaryV1>(null_call_id).is_err());
+
+    let null_truncated = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "event": "stop",
+        "runtime": "claude-code",
+        "sessionId": "s",
+        "threadId": "t",
+        "runId": "r",
+        "role": "orchestrator",
+        "delegated": false,
+        "pinnedSkills": [],
+        "stopHookAttempt": 0,
+        "maxStopHookAttempts": 1,
+        "stopHookActive": false,
+        "assistantOutput": "",
+        "toolCallsInTurn": [],
+        "transcriptPath": null,
+        "pendingQuestionIds": [],
+        "truncated": null
+    }"#;
+    assert!(serde_json::from_str::<StopHookRequestV1>(null_truncated).is_err());
+}

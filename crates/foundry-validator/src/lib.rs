@@ -2,9 +2,10 @@
 //! `compatibility.json`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
@@ -14,8 +15,14 @@ use foundry_stop_hook::{
     StopHookDecisionV1, StopHookRequestV1, validate_decision, validate_request,
 };
 use semver::{Version, VersionReq};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Maximum validation errors collected before truncating further error accumulation.
+const MAX_VIOLATIONS: usize = 64;
+/// Maximum characters of an untrusted value echoed into a validation error message.
+const MAX_ERR_VALUE_CHARS: usize = 64;
 
 /// Maximum bytes read from any input file or stdin stream (2 MiB).
 pub const MAX_INPUT_BYTES: usize = 2_097_152;
@@ -74,8 +81,8 @@ impl std::str::FromStr for ContractKind {
 }
 
 /// Entry describing a single contract inside `compatibility.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContractEntryV1 {
     pub schema_version: String,
     pub version: String,
@@ -83,18 +90,149 @@ pub struct ContractEntryV1 {
     pub spec_path: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for ContractEntryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ContractVisitor;
+
+        impl<'de> Visitor<'de> for ContractVisitor {
+            type Value = ContractEntryV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ContractEntryV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut version: Option<String> = None;
+                let mut schema_path: Option<String> = None;
+                let mut spec_path: Option<Option<String>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "schemaPath" => {
+                            if schema_path.is_some() {
+                                return Err(de::Error::duplicate_field("schemaPath"));
+                            }
+                            schema_path = Some(map.next_value()?);
+                        }
+                        "specPath" => {
+                            if spec_path.is_some() {
+                                return Err(de::Error::duplicate_field("specPath"));
+                            }
+                            spec_path = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in contract entry"));
+                        }
+                    }
+                }
+
+                Ok(ContractEntryV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    schema_path: schema_path
+                        .ok_or_else(|| de::Error::missing_field("schemaPath"))?,
+                    spec_path: spec_path.ok_or_else(|| de::Error::missing_field("specPath"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ContractVisitor)
+    }
+}
+
 /// Entry describing a sibling Agent Foundry peer repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerEntryV1 {
     pub repository: String,
     pub version_range: String,
     pub contracts: Vec<String>,
 }
 
+impl<'de> Deserialize<'de> for PeerEntryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PeerVisitor;
+
+        impl<'de> Visitor<'de> for PeerVisitor {
+            type Value = PeerEntryV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a PeerEntryV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut repository: Option<String> = None;
+                let mut version_range: Option<String> = None;
+                let mut contracts: Option<Vec<String>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "repository" => {
+                            if repository.is_some() {
+                                return Err(de::Error::duplicate_field("repository"));
+                            }
+                            repository = Some(map.next_value()?);
+                        }
+                        "versionRange" => {
+                            if version_range.is_some() {
+                                return Err(de::Error::duplicate_field("versionRange"));
+                            }
+                            version_range = Some(map.next_value()?);
+                        }
+                        "contracts" => {
+                            if contracts.is_some() {
+                                return Err(de::Error::duplicate_field("contracts"));
+                            }
+                            contracts = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in peer entry"));
+                        }
+                    }
+                }
+
+                Ok(PeerEntryV1 {
+                    repository: repository.ok_or_else(|| de::Error::missing_field("repository"))?,
+                    version_range: version_range
+                        .ok_or_else(|| de::Error::missing_field("versionRange"))?,
+                    contracts: contracts.ok_or_else(|| de::Error::missing_field("contracts"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PeerVisitor)
+    }
+}
+
 /// Parsed `compatibility.json` manifest (`agent-foundry.compatibility.v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompatibilityManifestV1 {
     pub schema_version: String,
     pub repository: String,
@@ -102,6 +240,94 @@ pub struct CompatibilityManifestV1 {
     pub next_version: String,
     pub contracts: BTreeMap<String, ContractEntryV1>,
     pub peers: BTreeMap<String, PeerEntryV1>,
+}
+
+impl<'de> Deserialize<'de> for CompatibilityManifestV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = CompatibilityManifestV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a CompatibilityManifestV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut repository: Option<String> = None;
+                let mut version: Option<String> = None;
+                let mut next_version: Option<String> = None;
+                let mut contracts: Option<BTreeMap<String, ContractEntryV1>> = None;
+                let mut peers: Option<BTreeMap<String, PeerEntryV1>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "repository" => {
+                            if repository.is_some() {
+                                return Err(de::Error::duplicate_field("repository"));
+                            }
+                            repository = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "nextVersion" => {
+                            if next_version.is_some() {
+                                return Err(de::Error::duplicate_field("nextVersion"));
+                            }
+                            next_version = Some(map.next_value()?);
+                        }
+                        "contracts" => {
+                            if contracts.is_some() {
+                                return Err(de::Error::duplicate_field("contracts"));
+                            }
+                            contracts = Some(map.next_value()?);
+                        }
+                        "peers" => {
+                            if peers.is_some() {
+                                return Err(de::Error::duplicate_field("peers"));
+                            }
+                            peers = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom(
+                                "unexpected field in compatibility manifest",
+                            ));
+                        }
+                    }
+                }
+
+                Ok(CompatibilityManifestV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    repository: repository.ok_or_else(|| de::Error::missing_field("repository"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    next_version: next_version
+                        .ok_or_else(|| de::Error::missing_field("nextVersion"))?,
+                    contracts: contracts.ok_or_else(|| de::Error::missing_field("contracts"))?,
+                    peers: peers.ok_or_else(|| de::Error::missing_field("peers"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ManifestVisitor)
+    }
 }
 
 /// Errors produced during bounded reading, parsing, or validation.
@@ -158,97 +384,198 @@ fn is_non_empty(value: &str) -> bool {
     !value.is_empty() && value.chars().any(|c| !c.is_whitespace())
 }
 
+fn short_label(value: &str) -> String {
+    let mut out: String = value.chars().take(MAX_ERR_VALUE_CHARS).collect();
+    if value.chars().count() > MAX_ERR_VALUE_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+fn push_violation(v: &mut Vec<String>, msg: String) {
+    if v.len() < MAX_VIOLATIONS {
+        v.push(msg);
+    }
+}
+
+/// Returns `true` when `rel` is a safe repository-relative path with only normal
+/// path components (no leading `/`, no `..`, no `.`, no backslashes, no NUL).
+pub fn is_safe_relative_path(rel: &str) -> bool {
+    if !is_non_empty(rel) || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn file_exists_within_root(canonical_root: &Path, rel: &str) -> bool {
+    let joined = canonical_root.join(rel);
+    match fs::canonicalize(&joined) {
+        Ok(canon) => canon.starts_with(canonical_root) && canon.is_file(),
+        Err(_) => false,
+    }
+}
+
 /// Validates a parsed [`CompatibilityManifestV1`]. If `repo_root` is provided,
-/// also verifies that every declared `schemaPath` and non-null `specPath` exists.
+/// also verifies that every declared `schemaPath` and non-null `specPath` exists
+/// inside `repo_root` without escaping via traversal or symlinks.
 pub fn validate_compatibility(
     manifest: &CompatibilityManifestV1,
     repo_root: Option<&Path>,
 ) -> Result<(), ValidatorError> {
     let mut v = Vec::new();
+    let canonical_root = match repo_root {
+        Some(root) => match fs::canonicalize(root) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                push_violation(
+                    &mut v,
+                    "repo_root does not exist or cannot be canonicalized".to_string(),
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     if manifest.schema_version != COMPATIBILITY_SCHEMA_VERSION {
-        v.push(format!(
-            "schemaVersion must equal '{COMPATIBILITY_SCHEMA_VERSION}'"
-        ));
+        push_violation(
+            &mut v,
+            format!("schemaVersion must equal '{COMPATIBILITY_SCHEMA_VERSION}'"),
+        );
     }
     if manifest.repository != COMPATIBILITY_REPOSITORY {
-        v.push(format!(
-            "repository must equal '{COMPATIBILITY_REPOSITORY}'"
-        ));
+        push_violation(
+            &mut v,
+            format!("repository must equal '{COMPATIBILITY_REPOSITORY}'"),
+        );
     }
     if Version::parse(&manifest.version).is_err() {
-        v.push(format!(
-            "version is not valid SemVer: '{}'",
-            manifest.version
-        ));
+        push_violation(
+            &mut v,
+            format!(
+                "version is not valid SemVer: '{}'",
+                short_label(&manifest.version)
+            ),
+        );
     }
     if Version::parse(&manifest.next_version).is_err() {
-        v.push(format!(
-            "nextVersion is not valid SemVer: '{}'",
-            manifest.next_version
-        ));
+        push_violation(
+            &mut v,
+            format!(
+                "nextVersion is not valid SemVer: '{}'",
+                short_label(&manifest.next_version)
+            ),
+        );
     }
 
     for &required in REQUIRED_CONTRACTS {
         if !manifest.contracts.contains_key(required) {
-            v.push(format!("contracts missing required entry '{required}'"));
+            push_violation(
+                &mut v,
+                format!("contracts missing required entry '{required}'"),
+            );
         }
     }
     for (name, entry) in &manifest.contracts {
+        if v.len() >= MAX_VIOLATIONS {
+            break;
+        }
+        let cname = short_label(name);
         if !is_non_empty(&entry.schema_version) {
-            v.push(format!("contracts.{name}.schemaVersion must be non-empty"));
+            push_violation(
+                &mut v,
+                format!("contracts.{cname}.schemaVersion must be non-empty"),
+            );
         }
         if Version::parse(&entry.version).is_err() {
-            v.push(format!(
-                "contracts.{name}.version is not valid SemVer: '{}'",
-                entry.version
-            ));
+            push_violation(
+                &mut v,
+                format!(
+                    "contracts.{cname}.version is not valid SemVer: '{}'",
+                    short_label(&entry.version)
+                ),
+            );
         }
-        if !is_non_empty(&entry.schema_path) {
-            v.push(format!("contracts.{name}.schemaPath must be non-empty"));
-        } else if let Some(root) = repo_root
-            && !root.join(&entry.schema_path).is_file()
+        if !is_safe_relative_path(&entry.schema_path) {
+            push_violation(
+                &mut v,
+                format!("contracts.{cname}.schemaPath must be a safe relative path"),
+            );
+        } else if let Some(root) = canonical_root.as_deref()
+            && !file_exists_within_root(root, &entry.schema_path)
         {
-            v.push(format!(
-                "contracts.{name}.schemaPath does not exist: '{}'",
-                entry.schema_path
-            ));
+            push_violation(
+                &mut v,
+                format!(
+                    "contracts.{cname}.schemaPath does not exist within repo root: '{}'",
+                    short_label(&entry.schema_path)
+                ),
+            );
         }
         if let Some(spec_path) = &entry.spec_path {
-            if !is_non_empty(spec_path) {
-                v.push(format!(
-                    "contracts.{name}.specPath must be null or non-empty"
-                ));
-            } else if let Some(root) = repo_root
-                && !root.join(spec_path).is_file()
+            if !is_safe_relative_path(spec_path) {
+                push_violation(
+                    &mut v,
+                    format!("contracts.{cname}.specPath must be null or a safe relative path"),
+                );
+            } else if let Some(root) = canonical_root.as_deref()
+                && !file_exists_within_root(root, spec_path)
             {
-                v.push(format!(
-                    "contracts.{name}.specPath does not exist: '{spec_path}'"
-                ));
+                push_violation(
+                    &mut v,
+                    format!(
+                        "contracts.{cname}.specPath does not exist within repo root: '{}'",
+                        short_label(spec_path)
+                    ),
+                );
             }
         }
     }
 
     for &required in REQUIRED_PEERS {
         if !manifest.peers.contains_key(required) {
-            v.push(format!("peers missing required entry '{required}'"));
+            push_violation(&mut v, format!("peers missing required entry '{required}'"));
         }
     }
     for (name, entry) in &manifest.peers {
+        if v.len() >= MAX_VIOLATIONS {
+            break;
+        }
+        let pname = short_label(name);
         if !is_non_empty(&entry.repository) {
-            v.push(format!("peers.{name}.repository must be non-empty"));
+            push_violation(
+                &mut v,
+                format!("peers.{pname}.repository must be non-empty"),
+            );
         }
         if VersionReq::parse(&entry.version_range).is_err() {
-            v.push(format!(
-                "peers.{name}.versionRange is not valid SemVer range: '{}'",
-                entry.version_range
-            ));
+            push_violation(
+                &mut v,
+                format!(
+                    "peers.{pname}.versionRange is not valid SemVer range: '{}'",
+                    short_label(&entry.version_range)
+                ),
+            );
         }
         for (idx, contract) in entry.contracts.iter().enumerate() {
+            if v.len() >= MAX_VIOLATIONS {
+                break;
+            }
             if !manifest.contracts.contains_key(contract) {
-                v.push(format!(
-                    "peers.{name}.contracts[{idx}] references unknown contract '{contract}'"
-                ));
+                push_violation(
+                    &mut v,
+                    format!(
+                        "peers.{pname}.contracts[{idx}] references unknown contract '{}'",
+                        short_label(contract)
+                    ),
+                );
             }
         }
     }

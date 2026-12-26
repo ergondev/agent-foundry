@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -63,8 +64,8 @@ pub const fn is_transition_allowed(from: Option<DeliveryState>, to: DeliveryStat
 }
 
 /// Canonical v1 snapshot of a single user message's delivery state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MessageDeliveryEnvelopeV1 {
     pub schema_version: String,
     pub client_message_id: String,
@@ -77,9 +78,124 @@ pub struct MessageDeliveryEnvelopeV1 {
     pub updated_at: String,
 }
 
+impl<'de> Deserialize<'de> for MessageDeliveryEnvelopeV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = MessageDeliveryEnvelopeV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a MessageDeliveryEnvelopeV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut client_message_id: Option<String> = None;
+                let mut message_id: Option<Option<String>> = None;
+                let mut delivery_state: Option<DeliveryState> = None;
+                let mut bound_run_id: Option<Option<String>> = None;
+                let mut sequence_ordinal: Option<Option<u64>> = None;
+                let mut queue_position: Option<Option<u64>> = None;
+                let mut failure_reason: Option<Option<String>> = None;
+                let mut updated_at: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "clientMessageId" => {
+                            if client_message_id.is_some() {
+                                return Err(de::Error::duplicate_field("clientMessageId"));
+                            }
+                            client_message_id = Some(map.next_value()?);
+                        }
+                        "messageId" => {
+                            if message_id.is_some() {
+                                return Err(de::Error::duplicate_field("messageId"));
+                            }
+                            message_id = Some(map.next_value()?);
+                        }
+                        "deliveryState" => {
+                            if delivery_state.is_some() {
+                                return Err(de::Error::duplicate_field("deliveryState"));
+                            }
+                            delivery_state = Some(map.next_value()?);
+                        }
+                        "boundRunId" => {
+                            if bound_run_id.is_some() {
+                                return Err(de::Error::duplicate_field("boundRunId"));
+                            }
+                            bound_run_id = Some(map.next_value()?);
+                        }
+                        "sequenceOrdinal" => {
+                            if sequence_ordinal.is_some() {
+                                return Err(de::Error::duplicate_field("sequenceOrdinal"));
+                            }
+                            sequence_ordinal = Some(map.next_value()?);
+                        }
+                        "queuePosition" => {
+                            if queue_position.is_some() {
+                                return Err(de::Error::duplicate_field("queuePosition"));
+                            }
+                            queue_position = Some(map.next_value()?);
+                        }
+                        "failureReason" => {
+                            if failure_reason.is_some() {
+                                return Err(de::Error::duplicate_field("failureReason"));
+                            }
+                            failure_reason = Some(map.next_value()?);
+                        }
+                        "updatedAt" => {
+                            if updated_at.is_some() {
+                                return Err(de::Error::duplicate_field("updatedAt"));
+                            }
+                            updated_at = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in envelope"));
+                        }
+                    }
+                }
+
+                Ok(MessageDeliveryEnvelopeV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    client_message_id: client_message_id
+                        .ok_or_else(|| de::Error::missing_field("clientMessageId"))?,
+                    message_id: message_id.ok_or_else(|| de::Error::missing_field("messageId"))?,
+                    delivery_state: delivery_state
+                        .ok_or_else(|| de::Error::missing_field("deliveryState"))?,
+                    bound_run_id: bound_run_id
+                        .ok_or_else(|| de::Error::missing_field("boundRunId"))?,
+                    sequence_ordinal: sequence_ordinal
+                        .ok_or_else(|| de::Error::missing_field("sequenceOrdinal"))?,
+                    queue_position: queue_position
+                        .ok_or_else(|| de::Error::missing_field("queuePosition"))?,
+                    failure_reason: failure_reason
+                        .ok_or_else(|| de::Error::missing_field("failureReason"))?,
+                    updated_at: updated_at.ok_or_else(|| de::Error::missing_field("updatedAt"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
 /// Canonical v1 event emitted when a message transitions between delivery states.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeliveryTransitionEventV1 {
     pub schema_version: String,
     pub event_id: String,
@@ -89,6 +205,109 @@ pub struct DeliveryTransitionEventV1 {
     pub to_state: DeliveryState,
     pub occurred_at: String,
     pub envelope: MessageDeliveryEnvelopeV1,
+}
+
+impl<'de> Deserialize<'de> for DeliveryTransitionEventV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = DeliveryTransitionEventV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a DeliveryTransitionEventV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut event_id: Option<String> = None;
+                let mut client_message_id: Option<String> = None;
+                let mut message_id: Option<Option<String>> = None;
+                let mut from_state: Option<Option<DeliveryState>> = None;
+                let mut to_state: Option<DeliveryState> = None;
+                let mut occurred_at: Option<String> = None;
+                let mut envelope: Option<MessageDeliveryEnvelopeV1> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "eventId" => {
+                            if event_id.is_some() {
+                                return Err(de::Error::duplicate_field("eventId"));
+                            }
+                            event_id = Some(map.next_value()?);
+                        }
+                        "clientMessageId" => {
+                            if client_message_id.is_some() {
+                                return Err(de::Error::duplicate_field("clientMessageId"));
+                            }
+                            client_message_id = Some(map.next_value()?);
+                        }
+                        "messageId" => {
+                            if message_id.is_some() {
+                                return Err(de::Error::duplicate_field("messageId"));
+                            }
+                            message_id = Some(map.next_value()?);
+                        }
+                        "fromState" => {
+                            if from_state.is_some() {
+                                return Err(de::Error::duplicate_field("fromState"));
+                            }
+                            from_state = Some(map.next_value()?);
+                        }
+                        "toState" => {
+                            if to_state.is_some() {
+                                return Err(de::Error::duplicate_field("toState"));
+                            }
+                            to_state = Some(map.next_value()?);
+                        }
+                        "occurredAt" => {
+                            if occurred_at.is_some() {
+                                return Err(de::Error::duplicate_field("occurredAt"));
+                            }
+                            occurred_at = Some(map.next_value()?);
+                        }
+                        "envelope" => {
+                            if envelope.is_some() {
+                                return Err(de::Error::duplicate_field("envelope"));
+                            }
+                            envelope = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in transition event"));
+                        }
+                    }
+                }
+
+                Ok(DeliveryTransitionEventV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    event_id: event_id.ok_or_else(|| de::Error::missing_field("eventId"))?,
+                    client_message_id: client_message_id
+                        .ok_or_else(|| de::Error::missing_field("clientMessageId"))?,
+                    message_id: message_id.ok_or_else(|| de::Error::missing_field("messageId"))?,
+                    from_state: from_state.ok_or_else(|| de::Error::missing_field("fromState"))?,
+                    to_state: to_state.ok_or_else(|| de::Error::missing_field("toState"))?,
+                    occurred_at: occurred_at
+                        .ok_or_else(|| de::Error::missing_field("occurredAt"))?,
+                    envelope: envelope.ok_or_else(|| de::Error::missing_field("envelope"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
 }
 
 /// Validation failure collecting all invariant violations discovered.
@@ -531,6 +750,11 @@ impl ThreadDeliveryCoordinator {
         now_rfc3339: impl Into<String>,
     ) -> Result<Vec<DeliveryTransitionEventV1>, CoordinatorError> {
         let now = now_rfc3339.into();
+        if !is_valid_rfc3339(&now) {
+            return Err(CoordinatorError::InvalidArgument(
+                "updated_at must be valid RFC 3339".to_string(),
+            ));
+        }
         let mut st = self
             .state
             .lock()
@@ -560,7 +784,9 @@ impl ThreadDeliveryCoordinator {
 
         let mut events = Vec::with_capacity(to_commit.len());
         for (_, cmsg_id) in to_commit {
-            let env = st.messages.get_mut(&cmsg_id).expect("message exists");
+            let Some(env) = st.messages.get_mut(&cmsg_id) else {
+                continue;
+            };
             env.delivery_state = DeliveryState::Committed;
             env.updated_at = now.clone();
             let snapshot = env.clone();

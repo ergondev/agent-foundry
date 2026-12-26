@@ -138,3 +138,78 @@ fn compatibility_tool_returns_manifest_and_checks_peer_range() {
     );
     assert_eq!(bad_peer["result"]["isError"], true);
 }
+
+#[test]
+fn stdio_rejects_oversized_and_invalid_utf8_lines_and_recovers() {
+    use std::io::Cursor;
+
+    let server = FoundryMcpServer::new();
+    let mut input = Vec::new();
+    // Line 1: oversized (> MAX_LINE_BYTES)
+    input.extend(std::iter::repeat_n(b'x', foundry_mcp::MAX_LINE_BYTES + 128));
+    input.push(b'\n');
+    // Line 2: invalid UTF-8
+    input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    // Line 3: valid ping request after recovery
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#);
+    input.push(b'\n');
+
+    let mut reader = Cursor::new(input);
+    let mut output = Vec::new();
+    server
+        .serve_stdio(&mut reader, &mut output)
+        .expect("serve_stdio should handle errors gracefully");
+
+    let text = String::from_utf8(output).expect("valid utf8 output");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json response"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], -32600);
+    assert_eq!(lines[1]["error"]["code"], -32700);
+    assert_eq!(lines[2]["id"], 99);
+    assert_eq!(lines[2]["result"], json!({}));
+}
+
+#[test]
+fn rejects_incomplete_decision_and_non_string_tool_args() {
+    let server = FoundryMcpServer::new();
+
+    // Missing required `gateId` and `reason` must fail validation.
+    let res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_stop_hook",
+                "arguments": {
+                    "kind": "decision",
+                    "payload": {
+                        "schemaVersion": "agent-foundry.stop-hook.v1",
+                        "decision": "allow",
+                        "severity": "enforce"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(res["result"]["isError"], true);
+
+    // Non-string `kind` must return JSON-RPC -32602 instead of silently defaulting.
+    let bad_kind = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_delivery",
+                "arguments": { "kind": 123, "payload": {} }
+            }
+        }),
+    );
+    assert_eq!(bad_kind["error"]["code"], -32602);
+}

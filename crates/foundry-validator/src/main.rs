@@ -17,7 +17,10 @@ fn run() -> Result<(), String> {
             let kind: ContractKind = kind_str.parse()?;
             let bytes = read_path_or_stdin(path).map_err(|e| e.to_string())?;
             let repo_root = if path != "-" && kind == ContractKind::Compatibility {
-                Path::new(path).parent()
+                match Path::new(path).parent() {
+                    Some(p) if !p.as_os_str().is_empty() => Some(p),
+                    _ => Some(Path::new(".")),
+                }
             } else {
                 None
             };

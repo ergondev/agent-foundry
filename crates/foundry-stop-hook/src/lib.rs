@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -48,9 +49,12 @@ pub enum ToolCallStatus {
     Denied,
 }
 
+/// Maximum violations collected before stopping further error accumulation.
+const MAX_VIOLATIONS: usize = 64;
+
 /// Structured summary of a single tool call executed in the current turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolCallSummaryV1 {
     pub tool_name: String,
     pub status: ToolCallStatus,
@@ -58,18 +62,142 @@ pub struct ToolCallSummaryV1 {
     pub call_id: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for ToolCallSummaryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ToolCallVisitor;
+
+        impl<'de> Visitor<'de> for ToolCallVisitor {
+            type Value = ToolCallSummaryV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ToolCallSummaryV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut tool_name: Option<String> = None;
+                let mut status: Option<ToolCallStatus> = None;
+                let mut call_id: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "toolName" => {
+                            if tool_name.is_some() {
+                                return Err(de::Error::duplicate_field("toolName"));
+                            }
+                            tool_name = Some(map.next_value()?);
+                        }
+                        "status" => {
+                            if status.is_some() {
+                                return Err(de::Error::duplicate_field("status"));
+                            }
+                            status = Some(map.next_value()?);
+                        }
+                        "callId" => {
+                            if call_id.is_some() {
+                                return Err(de::Error::duplicate_field("callId"));
+                            }
+                            // Non-nullable optional string per schema.
+                            call_id = Some(map.next_value::<String>()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in toolCallSummary"));
+                        }
+                    }
+                }
+
+                Ok(ToolCallSummaryV1 {
+                    tool_name: tool_name.ok_or_else(|| de::Error::missing_field("toolName"))?,
+                    status: status.ok_or_else(|| de::Error::missing_field("status"))?,
+                    call_id,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ToolCallVisitor)
+    }
+}
+
 /// Flags recording whether deterministic truncation modified request fields.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TruncationFlagsV1 {
     pub assistant_output: bool,
     pub tool_calls_in_turn: bool,
     pub pending_question_ids: bool,
 }
 
+impl<'de> Deserialize<'de> for TruncationFlagsV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TruncationVisitor;
+
+        impl<'de> Visitor<'de> for TruncationVisitor {
+            type Value = TruncationFlagsV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a TruncationFlagsV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut assistant_output: Option<bool> = None;
+                let mut tool_calls_in_turn: Option<bool> = None;
+                let mut pending_question_ids: Option<bool> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "assistantOutput" => {
+                            if assistant_output.is_some() {
+                                return Err(de::Error::duplicate_field("assistantOutput"));
+                            }
+                            assistant_output = Some(map.next_value()?);
+                        }
+                        "toolCallsInTurn" => {
+                            if tool_calls_in_turn.is_some() {
+                                return Err(de::Error::duplicate_field("toolCallsInTurn"));
+                            }
+                            tool_calls_in_turn = Some(map.next_value()?);
+                        }
+                        "pendingQuestionIds" => {
+                            if pending_question_ids.is_some() {
+                                return Err(de::Error::duplicate_field("pendingQuestionIds"));
+                            }
+                            pending_question_ids = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in truncated"));
+                        }
+                    }
+                }
+
+                Ok(TruncationFlagsV1 {
+                    assistant_output: assistant_output
+                        .ok_or_else(|| de::Error::missing_field("assistantOutput"))?,
+                    tool_calls_in_turn: tool_calls_in_turn
+                        .ok_or_else(|| de::Error::missing_field("toolCallsInTurn"))?,
+                    pending_question_ids: pending_question_ids
+                        .ok_or_else(|| de::Error::missing_field("pendingQuestionIds"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(TruncationVisitor)
+    }
+}
+
 /// Canonical turn-end stop hook request payload (`StopHookRequestV1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopHookRequestV1 {
     pub schema_version: String,
     pub event: String,
@@ -91,6 +219,188 @@ pub struct StopHookRequestV1 {
     pub truncated: Option<TruncationFlagsV1>,
 }
 
+impl<'de> Deserialize<'de> for StopHookRequestV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = StopHookRequestV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a StopHookRequestV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut event: Option<String> = None;
+                let mut runtime: Option<RuntimeKind> = None;
+                let mut session_id: Option<String> = None;
+                let mut thread_id: Option<String> = None;
+                let mut run_id: Option<String> = None;
+                let mut role: Option<String> = None;
+                let mut delegated: Option<bool> = None;
+                let mut pinned_skills: Option<Vec<String>> = None;
+                let mut stop_hook_attempt: Option<u32> = None;
+                let mut max_stop_hook_attempts: Option<u32> = None;
+                let mut stop_hook_active: Option<bool> = None;
+                let mut assistant_output: Option<String> = None;
+                let mut tool_calls_in_turn: Option<Vec<ToolCallSummaryV1>> = None;
+                let mut transcript_path: Option<Option<String>> = None;
+                let mut pending_question_ids: Option<Vec<String>> = None;
+                let mut truncated: Option<TruncationFlagsV1> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "event" => {
+                            if event.is_some() {
+                                return Err(de::Error::duplicate_field("event"));
+                            }
+                            event = Some(map.next_value()?);
+                        }
+                        "runtime" => {
+                            if runtime.is_some() {
+                                return Err(de::Error::duplicate_field("runtime"));
+                            }
+                            runtime = Some(map.next_value()?);
+                        }
+                        "sessionId" => {
+                            if session_id.is_some() {
+                                return Err(de::Error::duplicate_field("sessionId"));
+                            }
+                            session_id = Some(map.next_value()?);
+                        }
+                        "threadId" => {
+                            if thread_id.is_some() {
+                                return Err(de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id = Some(map.next_value()?);
+                        }
+                        "runId" => {
+                            if run_id.is_some() {
+                                return Err(de::Error::duplicate_field("runId"));
+                            }
+                            run_id = Some(map.next_value()?);
+                        }
+                        "role" => {
+                            if role.is_some() {
+                                return Err(de::Error::duplicate_field("role"));
+                            }
+                            role = Some(map.next_value()?);
+                        }
+                        "delegated" => {
+                            if delegated.is_some() {
+                                return Err(de::Error::duplicate_field("delegated"));
+                            }
+                            delegated = Some(map.next_value()?);
+                        }
+                        "pinnedSkills" => {
+                            if pinned_skills.is_some() {
+                                return Err(de::Error::duplicate_field("pinnedSkills"));
+                            }
+                            pinned_skills = Some(map.next_value()?);
+                        }
+                        "stopHookAttempt" => {
+                            if stop_hook_attempt.is_some() {
+                                return Err(de::Error::duplicate_field("stopHookAttempt"));
+                            }
+                            stop_hook_attempt = Some(map.next_value()?);
+                        }
+                        "maxStopHookAttempts" => {
+                            if max_stop_hook_attempts.is_some() {
+                                return Err(de::Error::duplicate_field("maxStopHookAttempts"));
+                            }
+                            max_stop_hook_attempts = Some(map.next_value()?);
+                        }
+                        "stopHookActive" => {
+                            if stop_hook_active.is_some() {
+                                return Err(de::Error::duplicate_field("stopHookActive"));
+                            }
+                            stop_hook_active = Some(map.next_value()?);
+                        }
+                        "assistantOutput" => {
+                            if assistant_output.is_some() {
+                                return Err(de::Error::duplicate_field("assistantOutput"));
+                            }
+                            assistant_output = Some(map.next_value()?);
+                        }
+                        "toolCallsInTurn" => {
+                            if tool_calls_in_turn.is_some() {
+                                return Err(de::Error::duplicate_field("toolCallsInTurn"));
+                            }
+                            tool_calls_in_turn = Some(map.next_value()?);
+                        }
+                        "transcriptPath" => {
+                            if transcript_path.is_some() {
+                                return Err(de::Error::duplicate_field("transcriptPath"));
+                            }
+                            transcript_path = Some(map.next_value()?);
+                        }
+                        "pendingQuestionIds" => {
+                            if pending_question_ids.is_some() {
+                                return Err(de::Error::duplicate_field("pendingQuestionIds"));
+                            }
+                            pending_question_ids = Some(map.next_value()?);
+                        }
+                        "truncated" => {
+                            if truncated.is_some() {
+                                return Err(de::Error::duplicate_field("truncated"));
+                            }
+                            // Non-nullable optional object per schema.
+                            truncated = Some(map.next_value::<TruncationFlagsV1>()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in stopHookRequest"));
+                        }
+                    }
+                }
+
+                Ok(StopHookRequestV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    event: event.ok_or_else(|| de::Error::missing_field("event"))?,
+                    runtime: runtime.ok_or_else(|| de::Error::missing_field("runtime"))?,
+                    session_id: session_id.ok_or_else(|| de::Error::missing_field("sessionId"))?,
+                    thread_id: thread_id.ok_or_else(|| de::Error::missing_field("threadId"))?,
+                    run_id: run_id.ok_or_else(|| de::Error::missing_field("runId"))?,
+                    role: role.ok_or_else(|| de::Error::missing_field("role"))?,
+                    delegated: delegated.ok_or_else(|| de::Error::missing_field("delegated"))?,
+                    pinned_skills: pinned_skills
+                        .ok_or_else(|| de::Error::missing_field("pinnedSkills"))?,
+                    stop_hook_attempt: stop_hook_attempt
+                        .ok_or_else(|| de::Error::missing_field("stopHookAttempt"))?,
+                    max_stop_hook_attempts: max_stop_hook_attempts
+                        .ok_or_else(|| de::Error::missing_field("maxStopHookAttempts"))?,
+                    stop_hook_active: stop_hook_active
+                        .ok_or_else(|| de::Error::missing_field("stopHookActive"))?,
+                    assistant_output: assistant_output
+                        .ok_or_else(|| de::Error::missing_field("assistantOutput"))?,
+                    tool_calls_in_turn: tool_calls_in_turn
+                        .ok_or_else(|| de::Error::missing_field("toolCallsInTurn"))?,
+                    transcript_path: transcript_path
+                        .ok_or_else(|| de::Error::missing_field("transcriptPath"))?,
+                    pending_question_ids: pending_question_ids
+                        .ok_or_else(|| de::Error::missing_field("pendingQuestionIds"))?,
+                    truncated,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
+}
+
 /// Decision action returned by a stop hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,14 +418,91 @@ pub enum Severity {
 }
 
 /// Canonical turn-end stop hook decision payload (`StopHookDecisionV1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopHookDecisionV1 {
     pub schema_version: String,
     pub decision: DecisionKind,
     pub gate_id: Option<String>,
     pub reason: Option<String>,
     pub severity: Severity,
+}
+
+impl<'de> Deserialize<'de> for StopHookDecisionV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DecisionVisitor;
+
+        impl<'de> Visitor<'de> for DecisionVisitor {
+            type Value = StopHookDecisionV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a StopHookDecisionV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut decision: Option<DecisionKind> = None;
+                let mut gate_id: Option<Option<String>> = None;
+                let mut reason: Option<Option<String>> = None;
+                let mut severity: Option<Severity> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "decision" => {
+                            if decision.is_some() {
+                                return Err(de::Error::duplicate_field("decision"));
+                            }
+                            decision = Some(map.next_value()?);
+                        }
+                        "gateId" => {
+                            if gate_id.is_some() {
+                                return Err(de::Error::duplicate_field("gateId"));
+                            }
+                            gate_id = Some(map.next_value()?);
+                        }
+                        "reason" => {
+                            if reason.is_some() {
+                                return Err(de::Error::duplicate_field("reason"));
+                            }
+                            reason = Some(map.next_value()?);
+                        }
+                        "severity" => {
+                            if severity.is_some() {
+                                return Err(de::Error::duplicate_field("severity"));
+                            }
+                            severity = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in stopHookDecision"));
+                        }
+                    }
+                }
+
+                Ok(StopHookDecisionV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    decision: decision.ok_or_else(|| de::Error::missing_field("decision"))?,
+                    gate_id: gate_id.ok_or_else(|| de::Error::missing_field("gateId"))?,
+                    reason: reason.ok_or_else(|| de::Error::missing_field("reason"))?,
+                    severity: severity.ok_or_else(|| de::Error::missing_field("severity"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DecisionVisitor)
+    }
 }
 
 /// Output flavour expected by a host runtime adapter.
@@ -232,6 +619,9 @@ pub fn validate_request(req: &StopHookRequestV1) -> Result<(), ValidationError> 
         ));
     } else {
         for (idx, skill) in req.pinned_skills.iter().enumerate() {
+            if v.len() >= MAX_VIOLATIONS {
+                break;
+            }
             if !is_non_empty(skill) || skill.chars().count() > 128 {
                 v.push(format!(
                     "pinnedSkills[{idx}] must be a non-empty string <= 128 chars"
@@ -248,6 +638,9 @@ pub fn validate_request(req: &StopHookRequestV1) -> Result<(), ValidationError> 
         ));
     } else {
         for (idx, qid) in req.pending_question_ids.iter().enumerate() {
+            if v.len() >= MAX_VIOLATIONS {
+                break;
+            }
             if !is_non_empty(qid) || qid.chars().count() > 256 {
                 v.push(format!(
                     "pendingQuestionIds[{idx}] must be a non-empty string <= 256 chars"
@@ -284,6 +677,9 @@ pub fn validate_request(req: &StopHookRequestV1) -> Result<(), ValidationError> 
         ));
     } else {
         for (idx, call) in req.tool_calls_in_turn.iter().enumerate() {
+            if v.len() >= MAX_VIOLATIONS {
+                break;
+            }
             if !is_non_empty(&call.tool_name) || call.tool_name.chars().count() > 256 {
                 v.push(format!(
                     "toolCallsInTurn[{idx}].toolName must be a non-empty string <= 256 chars"

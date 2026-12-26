@@ -23,3 +23,25 @@ fn read_bounded_rejects_oversized_input() {
     let err = read_bounded(data.as_slice()).expect_err("must reject > 2 MiB");
     assert!(matches!(err, ValidatorError::InputTooLarge));
 }
+
+#[test]
+fn compatibility_rejects_path_traversal_and_missing_spec_path() {
+    assert!(!foundry_validator::is_safe_relative_path("/etc/passwd"));
+    assert!(!foundry_validator::is_safe_relative_path("../secret.json"));
+    assert!(!foundry_validator::is_safe_relative_path(
+        "schemas/../../etc/passwd"
+    ));
+    assert!(!foundry_validator::is_safe_relative_path("schemas\\a.json"));
+    assert!(foundry_validator::is_safe_relative_path(
+        "schemas/compatibility-v1.schema.json"
+    ));
+
+    // Omitted `specPath` must fail deserialization.
+    let missing_spec = r#"{
+        "schemaVersion": "agent-foundry.compatibility.v1",
+        "version": "1.0.0",
+        "schemaPath": "schemas/compatibility-v1.schema.json"
+    }"#;
+    let parsed: Result<foundry_validator::ContractEntryV1, _> = serde_json::from_str(missing_spec);
+    assert!(parsed.is_err(), "missing specPath must be rejected");
+}
