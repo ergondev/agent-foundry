@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate-schemas:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -23,8 +28,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore pip wheel cache
+        id: pip-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-python-3.12-pip-${{ hashFiles('scripts/requirements-ci.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-python-3.12-pip-
+
       - name: Install pinned jsonschema dependencies
-        run: python3 -m pip install --disable-pip-version-check --require-hashes -r scripts/requirements-ci.txt
+        env:
+          PIP_CACHE_DIR: ${{ runner.temp }}/pip-cache
+          CACHE_HIT: ${{ steps.pip-cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.pip-cache.outputs.cache-matched-key }}
+        run: |
+          echo "pip cache hit: ${CACHE_HIT:-false}"
+          echo "pip cache matched key: ${CACHE_MATCHED_KEY:-none}"
+          python3 -m pip install --disable-pip-version-check --require-hashes -r scripts/requirements-ci.txt
+          python3 -m pip cache info
+
+      - name: Save pip wheel cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-python-3.12-pip-${{ hashFiles('scripts/requirements-ci.txt') }}
 
       - name: Validate specs, schemas, fixtures, and hygiene
         run: python3 scripts/validate-schemas.py --require-jsonschema
