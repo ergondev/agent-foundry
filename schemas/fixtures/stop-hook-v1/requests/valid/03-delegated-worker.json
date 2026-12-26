@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "codex",
+  "sessionId": "sess-003",
+  "threadId": "thr-worker-009",
+  "runId": "run-120",
+  "role": "worker",
+  "delegated": true,
+  "pinnedSkills": [],
+  "stopHookAttempt": 0,
+  "maxStopHookAttempts": 1,
+  "stopHookActive": false,
+  "assistantOutput": "Tests passed.",
+  "toolCallsInTurn": [],
+  "transcriptPath": null,
+  "pendingQuestionIds": []
+}

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "claude-code",
+  "sessionId": "sess-bad-1"
+}

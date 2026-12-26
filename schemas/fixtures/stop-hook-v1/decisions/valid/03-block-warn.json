@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "decision": "block",
+  "gateId": "proof-before-signoff",
+  "reason": "Run verification tests or cite a passing CI check before claiming completion.",
+  "severity": "warn"
+}

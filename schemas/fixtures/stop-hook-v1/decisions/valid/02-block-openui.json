@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "decision": "block",
+  "gateId": "openui-enforcement",
+  "reason": "Render the status report using html_preview and html_render before ending the turn.",
+  "severity": "enforce"
+}

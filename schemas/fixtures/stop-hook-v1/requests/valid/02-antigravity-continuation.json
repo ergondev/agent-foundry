@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "antigravity",
+  "sessionId": "sess-002",
+  "threadId": "thr-inbox-001",
+  "runId": "run-099",
+  "role": "inbox",
+  "delegated": false,
+  "pinnedSkills": [
+    "inbox"
+  ],
+  "stopHookAttempt": 1,
+  "maxStopHookAttempts": 2,
+  "stopHookActive": true,
+  "assistantOutput": "Updated card rendered after stop hook continuation.",
+  "toolCallsInTurn": [
+    {
+      "toolName": "html_render",
+      "status": "ok"
+    }
+  ],
+  "transcriptPath": "/var/lib/agent/transcripts/sess-002/transcript_full.jsonl",
+  "pendingQuestionIds": [
+    "q-101"
+  ]
+}

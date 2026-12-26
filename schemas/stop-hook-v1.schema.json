@@ -1,0 +1,319 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/stop-hook-v1.schema.json",
+  "title": "Agent Foundry Turn-End Stop Hook Contract (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for StopHookRequestV1 (schema root) and StopHookDecisionV1 (#/$defs/StopHookDecisionV1) (agent-foundry.stop-hook.v1).",
+  "$ref": "#/$defs/StopHookRequestV1",
+  "$defs": {
+    "NonEmptyString128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "SkillName128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^,]*[^,\\s][^,]*$"
+    },
+    "NonEmptyString256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
+    "RuntimeKind": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "opencode",
+        "acp",
+        "custom"
+      ]
+    },
+    "ToolCallSummaryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "toolName",
+        "status"
+      ],
+      "properties": {
+        "toolName": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "error",
+            "denied"
+          ]
+        },
+        "callId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        }
+      }
+    },
+    "TruncationFlagsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assistantOutput",
+        "toolCallsInTurn",
+        "pendingQuestionIds"
+      ],
+      "properties": {
+        "assistantOutput": {
+          "type": "boolean"
+        },
+        "toolCallsInTurn": {
+          "type": "boolean"
+        },
+        "pendingQuestionIds": {
+          "type": "boolean"
+        }
+      }
+    },
+    "StopHookRequestV1": {
+      "type": "object",
+      "description": "Canonical turn-end Stop hook request payload. Consumers MUST also verify stopHookAttempt <= maxStopHookAttempts in code.",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "event",
+        "runtime",
+        "sessionId",
+        "threadId",
+        "runId",
+        "role",
+        "delegated",
+        "pinnedSkills",
+        "stopHookAttempt",
+        "maxStopHookAttempts",
+        "stopHookActive",
+        "assistantOutput",
+        "toolCallsInTurn",
+        "transcriptPath",
+        "pendingQuestionIds"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.stop-hook.v1"
+        },
+        "event": {
+          "const": "stop"
+        },
+        "runtime": {
+          "$ref": "#/$defs/RuntimeKind"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "threadId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "runId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "role": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "delegated": {
+          "type": "boolean"
+        },
+        "pinnedSkills": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/SkillName128"
+          }
+        },
+        "stopHookAttempt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "maxStopHookAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "stopHookActive": {
+          "type": "boolean"
+        },
+        "assistantOutput": {
+          "type": "string",
+          "maxLength": 262144
+        },
+        "toolCallsInTurn": {
+          "type": "array",
+          "maxItems": 2048,
+          "items": {
+            "$ref": "#/$defs/ToolCallSummaryV1"
+          }
+        },
+        "transcriptPath": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "\\S"
+            }
+          ]
+        },
+        "pendingQuestionIds": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/NonEmptyString256"
+          }
+        },
+        "truncated": {
+          "$ref": "#/$defs/TruncationFlagsV1"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "stopHookAttempt": {
+                "const": 0
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "stopHookActive": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "stopHookAttempt": {
+                "minimum": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "stopHookActive": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "StopHookDecisionV1": {
+      "type": "object",
+      "description": "Canonical turn-end Stop hook decision payload.",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "decision",
+        "gateId",
+        "reason",
+        "severity"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "agent-foundry.stop-hook.v1"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "block"
+          ]
+        },
+        "gateId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/NonEmptyString128"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192,
+              "pattern": "\\S"
+            }
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "enforce",
+            "warn"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "allow"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gateId": {
+                "type": "null"
+              },
+              "reason": {
+                "type": "null"
+              },
+              "severity": {
+                "const": "enforce"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "block"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gateId": {
+                "$ref": "#/$defs/NonEmptyString128"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192,
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

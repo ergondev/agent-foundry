@@ -19,9 +19,52 @@ INVALID_DIR = FIXTURES_DIR / "invalid"
 EVENTS_VALID_DIR = FIXTURES_DIR / "events" / "valid"
 EVENTS_INVALID_DIR = FIXTURES_DIR / "events" / "invalid"
 
+STOP_HOOK_SCHEMA_PATH = ROOT / "schemas" / "stop-hook-v1.schema.json"
+STOP_HOOK_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "stop-hook-v1"
+STOP_REQ_VALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "valid"
+STOP_REQ_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "invalid"
+STOP_REQ_CROSSFIELD_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "invalid-crossfield"
+STOP_DEC_VALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "valid"
+STOP_DEC_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
+STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
 UINT64_MAX = (1 << 64) - 1
+
+STOP_RUNTIMES = frozenset({"claude-code", "codex", "antigravity", "opencode", "acp", "custom"})
+STOP_TOOL_STATUSES = frozenset({"ok", "error", "denied"})
+STOP_DECISIONS = frozenset({"allow", "block"})
+STOP_SEVERITIES = frozenset({"enforce", "warn"})
+REQUIRED_STOP_REQUEST_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "event",
+        "runtime",
+        "sessionId",
+        "threadId",
+        "runId",
+        "role",
+        "delegated",
+        "pinnedSkills",
+        "stopHookAttempt",
+        "maxStopHookAttempts",
+        "stopHookActive",
+        "assistantOutput",
+        "toolCallsInTurn",
+        "transcriptPath",
+        "pendingQuestionIds",
+    }
+)
+REQUIRED_STOP_DECISION_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "decision",
+        "gateId",
+        "reason",
+        "severity",
+    }
+)
 
 REQUIRED_ENVELOPE_FIELDS = frozenset(
     {
@@ -249,6 +292,157 @@ def validate_event_stdlib(data: object) -> list[str]:
     return errors
 
 
+def validate_stop_hook_request_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing StopHookRequestV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["stop hook request must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = REQUIRED_STOP_REQUEST_FIELDS - keys
+    allowed = REQUIRED_STOP_REQUEST_FIELDS | {"truncated"}
+    extra = keys - allowed
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != STOP_HOOK_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {STOP_HOOK_SCHEMA_VERSION!r}")
+    if data["event"] != "stop":
+        errors.append("event must equal 'stop'")
+    if not isinstance(data["runtime"], str) or data["runtime"] not in STOP_RUNTIMES:
+        errors.append(f"unknown runtime: {data['runtime']!r}")
+
+    for field, max_len in (("sessionId", 256), ("threadId", 256), ("runId", 256), ("role", 128)):
+        val = data[field]
+        if not is_non_empty_str(val) or len(val) > max_len:
+            errors.append(f"{field} must be a non-empty string <= {max_len} chars")
+
+    if not isinstance(data["delegated"], bool):
+        errors.append("delegated must be a boolean")
+
+    for arr_field, max_len, forbid_comma in (
+        ("pinnedSkills", 128, True),
+        ("pendingQuestionIds", 256, False),
+    ):
+        arr = data[arr_field]
+        if not isinstance(arr, list) or len(arr) > 128:
+            errors.append(f"{arr_field} must be a list with at most 128 items")
+        else:
+            for idx, item in enumerate(arr):
+                if not is_non_empty_str(item) or len(item) > max_len:
+                    errors.append(f"{arr_field}[{idx}] must be a non-empty string <= {max_len} chars")
+                elif forbid_comma and "," in item:
+                    errors.append(f"{arr_field}[{idx}] must not contain commas")
+
+    attempt = data["stopHookAttempt"]
+    max_attempts = data["maxStopHookAttempts"]
+    active = data["stopHookActive"]
+    if not (is_strict_int(attempt) and 0 <= attempt <= 10):
+        errors.append("stopHookAttempt must be an integer between 0 and 10")
+    if not (is_strict_int(max_attempts) and 1 <= max_attempts <= 10):
+        errors.append("maxStopHookAttempts must be an integer between 1 and 10")
+    if not isinstance(active, bool):
+        errors.append("stopHookActive must be a boolean")
+    if is_strict_int(attempt) and is_strict_int(max_attempts) and isinstance(active, bool):
+        if attempt > max_attempts:
+            errors.append("stopHookAttempt must be <= maxStopHookAttempts")
+        if attempt == 0 and active is not False:
+            errors.append("stopHookActive must be false when stopHookAttempt == 0")
+        if attempt >= 1 and active is not True:
+            errors.append("stopHookActive must be true when stopHookAttempt >= 1")
+
+    output = data["assistantOutput"]
+    if not isinstance(output, str) or len(output) > 262144:
+        errors.append("assistantOutput must be a string <= 262144 chars")
+
+    calls = data["toolCallsInTurn"]
+    if not isinstance(calls, list) or len(calls) > 2048:
+        errors.append("toolCallsInTurn must be a list with at most 2048 items")
+    else:
+        for idx, item in enumerate(calls):
+            if not isinstance(item, dict):
+                errors.append(f"toolCallsInTurn[{idx}] must be an object")
+                continue
+            item_keys = set(item.keys())
+            if not {"toolName", "status"}.issubset(item_keys) or not item_keys.issubset(
+                {"toolName", "status", "callId"}
+            ):
+                errors.append(f"toolCallsInTurn[{idx}] has invalid keys: {sorted(item_keys)}")
+                continue
+            if not is_non_empty_str(item["toolName"]) or len(item["toolName"]) > 256:
+                errors.append(f"toolCallsInTurn[{idx}].toolName must be a non-empty string <= 256 chars")
+            if not isinstance(item["status"], str) or item["status"] not in STOP_TOOL_STATUSES:
+                errors.append(f"toolCallsInTurn[{idx}].status invalid: {item['status']!r}")
+            if "callId" in item and (not is_non_empty_str(item["callId"]) or len(item["callId"]) > 256):
+                errors.append(f"toolCallsInTurn[{idx}].callId must be a non-empty string <= 256 chars")
+
+    tpath = data["transcriptPath"]
+    if tpath is not None and (not is_non_empty_str(tpath) or len(tpath) > 4096):
+        errors.append("transcriptPath must be null or a non-empty string <= 4096 chars")
+
+    if "truncated" in data:
+        trunc = data["truncated"]
+        req_trunc = {"assistantOutput", "toolCallsInTurn", "pendingQuestionIds"}
+        if not isinstance(trunc, dict) or set(trunc.keys()) != req_trunc:
+            errors.append("truncated must be an object with exact keys assistantOutput, toolCallsInTurn, pendingQuestionIds")
+        else:
+            for k in req_trunc:
+                if not isinstance(trunc[k], bool):
+                    errors.append(f"truncated.{k} must be a boolean")
+
+    return errors
+
+
+def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing StopHookDecisionV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["stop hook decision must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = REQUIRED_STOP_DECISION_FIELDS - keys
+    extra = keys - REQUIRED_STOP_DECISION_FIELDS
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != STOP_HOOK_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {STOP_HOOK_SCHEMA_VERSION!r}")
+
+    decision = data["decision"]
+    if not isinstance(decision, str) or decision not in STOP_DECISIONS:
+        errors.append(f"unknown decision: {decision!r}")
+        return errors
+
+    severity = data["severity"]
+    if not isinstance(severity, str) or severity not in STOP_SEVERITIES:
+        errors.append(f"unknown severity: {severity!r}")
+
+    gate_id = data["gateId"]
+    reason = data["reason"]
+    if decision == "allow":
+        if gate_id is not None:
+            errors.append("allow requires gateId to be null")
+        if reason is not None:
+            errors.append("allow requires reason to be null")
+        if severity != "enforce":
+            errors.append("allow requires severity to be 'enforce'")
+    elif decision == "block":
+        if not is_non_empty_str(gate_id) or len(gate_id) > 128:
+            errors.append("block requires non-empty gateId <= 128 chars")
+        if not is_non_empty_str(reason) or len(reason) > 8192:
+            errors.append("block requires non-empty reason <= 8192 chars")
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -361,6 +555,9 @@ def main() -> int:
     if not SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {SCHEMA_PATH}")
         return 1
+    if not STOP_HOOK_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {STOP_HOOK_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -370,12 +567,23 @@ def main() -> int:
         if required_def not in defs:
             failures.append(f"schema missing $defs.{required_def}")
 
+    stop_schema = json.loads(STOP_HOOK_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if stop_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"stop-hook schema $schema must be {DRAFT_2020_12}")
+    stop_defs = stop_schema.get("$defs", {})
+    for required_def in ("RuntimeKind", "ToolCallSummaryV1", "StopHookRequestV1", "StopHookDecisionV1"):
+        if required_def not in stop_defs:
+            failures.append(f"stop-hook schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
+    stop_req_validator = None
+    stop_dec_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
         Draft202012Validator.check_schema(schema)
+        Draft202012Validator.check_schema(stop_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -385,6 +593,16 @@ def main() -> int:
         }
         Draft202012Validator.check_schema(event_schema)
         event_validator = Draft202012Validator(event_schema, format_checker=format_checker)
+
+        stop_req_validator = Draft202012Validator(stop_schema, format_checker=format_checker)
+        stop_dec_schema = {
+            "$schema": DRAFT_2020_12,
+            "$ref": "#/$defs/StopHookDecisionV1",
+            "$defs": stop_defs,
+        }
+        Draft202012Validator.check_schema(stop_dec_schema)
+        stop_dec_validator = Draft202012Validator(stop_dec_schema, format_checker=format_checker)
+
         js_version = importlib.metadata.version("jsonschema")
         print(f"jsonschema {js_version} Draft 2020-12 check: OK")
     except ImportError as exc:
@@ -411,6 +629,36 @@ def main() -> int:
         min_invalid=3,
         failures=failures,
     )
+    stop_req_valid, stop_req_invalid = run_fixture_suite(
+        label="stop-request",
+        valid_dir=STOP_REQ_VALID_DIR,
+        invalid_dir=STOP_REQ_INVALID_DIR,
+        stdlib_fn=validate_stop_hook_request_stdlib,
+        js_validator=stop_req_validator,
+        min_invalid=5,
+        failures=failures,
+    )
+    stop_dec_valid, stop_dec_invalid = run_fixture_suite(
+        label="stop-decision",
+        valid_dir=STOP_DEC_VALID_DIR,
+        invalid_dir=STOP_DEC_INVALID_DIR,
+        stdlib_fn=validate_stop_hook_decision_stdlib,
+        js_validator=stop_dec_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+
+    crossfield_files = sorted(STOP_REQ_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not crossfield_files:
+        failures.append("stop-request-crossfield: no fixtures found")
+    for path in crossfield_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_stop_hook_request_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID stop-request-crossfield passed stdlib check ({path.name})")
+            print(f"  [stop-request:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [stop-request:crossfield-invalid] {path.name}: rejected as expected")
 
     hygiene_errors = check_hygiene()
     if hygiene_errors:
@@ -426,7 +674,9 @@ def main() -> int:
 
     print(
         f"\nAll checks passed ({env_valid} valid / {env_invalid} invalid envelopes, "
-        f"{evt_valid} valid / {evt_invalid} invalid events)."
+        f"{evt_valid} valid / {evt_invalid} invalid events, "
+        f"{stop_req_valid} valid / {stop_req_invalid} invalid stop requests, "
+        f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions)."
     )
     return 0
 

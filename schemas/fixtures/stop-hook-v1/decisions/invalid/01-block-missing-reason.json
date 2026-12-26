@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "decision": "block",
+  "gateId": "openui-enforcement",
+  "reason": null,
+  "severity": "enforce"
+}
