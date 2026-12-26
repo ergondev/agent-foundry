@@ -1,0 +1,86 @@
+{
+  "schemaVersion": "agent-foundry.compatibility.v1",
+  "repository": "ergondev/agent-foundry",
+  "version": "0.1.0",
+  "nextVersion": "0.2.0",
+  "contracts": {
+    "message-delivery-v1": {
+      "schemaVersion": "agent-foundry.message-delivery.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/message-delivery-v1.schema.json",
+      "specPath": "specs/message-delivery-v1.md"
+    },
+    "stop-hook-v1": {
+      "schemaVersion": "agent-foundry.stop-hook.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/stop-hook-v1.schema.json",
+      "specPath": "specs/stop-hook-v1.md"
+    },
+    "compatibility-v1": {
+      "schemaVersion": "agent-foundry.compatibility.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/compatibility-v1.schema.json",
+      "specPath": null
+    }
+  },
+  "peers": {
+    "agent-toolset": {
+      "repository": "ergondev/agent-toolset",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-guard": {
+      "repository": "ergondev/agent-guard",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "stop-hook-v1",
+        "compatibility-v1"
+      ]
+    },
+    "agent-gateway": {
+      "repository": "ergondev/agent-gateway",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-resource": {
+      "repository": "ergondev/agent-resource",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-compaction": {
+      "repository": "ergondev/agent-compaction",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-depot": {
+      "repository": "ergondev/agent-depot",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-dots": {
+      "repository": "ergondev/agent-dots",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "compatibility-v1"
+      ]
+    },
+    "agent-surfaces": {
+      "repository": "ergondev/agent-surfaces",
+      "versionRange": ">=0.1.0, <1.0.0",
+      "contracts": [
+        "message-delivery-v1",
+        "compatibility-v1"
+      ]
+    }
+  }
+}

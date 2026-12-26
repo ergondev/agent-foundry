@@ -1,0 +1,19 @@
+[package]
+name = "foundry-mcp"
+description = "Zero-bloat stdio JSON-RPC 2.0 MCP server for Agent Foundry contract validation and peer compatibility checks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "foundry-mcp"
+path = "src/main.rs"
+
+[dependencies]
+foundry-delivery.workspace = true
+foundry-stop-hook.workspace = true
+foundry-validator.workspace = true
+serde.workspace = true
+serde_json.workspace = true

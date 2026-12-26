@@ -27,8 +27,31 @@ STOP_REQ_CROSSFIELD_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "invalid
 STOP_DEC_VALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "valid"
 STOP_DEC_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "invalid"
 
+COMPAT_SCHEMA_PATH = ROOT / "schemas" / "compatibility-v1.schema.json"
+COMPAT_MANIFEST_PATH = ROOT / "compatibility.json"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
+COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
+COMPAT_REPOSITORY = "ergondev/agent-foundry"
+EXPECTED_COMPAT_CONTRACTS = frozenset({"message-delivery-v1", "stop-hook-v1", "compatibility-v1"})
+EXPECTED_COMPAT_PEERS = frozenset(
+    {
+        "agent-toolset",
+        "agent-guard",
+        "agent-gateway",
+        "agent-resource",
+        "agent-compaction",
+        "agent-depot",
+        "agent-dots",
+        "agent-surfaces",
+    }
+)
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z"
+)
 DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
 UINT64_MAX = (1 << 64) - 1
 
@@ -443,6 +466,98 @@ def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
     return errors
 
 
+def validate_compatibility_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing CompatibilityManifestV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["compatibility manifest must be a JSON object"]
+
+    required = {"schemaVersion", "repository", "version", "nextVersion", "contracts", "peers"}
+    keys = set(data.keys())
+    missing = required - keys
+    extra = keys - required
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != COMPAT_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {COMPAT_SCHEMA_VERSION!r}")
+    if data["repository"] != COMPAT_REPOSITORY:
+        errors.append(f"repository must equal {COMPAT_REPOSITORY!r}")
+    for ver_field in ("version", "nextVersion"):
+        val = data[ver_field]
+        if not isinstance(val, str) or not SEMVER_RE.match(val):
+            errors.append(f"{ver_field} must be a valid SemVer string")
+
+    contracts = data["contracts"]
+    contract_keys: set[str] = set()
+    if not isinstance(contracts, dict) or not contracts:
+        errors.append("contracts must be a non-empty object")
+    else:
+        contract_keys = set(contracts.keys())
+        missing_contracts = EXPECTED_COMPAT_CONTRACTS - contract_keys
+        if missing_contracts:
+            errors.append(f"contracts missing required entries: {sorted(missing_contracts)}")
+        for name, entry in contracts.items():
+            if not isinstance(entry, dict):
+                errors.append(f"contracts.{name} must be an object")
+                continue
+            req = {"schemaVersion", "version", "schemaPath", "specPath"}
+            ekeys = set(entry.keys())
+            if ekeys != req:
+                errors.append(f"contracts.{name} has invalid keys: {sorted(ekeys)}")
+                continue
+            if not is_non_empty_str(entry["schemaVersion"]):
+                errors.append(f"contracts.{name}.schemaVersion must be non-empty")
+            if not isinstance(entry["version"], str) or not SEMVER_RE.match(entry["version"]):
+                errors.append(f"contracts.{name}.version must be a valid SemVer string")
+            if not is_non_empty_str(entry["schemaPath"]):
+                errors.append(f"contracts.{name}.schemaPath must be non-empty")
+            elif not (ROOT / entry["schemaPath"]).is_file():
+                errors.append(f"contracts.{name}.schemaPath does not exist: {entry['schemaPath']}")
+            spec_path = entry["specPath"]
+            if spec_path is not None:
+                if not is_non_empty_str(spec_path):
+                    errors.append(f"contracts.{name}.specPath must be null or non-empty")
+                elif not (ROOT / spec_path).is_file():
+                    errors.append(f"contracts.{name}.specPath does not exist: {spec_path}")
+
+    peers = data["peers"]
+    if not isinstance(peers, dict) or not peers:
+        errors.append("peers must be a non-empty object")
+    else:
+        missing_peers = EXPECTED_COMPAT_PEERS - set(peers.keys())
+        if missing_peers:
+            errors.append(f"peers missing required entries: {sorted(missing_peers)}")
+        for name, entry in peers.items():
+            if not isinstance(entry, dict):
+                errors.append(f"peers.{name} must be an object")
+                continue
+            req = {"repository", "versionRange", "contracts"}
+            ekeys = set(entry.keys())
+            if ekeys != req:
+                errors.append(f"peers.{name} has invalid keys: {sorted(ekeys)}")
+                continue
+            if not is_non_empty_str(entry["repository"]):
+                errors.append(f"peers.{name}.repository must be non-empty")
+            if not is_non_empty_str(entry["versionRange"]):
+                errors.append(f"peers.{name}.versionRange must be non-empty")
+            peer_contracts = entry["contracts"]
+            if not isinstance(peer_contracts, list):
+                errors.append(f"peers.{name}.contracts must be a list")
+            else:
+                for idx, cname in enumerate(peer_contracts):
+                    if not is_non_empty_str(cname):
+                        errors.append(f"peers.{name}.contracts[{idx}] must be non-empty")
+                    elif contract_keys and cname not in contract_keys:
+                        errors.append(f"peers.{name}.contracts[{idx}] references unknown contract {cname!r}")
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -558,6 +673,12 @@ def main() -> int:
     if not STOP_HOOK_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {STOP_HOOK_SCHEMA_PATH}")
         return 1
+    if not COMPAT_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {COMPAT_SCHEMA_PATH}")
+        return 1
+    if not COMPAT_MANIFEST_PATH.is_file():
+        print(f"ERROR: manifest not found: {COMPAT_MANIFEST_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -575,15 +696,25 @@ def main() -> int:
         if required_def not in stop_defs:
             failures.append(f"stop-hook schema missing $defs.{required_def}")
 
+    compat_schema = json.loads(COMPAT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if compat_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"compatibility schema $schema must be {DRAFT_2020_12}")
+    compat_defs = compat_schema.get("$defs", {})
+    for required_def in ("ContractEntryV1", "PeerEntryV1", "CompatibilityManifestV1"):
+        if required_def not in compat_defs:
+            failures.append(f"compatibility schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
     stop_dec_validator = None
+    compat_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
         Draft202012Validator.check_schema(schema)
         Draft202012Validator.check_schema(stop_schema)
+        Draft202012Validator.check_schema(compat_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -602,6 +733,8 @@ def main() -> int:
         }
         Draft202012Validator.check_schema(stop_dec_schema)
         stop_dec_validator = Draft202012Validator(stop_dec_schema, format_checker=format_checker)
+
+        compat_validator = Draft202012Validator(compat_schema, format_checker=format_checker)
 
         js_version = importlib.metadata.version("jsonschema")
         print(f"jsonschema {js_version} Draft 2020-12 check: OK")
@@ -660,6 +793,25 @@ def main() -> int:
         else:
             print(f"  [stop-request:crossfield-invalid] {path.name}: rejected as expected")
 
+    compat_payload = json.loads(COMPAT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    compat_case_failures: list[str] = []
+    compat_stdlib_errors = validate_compatibility_stdlib(compat_payload)
+    if compat_stdlib_errors:
+        compat_case_failures.append(
+            f"compatibility.json failed stdlib check: {compat_stdlib_errors}"
+        )
+    if compat_validator is not None:
+        compat_js_errors = [e.message for e in compat_validator.iter_errors(compat_payload)]
+        if compat_js_errors:
+            compat_case_failures.append(
+                f"compatibility.json failed jsonschema check: {compat_js_errors}"
+            )
+    if compat_case_failures:
+        failures.extend(compat_case_failures)
+        print("  [compatibility]   compatibility.json: FAILED")
+    else:
+        print("  [compatibility]   compatibility.json: OK")
+
     hygiene_errors = check_hygiene()
     if hygiene_errors:
         failures.extend(hygiene_errors)
@@ -676,7 +828,8 @@ def main() -> int:
         f"\nAll checks passed ({env_valid} valid / {env_invalid} invalid envelopes, "
         f"{evt_valid} valid / {evt_invalid} invalid events, "
         f"{stop_req_valid} valid / {stop_req_invalid} invalid stop requests, "
-        f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions)."
+        f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions, "
+        f"compatibility.json OK)."
     )
     return 0
 

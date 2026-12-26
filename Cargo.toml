@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/foundry-delivery",
+    "crates/foundry-stop-hook",
+    "crates/foundry-validator",
+    "crates/foundry-mcp",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/ergondev/agent-foundry"
+
+[workspace.dependencies]
+foundry-delivery = { path = "crates/foundry-delivery" }
+foundry-stop-hook = { path = "crates/foundry-stop-hook" }
+foundry-validator = { path = "crates/foundry-validator" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
