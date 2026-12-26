@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "claude-code",
+  "sessionId": "sess-bad-crossfield-1",
+  "threadId": "thr-1",
+  "runId": "run-1",
+  "role": "orchestrator",
+  "delegated": false,
+  "pinnedSkills": [],
+  "stopHookAttempt": 3,
+  "maxStopHookAttempts": 2,
+  "stopHookActive": true,
+  "assistantOutput": "Attempt exceeds maxStopHookAttempts and must be rejected by code validators.",
+  "toolCallsInTurn": [],
+  "transcriptPath": null,
+  "pendingQuestionIds": []
+}

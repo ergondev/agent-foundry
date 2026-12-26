@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "agent-foundry.stop-hook.v1",
+  "event": "stop",
+  "runtime": "claude-code",
+  "sessionId": "sess-004",
+  "threadId": "thr-orch-002",
+  "runId": "run-121",
+  "role": "orchestrator",
+  "delegated": false,
+  "pinnedSkills": [
+    "orchestrator"
+  ],
+  "stopHookAttempt": 0,
+  "maxStopHookAttempts": 2,
+  "stopHookActive": false,
+  "assistantOutput": "Truncated tail of long assistant output.",
+  "toolCallsInTurn": [],
+  "transcriptPath": null,
+  "pendingQuestionIds": [],
+  "truncated": {
+    "assistantOutput": true,
+    "toolCallsInTurn": false,
+    "pendingQuestionIds": false
+  }
+}

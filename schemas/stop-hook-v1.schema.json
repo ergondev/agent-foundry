@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ergondev/agent-foundry/schemas/stop-hook-v1.schema.json",
   "title": "Agent Foundry Turn-End Stop Hook Contract (v1)",
-  "description": "Canonical JSON Schema Draft 2020-12 contract for StopHookRequestV1 and StopHookDecisionV1 (agent-foundry.stop-hook.v1).",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for StopHookRequestV1 (schema root) and StopHookDecisionV1 (#/$defs/StopHookDecisionV1) (agent-foundry.stop-hook.v1).",
   "$ref": "#/$defs/StopHookRequestV1",
   "$defs": {
     "NonEmptyString128": {
@@ -10,6 +10,12 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "\\S"
+    },
+    "SkillName128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^,]*\\S[^,]*$"
     },
     "NonEmptyString256": {
       "type": "string",
@@ -49,6 +55,26 @@
         },
         "callId": {
           "$ref": "#/$defs/NonEmptyString256"
+        }
+      }
+    },
+    "TruncationFlagsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assistantOutput",
+        "toolCallsInTurn",
+        "pendingQuestionIds"
+      ],
+      "properties": {
+        "assistantOutput": {
+          "type": "boolean"
+        },
+        "toolCallsInTurn": {
+          "type": "boolean"
+        },
+        "pendingQuestionIds": {
+          "type": "boolean"
         }
       }
     },
@@ -103,7 +129,7 @@
           "type": "array",
           "maxItems": 128,
           "items": {
-            "$ref": "#/$defs/NonEmptyString128"
+            "$ref": "#/$defs/SkillName128"
           }
         },
         "stopHookAttempt": {
@@ -121,7 +147,7 @@
         },
         "assistantOutput": {
           "type": "string",
-          "maxLength": 1048576
+          "maxLength": 262144
         },
         "toolCallsInTurn": {
           "type": "array",
@@ -149,6 +175,9 @@
           "items": {
             "$ref": "#/$defs/NonEmptyString256"
           }
+        },
+        "truncated": {
+          "$ref": "#/$defs/TruncationFlagsV1"
         }
       },
       "allOf": [
@@ -255,6 +284,9 @@
               },
               "reason": {
                 "type": "null"
+              },
+              "severity": {
+                "const": "enforce"
               }
             }
           }

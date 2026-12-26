@@ -23,6 +23,7 @@ STOP_HOOK_SCHEMA_PATH = ROOT / "schemas" / "stop-hook-v1.schema.json"
 STOP_HOOK_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "stop-hook-v1"
 STOP_REQ_VALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "valid"
 STOP_REQ_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "invalid"
+STOP_REQ_CROSSFIELD_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "requests" / "invalid-crossfield"
 STOP_DEC_VALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "valid"
 STOP_DEC_INVALID_DIR = STOP_HOOK_FIXTURES_DIR / "decisions" / "invalid"
 
@@ -299,7 +300,8 @@ def validate_stop_hook_request_stdlib(data: object) -> list[str]:
 
     keys = set(data.keys())
     missing = REQUIRED_STOP_REQUEST_FIELDS - keys
-    extra = keys - REQUIRED_STOP_REQUEST_FIELDS
+    allowed = REQUIRED_STOP_REQUEST_FIELDS | {"truncated"}
+    extra = keys - allowed
     if missing:
         errors.append(f"missing required fields: {sorted(missing)}")
     if extra:
@@ -322,7 +324,10 @@ def validate_stop_hook_request_stdlib(data: object) -> list[str]:
     if not isinstance(data["delegated"], bool):
         errors.append("delegated must be a boolean")
 
-    for arr_field, max_len in (("pinnedSkills", 128), ("pendingQuestionIds", 256)):
+    for arr_field, max_len, forbid_comma in (
+        ("pinnedSkills", 128, True),
+        ("pendingQuestionIds", 256, False),
+    ):
         arr = data[arr_field]
         if not isinstance(arr, list) or len(arr) > 128:
             errors.append(f"{arr_field} must be a list with at most 128 items")
@@ -330,6 +335,8 @@ def validate_stop_hook_request_stdlib(data: object) -> list[str]:
             for idx, item in enumerate(arr):
                 if not is_non_empty_str(item) or len(item) > max_len:
                     errors.append(f"{arr_field}[{idx}] must be a non-empty string <= {max_len} chars")
+                elif forbid_comma and "," in item:
+                    errors.append(f"{arr_field}[{idx}] must not contain commas")
 
     attempt = data["stopHookAttempt"]
     max_attempts = data["maxStopHookAttempts"]
@@ -349,8 +356,8 @@ def validate_stop_hook_request_stdlib(data: object) -> list[str]:
             errors.append("stopHookActive must be true when stopHookAttempt >= 1")
 
     output = data["assistantOutput"]
-    if not isinstance(output, str) or len(output) > 1048576:
-        errors.append("assistantOutput must be a string <= 1048576 chars")
+    if not isinstance(output, str) or len(output) > 262144:
+        errors.append("assistantOutput must be a string <= 262144 chars")
 
     calls = data["toolCallsInTurn"]
     if not isinstance(calls, list) or len(calls) > 2048:
@@ -376,6 +383,16 @@ def validate_stop_hook_request_stdlib(data: object) -> list[str]:
     tpath = data["transcriptPath"]
     if tpath is not None and (not is_non_empty_str(tpath) or len(tpath) > 4096):
         errors.append("transcriptPath must be null or a non-empty string <= 4096 chars")
+
+    if "truncated" in data:
+        trunc = data["truncated"]
+        req_trunc = {"assistantOutput", "toolCallsInTurn", "pendingQuestionIds"}
+        if not isinstance(trunc, dict) or set(trunc.keys()) != req_trunc:
+            errors.append("truncated must be an object with exact keys assistantOutput, toolCallsInTurn, pendingQuestionIds")
+        else:
+            for k in req_trunc:
+                if not isinstance(trunc[k], bool):
+                    errors.append(f"truncated.{k} must be a boolean")
 
     return errors
 
@@ -415,6 +432,8 @@ def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
             errors.append("allow requires gateId to be null")
         if reason is not None:
             errors.append("allow requires reason to be null")
+        if severity != "enforce":
+            errors.append("allow requires severity to be 'enforce'")
     elif decision == "block":
         if not is_non_empty_str(gate_id) or len(gate_id) > 128:
             errors.append("block requires non-empty gateId <= 128 chars")
@@ -628,6 +647,18 @@ def main() -> int:
         min_invalid=4,
         failures=failures,
     )
+
+    crossfield_files = sorted(STOP_REQ_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not crossfield_files:
+        failures.append("stop-request-crossfield: no fixtures found")
+    for path in crossfield_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_stop_hook_request_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID stop-request-crossfield passed stdlib check ({path.name})")
+            print(f"  [stop-request:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [stop-request:crossfield-invalid] {path.name}: rejected as expected")
 
     hygiene_errors = check_hygiene()
     if hygiene_errors:
