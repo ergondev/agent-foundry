@@ -33,6 +33,7 @@ fn initialize_and_tools_list() {
             "foundry_validate_delivery",
             "foundry_validate_stop_hook",
             "foundry_validate_session_launch",
+            "foundry_validate_encrypted_sync",
             "foundry_compatibility",
         ]
     );
@@ -302,4 +303,44 @@ fn validate_session_launch_and_caps_serde_errors() {
         "expected capped error <= 256 bytes, got {}",
         err_msg.len()
     );
+}
+
+#[test]
+fn validate_encrypted_sync_tool() {
+    let server = FoundryMcpServer::new();
+    let valid_env: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/encrypted-sync-v1/valid/genesis-seq1.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_encrypted_sync",
+                "arguments": { "payload": valid_env }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_env: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/encrypted-sync-v1/invalid/seq1-with-prev-hash.json"
+    ))
+    .unwrap();
+    let err = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_encrypted_sync",
+                "arguments": { "payload": invalid_env }
+            }
+        }),
+    );
+    assert_eq!(err["result"]["isError"], true);
 }

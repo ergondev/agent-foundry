@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/encrypted-sync-v1.schema.json",
+  "title": "Agent Foundry Encrypted Sync Envelope (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for EncryptedEnvelopeV1 (agent-foundry.encrypted-sync.v1).",
+  "$ref": "#/$defs/EncryptedEnvelopeV1",
+  "$defs": {
+    "NonEmptyString128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "AgeRecipient": {
+      "type": "string",
+      "minLength": 62,
+      "maxLength": 62,
+      "pattern": "^age1[0-9ac-hj-np-z]{58}$"
+    },
+    "ConflictPolicy": {
+      "type": "string",
+      "enum": [
+        "explicit-conflict",
+        "last-writer-wins"
+      ]
+    },
+    "PayloadEncoding": {
+      "type": "string",
+      "const": "age-x25519-json-v1"
+    },
+    "Base64Ed25519PublicKey": {
+      "type": "string",
+      "minLength": 44,
+      "maxLength": 44,
+      "pattern": "^[A-Za-z0-9+/]{43}=$"
+    },
+    "Base64Ed25519Signature": {
+      "type": "string",
+      "minLength": 88,
+      "maxLength": 88,
+      "pattern": "^[A-Za-z0-9+/]{86}==$"
+    },
+    "Base64Ciphertext": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 22369624,
+      "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+    },
+    "EncryptedEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "bundleId",
+        "namespace",
+        "sequence",
+        "createdAt",
+        "conflictPolicy",
+        "signerKeyId",
+        "signerPublicKey",
+        "recipients",
+        "payloadEncoding",
+        "ciphertextSha256",
+        "ciphertextBase64",
+        "signatureBase64"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.encrypted-sync.v1"
+        },
+        "bundleId": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "namespace": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "prevHash": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "conflictPolicy": {
+          "$ref": "#/$defs/ConflictPolicy"
+        },
+        "signerKeyId": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "signerPublicKey": {
+          "$ref": "#/$defs/Base64Ed25519PublicKey"
+        },
+        "recipients": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/AgeRecipient"
+          }
+        },
+        "payloadEncoding": {
+          "$ref": "#/$defs/PayloadEncoding"
+        },
+        "ciphertextSha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "ciphertextBase64": {
+          "$ref": "#/$defs/Base64Ciphertext"
+        },
+        "signatureBase64": {
+          "$ref": "#/$defs/Base64Ed25519Signature"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "sequence": {
+                "const": 1
+              }
+            },
+            "required": [
+              "sequence"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "prevHash"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "sequence": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "sequence"
+            ]
+          },
+          "then": {
+            "required": [
+              "prevHash"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

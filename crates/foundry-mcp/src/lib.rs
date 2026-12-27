@@ -7,6 +7,9 @@ use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
 };
+use foundry_encrypted_sync::{
+    EncryptedEnvelopeV1, EncryptedSyncError, validate_envelope as validate_encrypted_sync_envelope,
+};
 use foundry_session::{
     SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
 };
@@ -433,6 +436,7 @@ impl FoundryMcpServer {
             "foundry_validate_delivery" => call_validate_delivery(&mut args),
             "foundry_validate_stop_hook" => call_validate_stop_hook(&mut args),
             "foundry_validate_session_launch" => call_validate_session_launch(&mut args),
+            "foundry_validate_encrypted_sync" => call_validate_encrypted_sync(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
             other => {
                 return json_rpc_error(
@@ -661,6 +665,30 @@ fn call_validate_session_launch(args: &mut Map<String, Value>) -> Result<(bool, 
     }
 }
 
+fn call_validate_encrypted_sync(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    let payload = args
+        .remove("payload")
+        .ok_or_else(|| "missing required argument 'payload'".to_string())?;
+    let parsed: Result<EncryptedEnvelopeV1, _> = serde_json::from_value(payload);
+    match parsed {
+        Err(err) => Ok((
+            true,
+            json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+        )),
+        Ok(env) => match validate_encrypted_sync_envelope(&env) {
+            Ok(()) => Ok((false, json!({ "valid": true, "kind": "envelope" }))),
+            Err(EncryptedSyncError::ValidationFailed { violations }) => Ok((
+                true,
+                json!({ "valid": false, "kind": "envelope", "errors": violations }),
+            )),
+            Err(err) => Ok((
+                true,
+                json!({ "valid": false, "kind": "envelope", "errors": [err.to_string()] }),
+            )),
+        },
+    }
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -715,6 +743,19 @@ fn tool_definitions() -> Value {
                         "enum": ["spec", "status"],
                         "default": "spec"
                     },
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_encrypted_sync",
+            "description": "Validate an EncryptedEnvelopeV1 JSON payload against agent-foundry.encrypted-sync.v1 invariants.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
                     "payload": {
                         "type": "object"
                     }

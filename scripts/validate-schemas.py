@@ -43,9 +43,15 @@ SESSION_LAUNCH_CROSSFIELD_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "invalid-c
 SESSION_STATUS_VALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "status-valid"
 SESSION_STATUS_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "status-invalid"
 
+ENCRYPTED_SYNC_SCHEMA_PATH = ROOT / "schemas" / "encrypted-sync-v1.schema.json"
+ENCRYPTED_SYNC_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "encrypted-sync-v1"
+ENCRYPTED_SYNC_VALID_DIR = ENCRYPTED_SYNC_FIXTURES_DIR / "valid"
+ENCRYPTED_SYNC_INVALID_DIR = ENCRYPTED_SYNC_FIXTURES_DIR / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
+ENCRYPTED_SYNC_SCHEMA_VERSION = "agent-foundry.encrypted-sync.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
@@ -54,6 +60,7 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "stop-hook-v1",
         "agent-dots-v1",
         "session-launch-v1",
+        "encrypted-sync-v1",
         "compatibility-v1",
     }
 )
@@ -867,6 +874,122 @@ def validate_session_status_stdlib(data: object) -> list[str]:
     return errors
 
 
+ENCRYPTED_SYNC_REQUIRED_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "bundleId",
+        "namespace",
+        "sequence",
+        "createdAt",
+        "conflictPolicy",
+        "signerKeyId",
+        "signerPublicKey",
+        "recipients",
+        "payloadEncoding",
+        "ciphertextSha256",
+        "ciphertextBase64",
+        "signatureBase64",
+    }
+)
+ENCRYPTED_SYNC_OPTIONAL_FIELDS = frozenset({"prevHash"})
+ENCRYPTED_SYNC_POLICIES = frozenset({"explicit-conflict", "last-writer-wins"})
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+AGE_RECIPIENT_RE = re.compile(r"^age1[0-9ac-hj-np-z]{58}\Z")
+B64_PUBKEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=\Z")
+B64_SIG_RE = re.compile(r"^[A-Za-z0-9+/]{86}==\Z")
+B64_STD_RE = re.compile(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
+ENCRYPTED_SYNC_MAX_CIPHERTEXT_B64 = 22_369_624
+
+
+def validate_encrypted_sync_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing EncryptedEnvelopeV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["encrypted sync envelope must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ENCRYPTED_SYNC_REQUIRED_FIELDS - keys
+    extra = keys - (ENCRYPTED_SYNC_REQUIRED_FIELDS | ENCRYPTED_SYNC_OPTIONAL_FIELDS)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ENCRYPTED_SYNC_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ENCRYPTED_SYNC_SCHEMA_VERSION!r}")
+    for field in ("bundleId", "namespace", "signerKeyId"):
+        _check_non_empty_len(errors, field, data[field], 128)
+
+    seq = data["sequence"]
+    if not (is_strict_int(seq) and 1 <= seq <= UINT64_MAX):
+        errors.append("sequence must be a uint64 integer >= 1")
+    else:
+        if seq == 1:
+            if "prevHash" in data:
+                errors.append("prevHash must be omitted when sequence == 1")
+        else:
+            if "prevHash" not in data:
+                errors.append("prevHash is required when sequence > 1")
+            elif not isinstance(data["prevHash"], str) or not SHA256_HEX_RE.match(data["prevHash"]):
+                errors.append("prevHash must be a 64-char lowercase hex SHA-256 string")
+
+    if not is_rfc3339(data["createdAt"]):
+        errors.append("createdAt must be a valid RFC 3339 date-time string")
+    if not isinstance(data["conflictPolicy"], str) or data["conflictPolicy"] not in ENCRYPTED_SYNC_POLICIES:
+        errors.append(f"invalid conflictPolicy: {data['conflictPolicy']!r}")
+    if data["payloadEncoding"] != "age-x25519-json-v1":
+        errors.append("payloadEncoding must equal 'age-x25519-json-v1'")
+
+    pubkey = data["signerPublicKey"]
+    if not isinstance(pubkey, str) or not B64_PUBKEY_RE.match(pubkey):
+        errors.append("signerPublicKey must be standard base64 encoding of a 32-byte Ed25519 key")
+    sig = data["signatureBase64"]
+    if not isinstance(sig, str) or not B64_SIG_RE.match(sig):
+        errors.append("signatureBase64 must be standard base64 encoding of a 64-byte Ed25519 signature")
+
+    recipients = data["recipients"]
+    if not isinstance(recipients, list) or not (1 <= len(recipients) <= 64):
+        errors.append("recipients must be a list of 1..64 age X25519 recipients")
+    else:
+        seen: set[str] = set()
+        for idx, rec in enumerate(recipients):
+            if not isinstance(rec, str) or not AGE_RECIPIENT_RE.match(rec):
+                errors.append(f"recipients[{idx}] must be a valid age1... X25519 recipient")
+            elif rec in seen:
+                errors.append(f"recipients[{idx}] is a duplicate recipient")
+            else:
+                seen.add(rec)
+
+    ct_sha = data["ciphertextSha256"]
+    if not isinstance(ct_sha, str) or not SHA256_HEX_RE.match(ct_sha):
+        errors.append("ciphertextSha256 must be a 64-char lowercase hex SHA-256 string")
+    ct_b64 = data["ciphertextBase64"]
+    if (
+        not isinstance(ct_b64, str)
+        or not (4 <= len(ct_b64) <= ENCRYPTED_SYNC_MAX_CIPHERTEXT_B64)
+        or not B64_STD_RE.match(ct_b64)
+    ):
+        errors.append("ciphertextBase64 must be valid non-empty standard base64 within 16 MiB limit")
+    elif isinstance(ct_sha, str) and SHA256_HEX_RE.match(ct_sha):
+        import base64
+        import hashlib
+
+        try:
+            raw_ct = base64.b64decode(ct_b64, validate=True)
+            if len(raw_ct) == 0 or len(raw_ct) > 16 * 1024 * 1024:
+                errors.append("decoded ciphertext size must be between 1 and 16777216 bytes")
+            else:
+                actual_sha = hashlib.sha256(raw_ct).hexdigest()
+                if actual_sha != ct_sha:
+                    errors.append(f"ciphertextSha256 mismatch: expected {ct_sha}, actual {actual_sha}")
+        except ValueError:
+            errors.append("ciphertextBase64 failed strict base64 decoding")
+
+    return errors
+
+
 def validate_compatibility_stdlib(data: object) -> list[str]:
     """Strict stdlib validator enforcing CompatibilityManifestV1 invariants."""
     errors: list[str] = []
@@ -1186,6 +1309,9 @@ def main() -> int:
     if not SESSION_LAUNCH_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {SESSION_LAUNCH_SCHEMA_PATH}")
         return 1
+    if not ENCRYPTED_SYNC_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {ENCRYPTED_SYNC_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -1232,6 +1358,14 @@ def main() -> int:
         if required_def not in session_defs:
             failures.append(f"session-launch schema missing $defs.{required_def}")
 
+    encrypted_sync_schema = json.loads(ENCRYPTED_SYNC_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if encrypted_sync_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"encrypted-sync schema $schema must be {DRAFT_2020_12}")
+    es_defs = encrypted_sync_schema.get("$defs", {})
+    for required_def in ("ConflictPolicy", "PayloadEncoding", "EncryptedEnvelopeV1"):
+        if required_def not in es_defs:
+            failures.append(f"encrypted-sync schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -1240,6 +1374,7 @@ def main() -> int:
     agent_dots_validator = None
     session_launch_validator = None
     session_status_validator = None
+    encrypted_sync_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -1248,6 +1383,7 @@ def main() -> int:
         Draft202012Validator.check_schema(compat_schema)
         Draft202012Validator.check_schema(agent_dots_schema)
         Draft202012Validator.check_schema(session_launch_schema)
+        Draft202012Validator.check_schema(encrypted_sync_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -1280,6 +1416,9 @@ def main() -> int:
         Draft202012Validator.check_schema(session_status_schema)
         session_status_validator = Draft202012Validator(
             session_status_schema, format_checker=format_checker
+        )
+        encrypted_sync_validator = Draft202012Validator(
+            encrypted_sync_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -1353,6 +1492,15 @@ def main() -> int:
         min_invalid=4,
         failures=failures,
     )
+    es_valid, es_invalid = run_fixture_suite(
+        label="encrypted-sync",
+        valid_dir=ENCRYPTED_SYNC_VALID_DIR,
+        invalid_dir=ENCRYPTED_SYNC_INVALID_DIR,
+        stdlib_fn=validate_encrypted_sync_stdlib,
+        js_validator=encrypted_sync_validator,
+        min_invalid=7,
+        failures=failures,
+    )
 
     sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not sl_crossfield_files:
@@ -1417,6 +1565,7 @@ def main() -> int:
         f"{ad_valid} valid / {ad_invalid} invalid agent-dots manifests, "
         f"{sl_valid} valid / {sl_invalid} invalid session-launch specs, "
         f"{ss_valid} valid / {ss_invalid} invalid session statuses, "
+        f"{es_valid} valid / {es_invalid} invalid encrypted sync envelopes, "
         f"compatibility.json OK)."
     )
     return 0

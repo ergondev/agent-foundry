@@ -11,6 +11,9 @@ use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
 };
+use foundry_encrypted_sync::{
+    EncryptedEnvelopeV1, EncryptedSyncError, validate_envelope as validate_encrypted_sync_envelope,
+};
 use foundry_session::{
     SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
 };
@@ -42,6 +45,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "stop-hook-v1",
     "agent-dots-v1",
     "session-launch-v1",
+    "encrypted-sync-v1",
     "compatibility-v1",
 ];
 
@@ -66,6 +70,7 @@ pub enum ContractKind {
     StopHookDecision,
     SessionLaunchSpec,
     SessionStatus,
+    EncryptedSyncEnvelope,
     Compatibility,
 }
 
@@ -80,9 +85,10 @@ impl std::str::FromStr for ContractKind {
             "stop-hook-decision" | "stop-decision" => Ok(Self::StopHookDecision),
             "session-launch-spec" | "session-launch" => Ok(Self::SessionLaunchSpec),
             "session-status" => Ok(Self::SessionStatus),
+            "encrypted-sync" | "encrypted-sync-envelope" => Ok(Self::EncryptedSyncEnvelope),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|compatibility)"
             )),
         }
     }
@@ -403,6 +409,8 @@ pub struct RepoCheckSummary {
     pub invalid_stop_decisions: usize,
     pub valid_session_launch_specs: usize,
     pub invalid_session_launch_specs: usize,
+    pub valid_encrypted_sync_envelopes: usize,
+    pub invalid_encrypted_sync_envelopes: usize,
     pub compatibility_ok: bool,
 }
 
@@ -728,6 +736,15 @@ pub fn validate_bytes(
             let status: SessionStatusV1 = serde_json::from_slice(bytes)?;
             validate_session_status(&status).map_err(|e| ValidatorError::Invalid(e.violations))
         }
+        ContractKind::EncryptedSyncEnvelope => {
+            let env: EncryptedEnvelopeV1 = serde_json::from_slice(bytes)?;
+            validate_encrypted_sync_envelope(&env).map_err(|e| match e {
+                EncryptedSyncError::ValidationFailed { violations } => {
+                    ValidatorError::Invalid(violations)
+                }
+                other => ValidatorError::Invalid(vec![other.to_string()]),
+            })
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -861,6 +878,15 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     }
     invalid_session_launch_specs += sl_crossfield_files.len();
 
+    let es_root = root.join("schemas/fixtures/encrypted-sync-v1");
+    let (valid_encrypted_sync_envelopes, invalid_encrypted_sync_envelopes) = check_suite(
+        "encrypted-sync",
+        &es_root.join("valid"),
+        &es_root.join("invalid"),
+        ContractKind::EncryptedSyncEnvelope,
+        &mut failures,
+    )?;
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -887,6 +913,8 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_stop_decisions,
         valid_session_launch_specs,
         invalid_session_launch_specs,
+        valid_encrypted_sync_envelopes,
+        invalid_encrypted_sync_envelopes,
         compatibility_ok,
     })
 }

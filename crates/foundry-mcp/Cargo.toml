@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 foundry-delivery.workspace = true
+foundry-encrypted-sync.workspace = true
 foundry-session.workspace = true
 foundry-stop-hook.workspace = true
 foundry-validator.workspace = true

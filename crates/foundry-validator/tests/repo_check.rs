@@ -16,6 +16,8 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_stop_decisions >= 4);
     assert!(summary.valid_session_launch_specs >= 4);
     assert!(summary.invalid_session_launch_specs >= 7);
+    assert!(summary.valid_encrypted_sync_envelopes >= 3);
+    assert!(summary.invalid_encrypted_sync_envelopes >= 7);
     assert!(summary.compatibility_ok);
 }
 
@@ -49,6 +51,12 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaVersion": "agent-foundry.session-launch.v1",
                 "version": "1.0.0",
                 "schemaPath": "schemas/session-launch-v1.schema.json",
+                "specPath": null
+            },
+            "encrypted-sync-v1": {
+                "schemaVersion": "agent-foundry.encrypted-sync.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/encrypted-sync-v1.schema.json",
                 "specPath": null
             },
             "compatibility-v1": {

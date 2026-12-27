@@ -6,7 +6,7 @@ use foundry_validator::{ContractKind, check_repo, read_path_or_stdin, validate_b
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, compatibility"
+        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, encrypted-sync, compatibility"
     );
 }
 
@@ -35,7 +35,7 @@ fn run() -> Result<(), String> {
         [cmd, root] if cmd == "check-repo" => {
             let summary = check_repo(Path::new(root)).map_err(|e| e.to_string())?;
             println!(
-                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, compatibility.json={}",
+                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, {} valid / {} invalid encrypted sync envelopes, compatibility.json={}",
                 summary.valid_envelopes,
                 summary.invalid_envelopes,
                 summary.valid_events,
@@ -46,6 +46,8 @@ fn run() -> Result<(), String> {
                 summary.invalid_stop_decisions,
                 summary.valid_session_launch_specs,
                 summary.invalid_session_launch_specs,
+                summary.valid_encrypted_sync_envelopes,
+                summary.invalid_encrypted_sync_envelopes,
                 summary.compatibility_ok,
             );
             Ok(())

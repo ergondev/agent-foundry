@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/foundry-delivery",
+    "crates/foundry-encrypted-sync",
     "crates/foundry-session",
     "crates/foundry-stop-hook",
     "crates/foundry-validator",
@@ -17,6 +18,7 @@ repository = "https://github.com/ergondev/agent-foundry"
 
 [workspace.dependencies]
 foundry-delivery = { path = "crates/foundry-delivery" }
+foundry-encrypted-sync = { path = "crates/foundry-encrypted-sync" }
 foundry-session = { path = "crates/foundry-session" }
 foundry-stop-hook = { path = "crates/foundry-stop-hook" }
 foundry-validator = { path = "crates/foundry-validator" }
