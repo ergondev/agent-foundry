@@ -40,6 +40,10 @@ Agent Foundry repository under `ergondev`.
 - [`crates/foundry-validator`](crates/foundry-validator): Bounded-read (2 MiB max) validator library and `foundry-validate` CLI (`validate <kind> <path|->`, `check-repo <root>`).
 - [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, `foundry_validate_session_launch`, `foundry_validate_encrypted_sync`, `foundry_validate_approval_contract`, and `foundry_compatibility`.
 
+## Icon Family (`assets/icons/`)
+
+- [`assets/icons/`](assets/icons/README.md): Canonical **Live Trace** animated SVG (`idle`, `thinking`, `success`, `error`, full 128 px and `.small` 32 px cuts) and transparent PNG (`16`, `32`, `128`, `512` px) icon family for all 12 active `ergondev/*` repositories, with [`assets/icons/manifest.json`](assets/icons/manifest.json).
+
 ## Validation
 
 Run the schema, fixture, compatibility, and public-repo hygiene checks locally:
