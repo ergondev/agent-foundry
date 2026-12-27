@@ -42,6 +42,7 @@ Upstream `ergondev/agent-resource` exposes the canonical schema via:
 
 - **Format assertion:** Validators MUST enable Draft 2020-12 `format` assertion for `date-time` (`expires_at` and `decided_at` must be valid RFC 3339 timestamps).
 - **Duplicate keys:** Strict JSON parsers reject duplicate object keys at any nesting depth.
+- **Strictness note:** The Rust and Python validators fail safe by rejecting float-encoded integers (for example `1.0`) and lowercase `t`/`z` RFC 3339 delimiters even where lenient JSON Schema engines accept them.
 - **Semantic validation:** Schema validation covers structural shape and format only. Callers consuming decisions MUST also enforce full semantic validation via upstream `validate_structured_decision` in `ergondev/agent-resource` (for example, confirming `actor_kind == "owner"`, `settled == true`, matching `approval_id` and canonical `request_hash`, and empty `granted.extra`).
 
 ## 5. Validation in `agent-foundry`

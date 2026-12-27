@@ -696,15 +696,27 @@ fn call_validate_encrypted_sync(args: &mut Map<String, Value>) -> Result<(bool, 
 }
 
 fn call_validate_approval_contract(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    const MAX_MCP_ERRORS: usize = 32;
     let payload = args
         .remove("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
     match validate_approval_contract_value(&payload) {
         Ok(()) => Ok((false, json!({ "valid": true, "kind": "approval-contract" }))),
-        Err(errors) => Ok((
-            true,
-            json!({ "valid": false, "kind": "approval-contract", "errors": errors }),
-        )),
+        Err(errors) => {
+            let truncated = errors.len() > MAX_MCP_ERRORS;
+            let mut capped: Vec<String> = errors
+                .iter()
+                .take(MAX_MCP_ERRORS)
+                .map(|e| sanitize_and_cap_error(e))
+                .collect();
+            if truncated {
+                capped.push("additional validation errors omitted".to_string());
+            }
+            Ok((
+                true,
+                json!({ "valid": false, "kind": "approval-contract", "errors": capped }),
+            ))
+        }
     }
 }
 

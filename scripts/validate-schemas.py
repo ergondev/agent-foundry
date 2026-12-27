@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import math
 import re
 import sys
 from datetime import datetime
@@ -225,7 +226,7 @@ def is_strict_int(value: object) -> bool:
 
 
 def load_json_no_duplicates(text: str) -> object:
-    """Parse JSON while rejecting duplicate object keys at any nesting depth."""
+    """Parse JSON while rejecting duplicate object keys and non-finite constants."""
 
     def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
         obj: dict[str, object] = {}
@@ -235,11 +236,17 @@ def load_json_no_duplicates(text: str) -> object:
             obj[key] = value
         return obj
 
-    return json.loads(text, object_pairs_hook=reject_duplicates)
+    def reject_non_finite(token: str) -> None:
+        raise ValueError(f"non-finite JSON number: {token!r}")
+
+    return json.loads(text, object_pairs_hook=reject_duplicates, parse_constant=reject_non_finite)
 
 
 def is_rfc3339(value: object) -> bool:
     if not isinstance(value, str) or not RFC3339_RE.match(value):
+        return False
+    hour = int(value[11:13])
+    if hour >= 24:
         return False
     if not value.endswith("Z"):
         offset_hour = int(value[-5:-3])
@@ -1060,7 +1067,7 @@ def _is_u64(value: object) -> bool:
 
 
 def _is_json_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _validate_approval_action_kind(errors: list[str], field: str, value: object) -> None:

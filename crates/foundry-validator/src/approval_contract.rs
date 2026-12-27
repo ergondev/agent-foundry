@@ -7,6 +7,10 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
+const MAX_VALIDATION_ERRORS: usize = 32;
+const MAX_ECHOED_CHARS: usize = 64;
+const OMITTED_ERRORS_NOTE: &str = "additional validation errors omitted";
+
 const APPROVAL_GRANT_SCOPES: &[&str] = &["one_shot", "same_thread", "thread_tree"];
 const DECISION_STATUSES: &[&str] = &["approved", "declined"];
 const DECISION_ACTOR_KINDS: &[&str] = &["owner", "agent", "system"];
@@ -140,31 +144,85 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
     }
 }
 
+fn sanitize_label(value: &str) -> String {
+    let mut out = String::new();
+    for (count, ch) in value.chars().enumerate() {
+        if count >= MAX_ECHOED_CHARS {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_error(errors: &mut Vec<String>, msg: String) -> bool {
+    if errors.len() < MAX_VALIDATION_ERRORS {
+        errors.push(msg);
+        true
+    } else {
+        false
+    }
+}
+
+fn finalize_errors(mut errors: Vec<String>, truncated: bool) -> Vec<String> {
+    if truncated {
+        errors.push(OMITTED_ERRORS_NOTE.to_string());
+    }
+    errors
+}
+
 fn check_keys(
     obj: &Map<String, Value>,
     required: &[&str],
     optional: &[&str],
     prefix: &str,
     errors: &mut Vec<String>,
-) {
+) -> bool {
     let mut missing = Vec::new();
     for &req in required {
         if !obj.contains_key(req) {
             missing.push(req);
         }
     }
-    if !missing.is_empty() {
-        errors.push(format!("{prefix}missing required fields: {missing:?}"));
+    if !missing.is_empty()
+        && !push_error(
+            errors,
+            format!("{prefix}missing required fields: {missing:?}"),
+        )
+    {
+        return true;
     }
     let mut extra = Vec::new();
     for key in obj.keys() {
         if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-            extra.push(key.as_str());
+            extra.push(sanitize_label(key));
+            if extra.len() >= MAX_VALIDATION_ERRORS {
+                break;
+            }
         }
     }
     if !extra.is_empty() {
-        errors.push(format!("{prefix}unexpected fields: {extra:?}"));
+        let mut msg = format!("{prefix}unexpected fields: {extra:?}");
+        if obj
+            .keys()
+            .filter(|k| !required.contains(&k.as_str()) && !optional.contains(&k.as_str()))
+            .count()
+            > extra.len()
+        {
+            msg.push_str(" (truncated)");
+        }
+        if !push_error(errors, msg) {
+            return true;
+        }
     }
+    errors.len() >= MAX_VALIDATION_ERRORS
 }
 
 fn is_schema_version_one(val: &Value) -> bool {
@@ -234,7 +292,7 @@ pub fn is_valid_rfc3339(s: &str) -> bool {
         return false;
     };
 
-    if !(1..=12).contains(&month) {
+    if year == 0 || !(1..=12).contains(&month) {
         return false;
     }
     let max_day = match month {
@@ -278,12 +336,13 @@ pub fn is_valid_rfc3339(s: &str) -> bool {
     false
 }
 
-fn validate_subject(val: &Value, errors: &mut Vec<String>) {
+fn validate_subject(val: &Value, errors: &mut Vec<String>) -> bool {
     let Some(obj) = val.as_object() else {
-        errors.push("subject must be an object".to_string());
-        return;
+        return !push_error(errors, "subject must be an object".to_string());
     };
-    check_keys(obj, SUBJECT_REQUIRED, SUBJECT_OPTIONAL, "subject ", errors);
+    if check_keys(obj, SUBJECT_REQUIRED, SUBJECT_OPTIONAL, "subject ", errors) {
+        return true;
+    }
     for field in [
         "node",
         "namespace",
@@ -295,24 +354,32 @@ fn validate_subject(val: &Value, errors: &mut Vec<String>) {
     ] {
         if let Some(v) = obj.get(field)
             && !v.is_string()
+            && !push_error(errors, format!("subject.{field} must be a string"))
         {
-            errors.push(format!("subject.{field} must be a string"));
+            return true;
         }
     }
     if let Some(lineage) = obj.get("lineage") {
         match lineage.as_array() {
             Some(arr) if arr.iter().all(Value::is_string) => {}
-            _ => errors.push("subject.lineage must be an array of strings".to_string()),
+            _ => {
+                if !push_error(
+                    errors,
+                    "subject.lineage must be an array of strings".to_string(),
+                ) {
+                    return true;
+                }
+            }
         }
     }
+    errors.len() >= MAX_VALIDATION_ERRORS
 }
 
-fn validate_memory_headroom(val: &Value, prefix: &str, errors: &mut Vec<String>) {
+fn validate_memory_headroom(val: &Value, prefix: &str, errors: &mut Vec<String>) -> bool {
     let Some(obj) = val.as_object() else {
-        errors.push(format!("{prefix} must be an object"));
-        return;
+        return !push_error(errors, format!("{prefix} must be an object"));
     };
-    check_keys(
+    if check_keys(
         obj,
         &[
             "host_total_bytes",
@@ -322,42 +389,52 @@ fn validate_memory_headroom(val: &Value, prefix: &str, errors: &mut Vec<String>)
         &["psi_some_avg60", "psi_full_avg60"],
         &format!("{prefix} "),
         errors,
-    );
+    ) {
+        return true;
+    }
     for field in ["host_total_bytes", "host_available_bytes"] {
         if let Some(v) = obj.get(field)
             && !is_u64(v)
+            && !push_error(errors, format!("{prefix}.{field} must be a uint64 integer"))
         {
-            errors.push(format!("{prefix}.{field} must be a uint64 integer"));
+            return true;
         }
     }
     if let Some(v) = obj.get("host_reserve_ratio")
         && !is_json_number(v)
+        && !push_error(
+            errors,
+            format!("{prefix}.host_reserve_ratio must be a number"),
+        )
     {
-        errors.push(format!("{prefix}.host_reserve_ratio must be a number"));
+        return true;
     }
     for field in ["psi_some_avg60", "psi_full_avg60"] {
         if let Some(v) = obj.get(field)
             && !v.is_null()
             && !is_json_number(v)
+            && !push_error(errors, format!("{prefix}.{field} must be a number or null"))
         {
-            errors.push(format!("{prefix}.{field} must be a number or null"));
+            return true;
         }
     }
+    errors.len() >= MAX_VALIDATION_ERRORS
 }
 
-fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
+fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) -> bool {
     let prefix = format!("controls[{idx}]");
     let Some(obj) = val.as_object() else {
-        errors.push(format!("{prefix} must be an object"));
-        return;
+        return !push_error(errors, format!("{prefix} must be an object"));
     };
     let Some(ctype) = obj.get("type").and_then(Value::as_str) else {
-        errors.push(format!("{prefix}.type must be a string discriminator"));
-        return;
+        return !push_error(
+            errors,
+            format!("{prefix}.type must be a string discriminator"),
+        );
     };
     match ctype {
         "duration_select" => {
-            check_keys(
+            if check_keys(
                 obj,
                 &[
                     "type",
@@ -371,37 +448,47 @@ fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
                 &["allow_custom"],
                 &format!("{prefix} "),
                 errors,
-            );
+            ) {
+                return true;
+            }
             for field in ["id", "label"] {
                 if let Some(v) = obj.get(field)
                     && !v.is_string()
+                    && !push_error(errors, format!("{prefix}.{field} must be a string"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a string"));
+                    return true;
                 }
             }
             if let Some(opts) = obj.get("options_secs") {
                 match opts.as_array() {
                     Some(arr) if arr.iter().all(is_u64) => {}
-                    _ => errors.push(format!(
-                        "{prefix}.options_secs must be an array of uint64 integers"
-                    )),
+                    _ => {
+                        if !push_error(
+                            errors,
+                            format!("{prefix}.options_secs must be an array of uint64 integers"),
+                        ) {
+                            return true;
+                        }
+                    }
                 }
             }
             for field in ["requested_secs", "min_secs", "max_secs"] {
                 if let Some(v) = obj.get(field)
                     && !is_u64(v)
+                    && !push_error(errors, format!("{prefix}.{field} must be a uint64 integer"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a uint64 integer"));
+                    return true;
                 }
             }
             if let Some(v) = obj.get("allow_custom")
                 && !v.is_boolean()
+                && !push_error(errors, format!("{prefix}.allow_custom must be a boolean"))
             {
-                errors.push(format!("{prefix}.allow_custom must be a boolean"));
+                return true;
             }
         }
         "memory_slider" => {
-            check_keys(
+            if check_keys(
                 obj,
                 &[
                     "type",
@@ -416,12 +503,15 @@ fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
                 &["headroom"],
                 &format!("{prefix} "),
                 errors,
-            );
+            ) {
+                return true;
+            }
             for field in ["id", "label"] {
                 if let Some(v) = obj.get(field)
                     && !v.is_string()
+                    && !push_error(errors, format!("{prefix}.{field} must be a string"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a string"));
+                    return true;
                 }
             }
             for field in [
@@ -433,18 +523,20 @@ fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
             ] {
                 if let Some(v) = obj.get(field)
                     && !is_u64(v)
+                    && !push_error(errors, format!("{prefix}.{field} must be a uint64 integer"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a uint64 integer"));
+                    return true;
                 }
             }
             if let Some(v) = obj.get("headroom")
                 && !v.is_null()
+                && validate_memory_headroom(v, &format!("{prefix}.headroom"), errors)
             {
-                validate_memory_headroom(v, &format!("{prefix}.headroom"), errors);
+                return true;
             }
         }
         "cpu_slider" => {
-            check_keys(
+            if check_keys(
                 obj,
                 &[
                     "type",
@@ -459,12 +551,15 @@ fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
                 &[],
                 &format!("{prefix} "),
                 errors,
-            );
+            ) {
+                return true;
+            }
             for field in ["id", "label"] {
                 if let Some(v) = obj.get(field)
                     && !v.is_string()
+                    && !push_error(errors, format!("{prefix}.{field} must be a string"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a string"));
+                    return true;
                 }
             }
             for field in [
@@ -476,111 +571,167 @@ fn validate_control(val: &Value, idx: usize, errors: &mut Vec<String>) {
             ] {
                 if let Some(v) = obj.get(field)
                     && !is_u64(v)
+                    && !push_error(errors, format!("{prefix}.{field} must be a uint64 integer"))
                 {
-                    errors.push(format!("{prefix}.{field} must be a uint64 integer"));
+                    return true;
                 }
             }
         }
-        other => errors.push(format!("{prefix}.type invalid: {other:?}")),
+        other => {
+            if !push_error(
+                errors,
+                format!("{prefix}.type invalid: {:?}", sanitize_label(other)),
+            ) {
+                return true;
+            }
+        }
     }
+    errors.len() >= MAX_VALIDATION_ERRORS
 }
 
 fn validate_request(obj: &Map<String, Value>) -> Vec<String> {
     let mut errors = Vec::new();
-    check_keys(obj, REQUEST_REQUIRED, REQUEST_OPTIONAL, "", &mut errors);
+    let _ = check_keys(obj, REQUEST_REQUIRED, REQUEST_OPTIONAL, "", &mut errors);
     if !errors.is_empty() {
         return errors;
     }
 
+    let mut truncated = false;
     if !is_schema_version_one(&obj["schema_version"]) {
-        errors.push("schema_version must equal integer 1".to_string());
+        truncated |= !push_error(
+            &mut errors,
+            "schema_version must equal integer 1".to_string(),
+        );
     }
-    if !is_valid_approval_id(&obj["approval_id"]) {
-        errors.push("approval_id must match ^[A-Za-z0-9_-]{1,128}$".to_string());
+    if !truncated && !is_valid_approval_id(&obj["approval_id"]) {
+        truncated |= !push_error(
+            &mut errors,
+            "approval_id must match ^[A-Za-z0-9_-]{1,128}$".to_string(),
+        );
     }
-    match obj["request_hash"].as_str() {
-        Some("") => {}
-        Some(h) if is_sha256_hex_64(h) => {}
-        _ => errors.push("request_hash must be empty or 64 lowercase hex chars".to_string()),
-    }
-    if !is_valid_action_kind(&obj["action"]) {
-        errors.push("action must be a non-empty string".to_string());
-    }
-    if !obj["grant_scope"]
-        .as_str()
-        .is_some_and(|s| APPROVAL_GRANT_SCOPES.contains(&s))
-    {
-        errors.push("invalid grant_scope".to_string());
-    }
-    for field in ["title", "summary"] {
-        if !obj[field].is_string() {
-            errors.push(format!("{field} must be a string"));
+    if !truncated {
+        match obj["request_hash"].as_str() {
+            Some("") => {}
+            Some(h) if is_sha256_hex_64(h) => {}
+            _ => {
+                truncated |= !push_error(
+                    &mut errors,
+                    "request_hash must be empty or 64 lowercase hex chars".to_string(),
+                );
+            }
         }
     }
-    if let Some(v) = obj.get("reason")
+    if !truncated && !is_valid_action_kind(&obj["action"]) {
+        truncated |= !push_error(&mut errors, "action must be a non-empty string".to_string());
+    }
+    if !truncated
+        && !obj["grant_scope"]
+            .as_str()
+            .is_some_and(|s| APPROVAL_GRANT_SCOPES.contains(&s))
+    {
+        truncated |= !push_error(&mut errors, "invalid grant_scope".to_string());
+    }
+    for field in ["title", "summary"] {
+        if !truncated && !obj[field].is_string() {
+            truncated |= !push_error(&mut errors, format!("{field} must be a string"));
+        }
+    }
+    if !truncated
+        && let Some(v) = obj.get("reason")
         && !v.is_string()
     {
-        errors.push("reason must be a string".to_string());
+        truncated |= !push_error(&mut errors, "reason must be a string".to_string());
     }
-    if !obj["expires_at"].as_str().is_some_and(is_valid_rfc3339) {
-        errors.push("expires_at must be a valid RFC 3339 date-time string".to_string());
+    if !truncated && !obj["expires_at"].as_str().is_some_and(is_valid_rfc3339) {
+        truncated |= !push_error(
+            &mut errors,
+            "expires_at must be a valid RFC 3339 date-time string".to_string(),
+        );
     }
-    validate_subject(&obj["subject"], &mut errors);
-    if let Some(controls) = obj.get("controls") {
+    if !truncated {
+        truncated |= validate_subject(&obj["subject"], &mut errors);
+    }
+    if !truncated && let Some(controls) = obj.get("controls") {
         match controls.as_array() {
             Some(arr) => {
                 for (idx, ctrl) in arr.iter().enumerate() {
-                    validate_control(ctrl, idx, &mut errors);
+                    if errors.len() >= MAX_VALIDATION_ERRORS {
+                        truncated = true;
+                        break;
+                    }
+                    if validate_control(ctrl, idx, &mut errors) && idx + 1 < arr.len() {
+                        truncated = true;
+                        break;
+                    }
                 }
             }
-            None => errors.push("controls must be an array".to_string()),
+            None => {
+                truncated |= !push_error(&mut errors, "controls must be an array".to_string());
+            }
         }
     }
-    errors
+    finalize_errors(errors, truncated)
 }
 
 fn validate_decision(obj: &Map<String, Value>) -> Vec<String> {
     let mut errors = Vec::new();
-    check_keys(obj, DECISION_REQUIRED, DECISION_OPTIONAL, "", &mut errors);
+    let _ = check_keys(obj, DECISION_REQUIRED, DECISION_OPTIONAL, "", &mut errors);
     if !errors.is_empty() {
         return errors;
     }
 
+    let mut truncated = false;
     if !is_schema_version_one(&obj["schema_version"]) {
-        errors.push("schema_version must equal integer 1".to_string());
+        truncated |= !push_error(
+            &mut errors,
+            "schema_version must equal integer 1".to_string(),
+        );
     }
-    if !is_valid_approval_id(&obj["approval_id"]) {
-        errors.push("approval_id must match ^[A-Za-z0-9_-]{1,128}$".to_string());
+    if !truncated && !is_valid_approval_id(&obj["approval_id"]) {
+        truncated |= !push_error(
+            &mut errors,
+            "approval_id must match ^[A-Za-z0-9_-]{1,128}$".to_string(),
+        );
     }
-    if !obj["request_hash"].as_str().is_some_and(is_sha256_hex_64) {
-        errors.push("request_hash must be 64 lowercase hex chars".to_string());
+    if !truncated && !obj["request_hash"].as_str().is_some_and(is_sha256_hex_64) {
+        truncated |= !push_error(
+            &mut errors,
+            "request_hash must be 64 lowercase hex chars".to_string(),
+        );
     }
-    if !obj["decision"]
-        .as_str()
-        .is_some_and(|s| DECISION_STATUSES.contains(&s))
+    if !truncated
+        && !obj["decision"]
+            .as_str()
+            .is_some_and(|s| DECISION_STATUSES.contains(&s))
     {
-        errors.push("invalid decision".to_string());
+        truncated |= !push_error(&mut errors, "invalid decision".to_string());
     }
-    if !obj["decided_by"].is_string() {
-        errors.push("decided_by must be a string".to_string());
+    if !truncated && !obj["decided_by"].is_string() {
+        truncated |= !push_error(&mut errors, "decided_by must be a string".to_string());
     }
-    if !obj["actor_kind"]
-        .as_str()
-        .is_some_and(|s| DECISION_ACTOR_KINDS.contains(&s))
+    if !truncated
+        && !obj["actor_kind"]
+            .as_str()
+            .is_some_and(|s| DECISION_ACTOR_KINDS.contains(&s))
     {
-        errors.push("invalid actor_kind".to_string());
+        truncated |= !push_error(&mut errors, "invalid actor_kind".to_string());
     }
-    if !obj["decided_at"].as_str().is_some_and(is_valid_rfc3339) {
-        errors.push("decided_at must be a valid RFC 3339 date-time string".to_string());
+    if !truncated && !obj["decided_at"].as_str().is_some_and(is_valid_rfc3339) {
+        truncated |= !push_error(
+            &mut errors,
+            "decided_at must be a valid RFC 3339 date-time string".to_string(),
+        );
     }
-    if !obj["settled"].is_boolean() {
-        errors.push("settled must be a boolean".to_string());
+    if !truncated && !obj["settled"].is_boolean() {
+        truncated |= !push_error(&mut errors, "settled must be a boolean".to_string());
     }
-    if let Some(granted) = obj.get("granted") {
+    if !truncated && let Some(granted) = obj.get("granted") {
         match granted.as_object() {
-            None => errors.push("granted must be an object".to_string()),
+            None => {
+                truncated |= !push_error(&mut errors, "granted must be an object".to_string());
+            }
             Some(g) => {
-                check_keys(
+                truncated |= check_keys(
                     g,
                     &[],
                     &["duration_seconds", "memory_bytes", "cpu_millis", "extra"],
@@ -588,40 +739,70 @@ fn validate_decision(obj: &Map<String, Value>) -> Vec<String> {
                     &mut errors,
                 );
                 for field in ["duration_seconds", "memory_bytes", "cpu_millis"] {
-                    if let Some(v) = g.get(field)
+                    if !truncated
+                        && let Some(v) = g.get(field)
                         && !v.is_null()
                         && !is_u64(v)
                     {
-                        errors.push(format!("granted.{field} must be a uint64 integer or null"));
+                        truncated |= !push_error(
+                            &mut errors,
+                            format!("granted.{field} must be a uint64 integer or null"),
+                        );
                     }
                 }
-                if let Some(extra) = g.get("extra")
+                if !truncated
+                    && let Some(extra) = g.get("extra")
                     && !extra.as_object().is_some_and(Map::is_empty)
                 {
-                    errors.push("granted.extra must be an empty object".to_string());
+                    truncated |= !push_error(
+                        &mut errors,
+                        "granted.extra must be an empty object".to_string(),
+                    );
                 }
             }
         }
     }
-    if let Some(v) = obj.get("reason")
+    if !truncated
+        && let Some(v) = obj.get("reason")
         && !v.is_null()
         && !v.is_string()
     {
-        errors.push("reason must be a string or null".to_string());
+        truncated |= !push_error(&mut errors, "reason must be a string or null".to_string());
     }
-    if let Some(v) = obj.get("action")
+    if !truncated
+        && let Some(v) = obj.get("action")
         && !v.is_null()
         && !is_valid_action_kind(v)
     {
-        errors.push("action must be a non-empty string or null".to_string());
+        truncated |= !push_error(
+            &mut errors,
+            "action must be a non-empty string or null".to_string(),
+        );
     }
-    if let Some(v) = obj.get("thread_id")
+    if !truncated
+        && let Some(v) = obj.get("thread_id")
         && !v.is_null()
         && !v.is_string()
     {
-        errors.push("thread_id must be a string or null".to_string());
+        truncated |= !push_error(
+            &mut errors,
+            "thread_id must be a string or null".to_string(),
+        );
     }
-    errors
+    finalize_errors(errors, truncated)
+}
+
+fn summarize_errors(label: &str, errs: &[String]) -> String {
+    let joined = errs.join("; ");
+    let mut out = format!("{label}: ");
+    for (count, ch) in joined.chars().enumerate() {
+        if count >= 512 {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Validates a parsed JSON value against the `approval-contract-v1` `oneOf` schema.
@@ -640,8 +821,8 @@ pub fn validate_approval_contract_value(value: &Value) -> Result<(), Vec<String>
                 .to_string(),
         ]),
         (false, false) => Err(vec![
-            format!("request: {req_errors:?}"),
-            format!("decision: {dec_errors:?}"),
+            summarize_errors("request", &req_errors),
+            summarize_errors("decision", &dec_errors),
         ]),
     }
 }

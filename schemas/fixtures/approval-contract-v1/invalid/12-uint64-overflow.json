@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "approval_id": "apr_bad_012",
+  "request_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "decision": "approved",
+  "decided_by": "owner@example.com",
+  "actor_kind": "owner",
+  "decided_at": "2026-12-27T15:05:12Z",
+  "settled": true,
+  "granted": {
+    "memory_bytes": 18446744073709551616
+  }
+}
