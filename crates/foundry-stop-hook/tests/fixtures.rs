@@ -281,4 +281,46 @@ fn strict_deserialization_rejects_missing_required_nullables_arrays_and_null_opt
         "truncated": null
     }"#;
     assert!(serde_json::from_str::<StopHookRequestV1>(null_truncated).is_err());
+
+    // M1: object-form enum variants must be rejected for runtime, status, decision, severity.
+    let obj_runtime = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "event": "stop",
+        "runtime": {"codex": null},
+        "sessionId": "s",
+        "threadId": "t",
+        "runId": "r",
+        "role": "orchestrator",
+        "delegated": false,
+        "pinnedSkills": [],
+        "stopHookAttempt": 0,
+        "maxStopHookAttempts": 1,
+        "stopHookActive": false,
+        "assistantOutput": "",
+        "toolCallsInTurn": [],
+        "transcriptPath": null,
+        "pendingQuestionIds": []
+    }"#;
+    assert!(serde_json::from_str::<StopHookRequestV1>(obj_runtime).is_err());
+
+    let obj_status = r#"{"toolName":"x","status":{"ok":null}}"#;
+    assert!(serde_json::from_str::<ToolCallSummaryV1>(obj_status).is_err());
+
+    let obj_decision = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "decision": {"allow": null},
+        "gateId": null,
+        "reason": null,
+        "severity": "enforce"
+    }"#;
+    assert!(serde_json::from_str::<StopHookDecisionV1>(obj_decision).is_err());
+
+    let obj_severity = r#"{
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "decision": "block",
+        "gateId": "g1",
+        "reason": "fix",
+        "severity": {"warn": null}
+    }"#;
+    assert!(serde_json::from_str::<StopHookDecisionV1>(obj_severity).is_err());
 }

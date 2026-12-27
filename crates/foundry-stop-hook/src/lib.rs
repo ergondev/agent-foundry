@@ -24,7 +24,7 @@ pub const MAX_REQUEST_BYTES: usize = 2_097_152;
 pub const MAX_DECISION_BYTES: usize = 65_536;
 
 /// Supported coding-agent runtime identifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum RuntimeKind {
     #[serde(rename = "claude-code")]
     ClaudeCode,
@@ -40,13 +40,82 @@ pub enum RuntimeKind {
     Custom,
 }
 
+impl<'de> Deserialize<'de> for RuntimeKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RuntimeKindVisitor;
+
+        impl Visitor<'_> for RuntimeKindVisitor {
+            type Value = RuntimeKind;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a RuntimeKind string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "claude-code" => Ok(RuntimeKind::ClaudeCode),
+                    "codex" => Ok(RuntimeKind::Codex),
+                    "antigravity" => Ok(RuntimeKind::Antigravity),
+                    "opencode" => Ok(RuntimeKind::OpenCode),
+                    "acp" => Ok(RuntimeKind::Acp),
+                    "custom" => Ok(RuntimeKind::Custom),
+                    _ => Err(E::custom(
+                        "invalid runtime (expected claude-code|codex|antigravity|opencode|acp|custom)",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(RuntimeKindVisitor)
+    }
+}
+
 /// Execution outcome of a single tool call in the turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolCallStatus {
     Ok,
     Error,
     Denied,
+}
+
+impl<'de> Deserialize<'de> for ToolCallStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ToolCallStatusVisitor;
+
+        impl Visitor<'_> for ToolCallStatusVisitor {
+            type Value = ToolCallStatus;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ToolCallStatus string (ok|error|denied)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "ok" => Ok(ToolCallStatus::Ok),
+                    "error" => Ok(ToolCallStatus::Error),
+                    "denied" => Ok(ToolCallStatus::Denied),
+                    _ => Err(E::custom(
+                        "invalid tool call status (expected ok|error|denied)",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(ToolCallStatusVisitor)
+    }
 }
 
 /// Maximum violations collected before stopping further error accumulation.
@@ -402,19 +471,79 @@ impl<'de> Deserialize<'de> for StopHookRequestV1 {
 }
 
 /// Decision action returned by a stop hook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecisionKind {
     Allow,
     Block,
 }
 
+impl<'de> Deserialize<'de> for DecisionKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DecisionKindVisitor;
+
+        impl Visitor<'_> for DecisionKindVisitor {
+            type Value = DecisionKind;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a DecisionKind string (allow|block)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "allow" => Ok(DecisionKind::Allow),
+                    "block" => Ok(DecisionKind::Block),
+                    _ => Err(E::custom("invalid decision (expected allow|block)")),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(DecisionKindVisitor)
+    }
+}
+
 /// Enforcement severity for a stop hook decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Enforce,
     Warn,
+}
+
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SeverityVisitor;
+
+        impl Visitor<'_> for SeverityVisitor {
+            type Value = Severity;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Severity string (enforce|warn)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "enforce" => Ok(Severity::Enforce),
+                    "warn" => Ok(Severity::Warn),
+                    _ => Err(E::custom("invalid severity (expected enforce|warn)")),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(SeverityVisitor)
+    }
 }
 
 /// Canonical turn-end stop hook decision payload (`StopHookDecisionV1`).
@@ -506,7 +635,7 @@ impl<'de> Deserialize<'de> for StopHookDecisionV1 {
 }
 
 /// Output flavour expected by a host runtime adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum ProviderFlavour {
     #[serde(rename = "canonical")]
     Canonical,
@@ -518,6 +647,36 @@ pub enum ProviderFlavour {
     AgyStop,
     #[serde(rename = "exit2")]
     Exit2,
+}
+
+impl<'de> Deserialize<'de> for ProviderFlavour {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProviderFlavourVisitor;
+
+        impl Visitor<'_> for ProviderFlavourVisitor {
+            type Value = ProviderFlavour;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ProviderFlavour string (canonical|claude|codex|agy-stop|exit2)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                value.parse().map_err(|_| {
+                    E::custom(
+                        "invalid provider flavour (expected canonical|claude|codex|agy-stop|exit2)",
+                    )
+                })
+            }
+        }
+
+        deserializer.deserialize_str(ProviderFlavourVisitor)
+    }
 }
 
 impl fmt::Display for ProviderFlavour {
@@ -734,6 +893,12 @@ pub fn validate_decision(decision: &StopHookDecisionV1) -> Result<(), Validation
                 _ => v.push("block requires non-empty reason <= 8192 chars".to_string()),
             }
         }
+    }
+
+    if serde_json::to_vec(decision).map_or(true, |b| b.len() > MAX_DECISION_BYTES) {
+        v.push(format!(
+            "serialized StopHookDecisionV1 exceeds {MAX_DECISION_BYTES} bytes"
+        ));
     }
 
     ValidationError::from_violations(v)

@@ -212,4 +212,34 @@ fn rejects_incomplete_decision_and_non_string_tool_args() {
         }),
     );
     assert_eq!(bad_kind["error"]["code"], -32602);
+
+    // M2: duplicate object keys in raw JSON-RPC line must be rejected with -32700.
+    let dup_line = r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"foundry_validate_stop_hook","arguments":{"kind":"decision","flavour":"claude","payload":{"schemaVersion":"agent-foundry.stop-hook.v1","decision":"block","gateId":"g1","reason":"fix","severity":"enforce","severity":"warn"}}}}"#;
+    let dup_reply: Value = serde_json::from_str(&server.handle_line(dup_line).expect("reply"))
+        .expect("valid json error");
+    assert_eq!(dup_reply["error"]["code"], -32700);
+
+    // M1: object-form enum variant over MCP must fail validation.
+    let obj_enum = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_stop_hook",
+                "arguments": {
+                    "kind": "decision",
+                    "payload": {
+                        "schemaVersion": "agent-foundry.stop-hook.v1",
+                        "decision": {"allow": null},
+                        "gateId": null,
+                        "reason": null,
+                        "severity": "enforce"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(obj_enum["result"]["isError"], true);
 }

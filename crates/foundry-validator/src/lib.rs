@@ -230,6 +230,42 @@ impl<'de> Deserialize<'de> for PeerEntryV1 {
     }
 }
 
+/// Wrapper around `BTreeMap<String, V>` whose `Deserialize` rejects duplicate keys.
+struct StrictBTreeMap<V>(BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for StrictBTreeMap<V> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for StrictMapVisitor<V> {
+            type Value = StrictBTreeMap<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, V>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom("duplicate key in object"));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictBTreeMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(StrictMapVisitor(std::marker::PhantomData))
+    }
+}
+
 /// Parsed `compatibility.json` manifest (`agent-foundry.compatibility.v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -297,13 +333,15 @@ impl<'de> Deserialize<'de> for CompatibilityManifestV1 {
                             if contracts.is_some() {
                                 return Err(de::Error::duplicate_field("contracts"));
                             }
-                            contracts = Some(map.next_value()?);
+                            let parsed: StrictBTreeMap<ContractEntryV1> = map.next_value()?;
+                            contracts = Some(parsed.0);
                         }
                         "peers" => {
                             if peers.is_some() {
                                 return Err(de::Error::duplicate_field("peers"));
                             }
-                            peers = Some(map.next_value()?);
+                            let parsed: StrictBTreeMap<PeerEntryV1> = map.next_value()?;
+                            peers = Some(parsed.0);
                         }
                         _ => {
                             return Err(de::Error::custom(
@@ -399,9 +437,15 @@ fn push_violation(v: &mut Vec<String>, msg: String) {
 }
 
 /// Returns `true` when `rel` is a safe repository-relative path with only normal
-/// path components (no leading `/`, no `..`, no `.`, no backslashes, no NUL).
+/// path components (no leading `/`, no `..`, no `.`, no empty segments, no backslashes, no NUL).
 pub fn is_safe_relative_path(rel: &str) -> bool {
     if !is_non_empty(rel) || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return false;
     }
     let mut has_component = false;
@@ -594,15 +638,22 @@ pub fn check_peer_compatibility(
     version_str: &str,
 ) -> Result<(bool, String), ValidatorError> {
     let entry = manifest.peers.get(peer).ok_or_else(|| {
-        ValidatorError::Invalid(vec![format!("unknown peer repository '{peer}'")])
+        ValidatorError::Invalid(vec![format!(
+            "unknown peer repository '{}'",
+            short_label(peer)
+        )])
     })?;
     let req = VersionReq::parse(&entry.version_range).map_err(|e| {
         ValidatorError::Invalid(vec![format!(
-            "invalid declared versionRange for '{peer}': {e}"
+            "invalid declared versionRange for '{}': {e}",
+            short_label(peer)
         )])
     })?;
     let ver = Version::parse(version_str).map_err(|e| {
-        ValidatorError::Invalid(vec![format!("invalid peer version '{version_str}': {e}")])
+        ValidatorError::Invalid(vec![format!(
+            "invalid peer version '{}': {e}",
+            short_label(version_str)
+        )])
     })?;
     Ok((req.matches(&ver), entry.version_range.clone()))
 }
@@ -613,7 +664,11 @@ pub fn validate_bytes(
     bytes: &[u8],
     repo_root: Option<&Path>,
 ) -> Result<(), ValidatorError> {
-    if bytes.len() > MAX_INPUT_BYTES {
+    let max_bytes = match kind {
+        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
+        _ => MAX_INPUT_BYTES,
+    };
+    if bytes.len() > max_bytes {
         return Err(ValidatorError::InputTooLarge);
     }
     match kind {

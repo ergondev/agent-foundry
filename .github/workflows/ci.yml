@@ -35,10 +35,10 @@ jobs:
           fi
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
           HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-          CHANGED=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.github/workflows/ci\.yml)'; then
+          if echo "$CHANGED" | grep -Eq '^(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.cargo/|rust-toolchain|rustfmt\.toml|clippy\.toml|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -111,28 +111,33 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   ci-gate:
-    needs: [validate-schemas, rust-check]
+    needs: [changes, validate-schemas, rust-check]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify required checks passed
         run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "changes failed: ${{ needs.changes.result }}"
+            exit 1
+          fi
           if [ "${{ needs.validate-schemas.result }}" != "success" ]; then
             echo "validate-schemas failed: ${{ needs.validate-schemas.result }}"
             exit 1
           fi
-          case "${{ needs.rust-check.result }}" in
-            success|skipped) ;;
-            *)
-              echo "rust-check failed: ${{ needs.rust-check.result }}"
-              exit 1
-              ;;
-          esac
+          if [ "${{ needs.rust-check.result }}" = "success" ]; then
+            :
+          elif [ "${{ needs.rust-check.result }}" = "skipped" ] && [ "${{ needs.changes.outputs.rust }}" = "false" ]; then
+            :
+          else
+            echo "rust-check did not pass as required (result=${{ needs.rust-check.result }}, rust=${{ needs.changes.outputs.rust }})"
+            exit 1
+          fi
           echo "All CI gates passed."

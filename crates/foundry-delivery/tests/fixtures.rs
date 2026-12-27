@@ -288,4 +288,62 @@ fn strict_deserialization_rejects_missing_required_nullables_and_arrays() {
     let coord = ThreadDeliveryCoordinator::new("thr_ts");
     coord.begin_run("run_1").expect("begin");
     assert!(coord.complete_run("run_1", "not-a-timestamp").is_err());
+
+    // M1: object-form enum variants must be rejected for deliveryState, fromState, and toState.
+    let obj_delivery_state = r#"{
+        "schemaVersion": "agent-foundry.message-delivery.v1",
+        "clientMessageId": "c1",
+        "messageId": null,
+        "deliveryState": {"sending": null},
+        "boundRunId": null,
+        "sequenceOrdinal": null,
+        "queuePosition": null,
+        "failureReason": null,
+        "updatedAt": "2026-12-26T00:00:00Z"
+    }"#;
+    assert!(serde_json::from_str::<MessageDeliveryEnvelopeV1>(obj_delivery_state).is_err());
+
+    let obj_to_state = r#"{
+        "schemaVersion": "agent-foundry.message-delivery.v1",
+        "eventId": "evt_1",
+        "clientMessageId": "c1",
+        "messageId": null,
+        "fromState": null,
+        "toState": {"sending": null},
+        "occurredAt": "2026-12-26T00:00:00Z",
+        "envelope": {
+            "schemaVersion": "agent-foundry.message-delivery.v1",
+            "clientMessageId": "c1",
+            "messageId": null,
+            "deliveryState": "sending",
+            "boundRunId": null,
+            "sequenceOrdinal": null,
+            "queuePosition": null,
+            "failureReason": null,
+            "updatedAt": "2026-12-26T00:00:00Z"
+        }
+    }"#;
+    assert!(serde_json::from_str::<DeliveryTransitionEventV1>(obj_to_state).is_err());
+
+    let obj_from_state = r#"{
+        "schemaVersion": "agent-foundry.message-delivery.v1",
+        "eventId": "evt_2",
+        "clientMessageId": "c1",
+        "messageId": "m1",
+        "fromState": {"sending": null},
+        "toState": "queued",
+        "occurredAt": "2026-12-26T00:00:00Z",
+        "envelope": {
+            "schemaVersion": "agent-foundry.message-delivery.v1",
+            "clientMessageId": "c1",
+            "messageId": "m1",
+            "deliveryState": "queued",
+            "boundRunId": null,
+            "sequenceOrdinal": null,
+            "queuePosition": 1,
+            "failureReason": null,
+            "updatedAt": "2026-12-26T00:00:00Z"
+        }
+    }"#;
+    assert!(serde_json::from_str::<DeliveryTransitionEventV1>(obj_from_state).is_err());
 }

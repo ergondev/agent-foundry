@@ -51,11 +51,25 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn sanitize_terminal_output(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for ch in msg.chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("ERROR: {msg}");
+            eprintln!("ERROR: {}", sanitize_terminal_output(&msg));
             ExitCode::FAILURE
         }
     }

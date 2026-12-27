@@ -32,6 +32,13 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
         "schemas/../../etc/passwd"
     ));
     assert!(!foundry_validator::is_safe_relative_path("schemas\\a.json"));
+    assert!(!foundry_validator::is_safe_relative_path(
+        "./schemas/a.json"
+    ));
+    assert!(!foundry_validator::is_safe_relative_path(
+        "schemas/./a.json"
+    ));
+    assert!(!foundry_validator::is_safe_relative_path("schemas//a.json"));
     assert!(foundry_validator::is_safe_relative_path(
         "schemas/compatibility-v1.schema.json"
     ));
@@ -44,4 +51,32 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
     }"#;
     let parsed: Result<foundry_validator::ContractEntryV1, _> = serde_json::from_str(missing_spec);
     assert!(parsed.is_err(), "missing specPath must be rejected");
+
+    // M2: duplicate keys in `peers` or `contracts` must be rejected.
+    let dup_peers = r#"{
+        "schemaVersion": "agent-foundry.compatibility.v1",
+        "repository": "ergondev/agent-foundry",
+        "version": "0.1.0",
+        "nextVersion": "0.2.0",
+        "contracts": {},
+        "peers": {
+            "agent-guard": {"repository": "a/b", "versionRange": "^0.1.0", "contracts": []},
+            "agent-guard": {"repository": "a/b", "versionRange": "^0.2.0", "contracts": []}
+        }
+    }"#;
+    assert!(
+        serde_json::from_str::<foundry_validator::CompatibilityManifestV1>(dup_peers).is_err(),
+        "duplicate peer keys must be rejected"
+    );
+
+    // L4: StopHookDecision padded past 64 KiB must be rejected.
+    let mut padded = b"{\"schemaVersion\":\"agent-foundry.stop-hook.v1\",\"decision\":\"allow\",\"gateId\":null,\"reason\":null,\"severity\":\"enforce\"}".to_vec();
+    padded.resize(foundry_stop_hook::MAX_DECISION_BYTES + 16, b' ');
+    let err = foundry_validator::validate_bytes(
+        foundry_validator::ContractKind::StopHookDecision,
+        &padded,
+        None,
+    )
+    .expect_err("decision > 64 KiB must fail");
+    assert!(matches!(err, ValidatorError::InputTooLarge));
 }

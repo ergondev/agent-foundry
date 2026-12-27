@@ -548,7 +548,13 @@ def validate_compatibility_stdlib(data: object) -> list[str]:
             if not isinstance(entry["version"], str) or not SEMVER_RE.match(entry["version"]):
                 errors.append(f"contracts.{name}.version must be a valid SemVer string")
             schema_path = entry["schemaPath"]
-            if not is_non_empty_str(schema_path) or not AGENT_DOTS_REL_PATH_RE.match(schema_path) or "\\" in schema_path or "\x00" in schema_path:
+            if (
+                not is_non_empty_str(schema_path)
+                or schema_path.startswith("/")
+                or "\\" in schema_path
+                or "\x00" in schema_path
+                or any(seg in ("", ".", "..") for seg in schema_path.split("/"))
+            ):
                 errors.append(f"contracts.{name}.schemaPath must be a safe relative path")
             else:
                 resolved_schema = (ROOT / schema_path).resolve()
@@ -556,7 +562,13 @@ def validate_compatibility_stdlib(data: object) -> list[str]:
                     errors.append(f"contracts.{name}.schemaPath does not exist within repo root: {schema_path}")
             spec_path = entry["specPath"]
             if spec_path is not None:
-                if not is_non_empty_str(spec_path) or not AGENT_DOTS_REL_PATH_RE.match(spec_path) or "\\" in spec_path or "\x00" in spec_path:
+                if (
+                    not is_non_empty_str(spec_path)
+                    or spec_path.startswith("/")
+                    or "\\" in spec_path
+                    or "\x00" in spec_path
+                    or any(seg in ("", ".", "..") for seg in spec_path.split("/"))
+                ):
                     errors.append(f"contracts.{name}.specPath must be null or a safe relative path")
                 else:
                     resolved_spec = (ROOT / spec_path).resolve()

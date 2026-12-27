@@ -13,7 +13,7 @@ use thiserror::Error;
 pub const SCHEMA_VERSION: &str = "agent-foundry.message-delivery.v1";
 
 /// Canonical user-message delivery lifecycle states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryState {
     Sending,
@@ -21,6 +21,41 @@ pub enum DeliveryState {
     Steering,
     Committed,
     Failed,
+}
+
+impl<'de> Deserialize<'de> for DeliveryState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DeliveryStateVisitor;
+
+        impl Visitor<'_> for DeliveryStateVisitor {
+            type Value = DeliveryState;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a DeliveryState string (sending|queued|steering|committed|failed)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "sending" => Ok(DeliveryState::Sending),
+                    "queued" => Ok(DeliveryState::Queued),
+                    "steering" => Ok(DeliveryState::Steering),
+                    "committed" => Ok(DeliveryState::Committed),
+                    "failed" => Ok(DeliveryState::Failed),
+                    _ => Err(E::custom(
+                        "invalid DeliveryState (expected sending|queued|steering|committed|failed)",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(DeliveryStateVisitor)
+    }
 }
 
 impl DeliveryState {
@@ -611,6 +646,9 @@ struct CoordinatorState {
     next_sequence_ordinal: u64,
     next_event_id: u64,
     active_run: Option<ActiveRun>,
+    /// Retained message envelopes for this thread. Grows monotonically with
+    /// distinct `client_message_id`s; callers managing long-lived daemons
+    /// should drop coordinators for archived threads or prune externally.
     messages: HashMap<String, MessageDeliveryEnvelopeV1>,
     queue: VecDeque<String>,
 }

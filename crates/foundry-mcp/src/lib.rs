@@ -1,5 +1,6 @@
 //! In-process JSON-RPC 2.0 handler for the `foundry-mcp` stdio server.
 
+use std::fmt;
 use std::io::{self, BufRead, Write};
 
 use foundry_delivery::{
@@ -13,10 +14,125 @@ use foundry_stop_hook::{
 use foundry_validator::{
     CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility, validate_compatibility,
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value, json};
 
 /// Maximum bytes allowed for a single JSON-RPC line on stdio (2 MiB).
 pub const MAX_LINE_BYTES: usize = MAX_INPUT_BYTES;
+
+/// Maximum characters echoed from untrusted identifiers in error messages.
+const MAX_ERR_LABEL_CHARS: usize = 64;
+
+fn short_label(value: &str) -> String {
+    let mut out = String::new();
+    for (count, ch) in value.chars().enumerate() {
+        if count >= MAX_ERR_LABEL_CHARS {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// JSON value wrapper whose `Deserialize` implementation rejects duplicate object keys
+/// anywhere in the parsed tree.
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictValueVisitor;
+
+        impl<'de> Visitor<'de> for StrictValueVisitor {
+            type Value = StrictValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                StrictValue::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(StrictValue(Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut obj = Map::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictValue>()? {
+                    if obj.contains_key(&k) {
+                        return Err(de::Error::custom("duplicate object key"));
+                    }
+                    obj.insert(k, v.0);
+                }
+                Ok(StrictValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictValueVisitor)
+    }
+}
 
 /// Result of reading one bounded newline-delimited frame from stdio.
 #[derive(Debug, PartialEq, Eq)]
@@ -172,7 +288,7 @@ impl FoundryMcpServer {
                 .to_string(),
             );
         }
-        let req: Value = match serde_json::from_str(line) {
+        let req: StrictValue = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
                 return Some(
@@ -180,12 +296,16 @@ impl FoundryMcpServer {
                 );
             }
         };
-        self.handle_value(&req).map(|v| v.to_string())
+        self.handle_owned_value(req.0).map(|v| v.to_string())
     }
 
     /// Handles a parsed JSON-RPC 2.0 message. Returns `None` for notifications.
     pub fn handle_value(&self, req: &Value) -> Option<Value> {
-        let Some(obj) = req.as_object() else {
+        self.handle_owned_value(req.clone())
+    }
+
+    fn handle_owned_value(&self, req: Value) -> Option<Value> {
+        let Value::Object(mut obj) = req else {
             return Some(json_rpc_error(
                 Value::Null,
                 -32600,
@@ -193,9 +313,9 @@ impl FoundryMcpServer {
             ));
         };
 
-        let id = match obj.get("id") {
+        let id = match obj.remove("id") {
             None => None,
-            Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+            Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v),
             Some(_) => {
                 return Some(json_rpc_error(
                     Value::Null,
@@ -213,9 +333,9 @@ impl FoundryMcpServer {
             ));
         }
 
-        let method = match obj.get("method").and_then(Value::as_str) {
-            Some(m) => m,
-            None => {
+        let method = match obj.remove("method") {
+            Some(Value::String(m)) => m,
+            _ => {
                 return Some(json_rpc_error(
                     id.unwrap_or(Value::Null),
                     -32600,
@@ -223,12 +343,12 @@ impl FoundryMcpServer {
                 ));
             }
         };
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        let params = obj.remove("params").unwrap_or(Value::Null);
 
         // Notifications have no `id`.
         let req_id = id?;
 
-        let response = match method {
+        let response = match method.as_str() {
             "initialize" => json_rpc_result(
                 req_id,
                 json!({
@@ -244,33 +364,43 @@ impl FoundryMcpServer {
             ),
             "ping" => json_rpc_result(req_id, json!({})),
             "tools/list" => json_rpc_result(req_id, json!({ "tools": tool_definitions() })),
-            "tools/call" => self.handle_tool_call(req_id, &params),
-            other => json_rpc_error(req_id, -32601, &format!("method not found: {other}")),
+            "tools/call" => self.handle_tool_call(req_id, params),
+            other => json_rpc_error(
+                req_id,
+                -32601,
+                &format!("method not found: {}", short_label(other)),
+            ),
         };
 
         Some(response)
     }
 
-    fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
-        let Some(params_obj) = params.as_object() else {
+    fn handle_tool_call(&self, id: Value, params: Value) -> Value {
+        let Value::Object(mut params_obj) = params else {
             return json_rpc_error(id, -32602, "tools/call params must be an object");
         };
-        let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
+        let Some(Value::String(name)) = params_obj.remove("name") else {
             return json_rpc_error(id, -32602, "tools/call requires string parameter 'name'");
         };
-        let args = match params_obj.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(v) if v.is_object() => v.clone(),
+        let mut args = match params_obj.remove("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map,
             Some(_) => {
                 return json_rpc_error(id, -32602, "tools/call 'arguments' must be an object");
             }
         };
 
-        let outcome = match name {
-            "foundry_validate_delivery" => call_validate_delivery(&args),
-            "foundry_validate_stop_hook" => call_validate_stop_hook(&args),
+        let outcome = match name.as_str() {
+            "foundry_validate_delivery" => call_validate_delivery(&mut args),
+            "foundry_validate_stop_hook" => call_validate_stop_hook(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
-            other => return json_rpc_error(id, -32602, &format!("unknown tool: {other}")),
+            other => {
+                return json_rpc_error(
+                    id,
+                    -32602,
+                    &format!("unknown tool: {}", short_label(other)),
+                );
+            }
         };
 
         match outcome {
@@ -290,7 +420,7 @@ impl FoundryMcpServer {
         }
     }
 
-    fn call_compatibility(&self, args: &Value) -> Result<(bool, Value), String> {
+    fn call_compatibility(&self, args: &Map<String, Value>) -> Result<(bool, Value), String> {
         let peer = optional_str_arg(args, "peer")?;
         let version = optional_str_arg(args, "version")?;
 
@@ -321,7 +451,10 @@ impl FoundryMcpServer {
     }
 }
 
-fn optional_str_arg<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+fn optional_str_arg<'a>(
+    args: &'a Map<String, Value>,
+    field: &str,
+) -> Result<Option<&'a str>, String> {
     match args.get(field) {
         None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -329,16 +462,17 @@ fn optional_str_arg<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>,
     }
 }
 
-fn call_validate_delivery(args: &Value) -> Result<(bool, Value), String> {
+fn call_validate_delivery(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    let kind = optional_str_arg(args, "kind")?
+        .unwrap_or("envelope")
+        .to_owned();
     let payload = args
-        .get("payload")
+        .remove("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
-    let kind = optional_str_arg(args, "kind")?.unwrap_or("envelope");
 
-    match kind {
+    match kind.as_str() {
         "envelope" => {
-            let parsed: Result<MessageDeliveryEnvelopeV1, _> =
-                serde_json::from_value(payload.clone());
+            let parsed: Result<MessageDeliveryEnvelopeV1, _> = serde_json::from_value(payload);
             match parsed {
                 Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
                 Ok(env) => match validate_envelope(&env) {
@@ -351,8 +485,7 @@ fn call_validate_delivery(args: &Value) -> Result<(bool, Value), String> {
             }
         }
         "event" => {
-            let parsed: Result<DeliveryTransitionEventV1, _> =
-                serde_json::from_value(payload.clone());
+            let parsed: Result<DeliveryTransitionEventV1, _> = serde_json::from_value(payload);
             match parsed {
                 Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
                 Ok(evt) => match validate_transition_event(&evt) {
@@ -365,20 +498,24 @@ fn call_validate_delivery(args: &Value) -> Result<(bool, Value), String> {
             }
         }
         other => Err(format!(
-            "invalid kind '{other}' (expected 'envelope' or 'event')"
+            "invalid kind '{}' (expected 'envelope' or 'event')",
+            short_label(other)
         )),
     }
 }
 
-fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
+fn call_validate_stop_hook(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    let kind = optional_str_arg(args, "kind")?
+        .unwrap_or("request")
+        .to_owned();
+    let flavour_opt = optional_str_arg(args, "flavour")?.map(str::to_owned);
     let payload = args
-        .get("payload")
+        .remove("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
-    let kind = optional_str_arg(args, "kind")?.unwrap_or("request");
 
-    match kind {
+    match kind.as_str() {
         "request" => {
-            let parsed: Result<StopHookRequestV1, _> = serde_json::from_value(payload.clone());
+            let parsed: Result<StopHookRequestV1, _> = serde_json::from_value(payload);
             match parsed {
                 Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
                 Ok(req) => match validate_request(&req) {
@@ -391,7 +528,7 @@ fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
             }
         }
         "decision" => {
-            let parsed: Result<StopHookDecisionV1, _> = serde_json::from_value(payload.clone());
+            let parsed: Result<StopHookDecisionV1, _> = serde_json::from_value(payload);
             match parsed {
                 Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
                 Ok(dec) => match validate_decision(&dec) {
@@ -401,8 +538,13 @@ fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
                     )),
                     Ok(()) => {
                         let mut body = json!({ "valid": true, "kind": "decision" });
-                        if let Some(flavour_str) = optional_str_arg(args, "flavour")? {
-                            let flavour: ProviderFlavour = flavour_str.parse()?;
+                        if let Some(flavour_str) = flavour_opt {
+                            let flavour: ProviderFlavour = flavour_str.parse().map_err(|_| {
+                                format!(
+                                    "unknown provider flavour '{}' (expected canonical|claude|codex|agy-stop|exit2)",
+                                    short_label(&flavour_str)
+                                )
+                            })?;
                             let rendered =
                                 format_for_flavour(&dec, flavour).map_err(|e| e.to_string())?;
                             body["flavour"] = json!(flavour.to_string());
@@ -415,7 +557,8 @@ fn call_validate_stop_hook(args: &Value) -> Result<(bool, Value), String> {
             }
         }
         other => Err(format!(
-            "invalid kind '{other}' (expected 'request' or 'decision')"
+            "invalid kind '{}' (expected 'request' or 'decision')",
+            short_label(other)
         )),
     }
 }
