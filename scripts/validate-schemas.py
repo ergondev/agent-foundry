@@ -659,9 +659,9 @@ def validate_session_launch_stdlib(data: object) -> list[str]:
         ):
             req_v = res.get(req_k)
             lim_v = res.get(lim_k)
-            if req_v is not None and not (is_strict_int(req_v) and 1 <= req_v <= max_val):
+            if req_k in res and not (is_strict_int(req_v) and 1 <= req_v <= max_val):
                 errors.append(f"resources.{req_k} must be between 1 and {max_val}")
-            if lim_v is not None and not (is_strict_int(lim_v) and 1 <= lim_v <= max_val):
+            if lim_k in res and not (is_strict_int(lim_v) and 1 <= lim_v <= max_val):
                 errors.append(f"resources.{lim_k} must be between 1 and {max_val}")
             if is_strict_int(req_v) and is_strict_int(lim_v) and lim_v < req_v:
                 errors.append(f"resources.{lim_k} must be >= {req_k}")
