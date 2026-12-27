@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "agent-foundry.encrypted-sync.v1",
+  "bundleId": "workstation-dotfiles",
+  "namespace": "personal",
+  "sequence": 1,
+  "createdAt": "2026-12-27T12:00:00Z",
+  "conflictPolicy": "explicit-conflict",
+  "signerKeyId": "key-2026-01",
+  "signerPublicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+  "recipients": [
+    "age1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqmwn7f2"
+  ],
+  "payloadEncoding": "age-x25519-json-v1",
+  "ciphertextSha256": "a91dd23a899cc97c372b12b483dc14f9b4749b41fbea12a57ffb20e263ad812d",
+  "ciphertextBase64": "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBjb25mb3JtYW5jZS1maXh0dXJlCi0tLQpmaXh0dXJlLWNpcGhlcnRleHQ=",
+  "signatureBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
+  "prevHash": "831f40c1fce92dd43a4e9e50a0f8f2096e52f8892d24584c56cdd0538ed2b7d4"
+}

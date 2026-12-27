@@ -8,6 +8,7 @@ Agent Foundry repository under `ergondev`.
 - [`specs/stop-hook-v1.md`](specs/stop-hook-v1.md): Standardised Turn-End Stop Hooks (`agent-foundry.stop-hook.v1`) for runtime-agnostic mechanical turn-end gates.
 - [`specs/agent-dots-v1.md`](specs/agent-dots-v1.md): Multi-Harness Agent Configuration Manifest Contract (`agent-foundry.agent-dots.v1`), registered from canonical `ergondev/agent-dots`.
 - [`specs/session-launch-v1.md`](specs/session-launch-v1.md): Host-agnostic Session Launch & Runtime Contract (`agent-foundry.session-launch.v1`).
+- [`specs/encrypted-sync-v1.md`](specs/encrypted-sync-v1.md): Zero-trust versioned encrypted file bundle contract (`agent-foundry.encrypted-sync.v1`).
 
 ## Schemas (`schemas/`)
 
@@ -19,19 +20,22 @@ Agent Foundry repository under `ergondev`.
 - [`schemas/fixtures/agent-dots-v1/`](schemas/fixtures/agent-dots-v1/): Valid and invalid test fixtures for `agent-dots` node manifests.
 - [`schemas/session-launch-v1.schema.json`](schemas/session-launch-v1.schema.json): JSON Schema Draft 2020-12 contract for `SessionLaunchSpecV1` and `SessionStatusV1`.
 - [`schemas/fixtures/session-launch-v1/`](schemas/fixtures/session-launch-v1/): Valid, invalid, and cross-field invalid test fixtures for session launch specs.
+- [`schemas/encrypted-sync-v1.schema.json`](schemas/encrypted-sync-v1.schema.json): JSON Schema Draft 2020-12 contract for `EncryptedEnvelopeV1`.
+- [`schemas/fixtures/encrypted-sync-v1/`](schemas/fixtures/encrypted-sync-v1/): Valid and invalid test fixtures for encrypted sync envelopes.
 - [`schemas/compatibility-v1.schema.json`](schemas/compatibility-v1.schema.json): JSON Schema Draft 2020-12 contract for the ecosystem peer compatibility manifest (`compatibility.json`).
 
 ## Compatibility Manifest (`compatibility.json`)
 
-[`compatibility.json`](compatibility.json) declares the `agent-foundry` version, contract versions (`message-delivery-v1`, `stop-hook-v1`, `agent-dots-v1`, `session-launch-v1`, `compatibility-v1`), and compatible SemVer ranges for sibling Agent Foundry repositories (`agent-toolset`, `agent-guard`, `agent-gateway`, `agent-resource`, `agent-compaction`, `agent-depot`, `agent-dots`, `agent-surfaces`).
+[`compatibility.json`](compatibility.json) declares the `agent-foundry` version, contract versions (`message-delivery-v1`, `stop-hook-v1`, `agent-dots-v1`, `session-launch-v1`, `encrypted-sync-v1`, `compatibility-v1`), and compatible SemVer ranges for sibling Agent Foundry repositories (`agent-toolset`, `agent-guard`, `agent-gateway`, `agent-resource`, `agent-compaction`, `agent-depot`, `agent-dots`, `agent-surfaces`).
 
 ## Rust Workspace (`crates/`)
 
 - [`crates/foundry-delivery`](crates/foundry-delivery): Canonical `message-delivery-v1` types, validators, and thread-safe `ThreadDeliveryCoordinator` with atomic steering-window lock, `clientMessageId` idempotency, FIFO queue lane, and monotonic `u64` `sequenceOrdinal` allocation.
+- [`crates/foundry-encrypted-sync`](crates/foundry-encrypted-sync): Clean-room MIT `encrypted-sync-v1` types, `age` X25519 encryption, Ed25519 signing/verification before decrypt, SHA-256 hash chaining, recipient rotation, and deterministic conflict resolution.
 - [`crates/foundry-session`](crates/foundry-session): Canonical `session-launch-v1` types with string-only enum deserializers and duplicate-key rejection, `validate_session_launch_spec`, host-agnostic `RuntimeBackend` trait, and deterministic in-memory `DryRunBackend`.
 - [`crates/foundry-stop-hook`](crates/foundry-stop-hook): Canonical `stop-hook-v1` types, validators, deterministic 2 MiB budget truncation (`truncate_request_to_budget`), and provider flavour mapping (`format_for_flavour`).
 - [`crates/foundry-validator`](crates/foundry-validator): Bounded-read (2 MiB max) validator library and `foundry-validate` CLI (`validate <kind> <path|->`, `check-repo <root>`).
-- [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, `foundry_validate_session_launch`, and `foundry_compatibility`.
+- [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, `foundry_validate_session_launch`, `foundry_validate_encrypted_sync`, and `foundry_compatibility`.
 
 ## Validation
 

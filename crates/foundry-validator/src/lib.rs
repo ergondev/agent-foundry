@@ -11,6 +11,9 @@ use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
 };
+use foundry_encrypted_sync::{
+    EncryptedEnvelopeV1, EncryptedSyncError, validate_envelope as validate_encrypted_sync_envelope,
+};
 use foundry_session::{
     SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
 };
@@ -30,6 +33,10 @@ const MAX_ERR_VALUE_CHARS: usize = 64;
 /// Maximum bytes read from any input file or stdin stream (2 MiB).
 pub const MAX_INPUT_BYTES: usize = 2_097_152;
 
+/// Maximum bytes read for an `encrypted-sync` envelope JSON file or stdin stream (24 MiB),
+/// accommodating up to 16 MiB decoded ciphertext (~22.37 MiB base64) plus envelope metadata.
+pub const MAX_ENCRYPTED_SYNC_JSON_BYTES: usize = 24 * 1024 * 1024;
+
 /// Canonical schema version for `compatibility.json`.
 pub const COMPATIBILITY_SCHEMA_VERSION: &str = "agent-foundry.compatibility.v1";
 
@@ -42,6 +49,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "stop-hook-v1",
     "agent-dots-v1",
     "session-launch-v1",
+    "encrypted-sync-v1",
     "compatibility-v1",
 ];
 
@@ -66,6 +74,7 @@ pub enum ContractKind {
     StopHookDecision,
     SessionLaunchSpec,
     SessionStatus,
+    EncryptedSyncEnvelope,
     Compatibility,
 }
 
@@ -80,9 +89,10 @@ impl std::str::FromStr for ContractKind {
             "stop-hook-decision" | "stop-decision" => Ok(Self::StopHookDecision),
             "session-launch-spec" | "session-launch" => Ok(Self::SessionLaunchSpec),
             "session-status" => Ok(Self::SessionStatus),
+            "encrypted-sync" | "encrypted-sync-envelope" => Ok(Self::EncryptedSyncEnvelope),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|compatibility)"
             )),
         }
     }
@@ -381,8 +391,8 @@ impl<'de> Deserialize<'de> for CompatibilityManifestV1 {
 pub enum ValidatorError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error("input exceeds maximum allowed size of {MAX_INPUT_BYTES} bytes")]
-    InputTooLarge,
+    #[error("input exceeds maximum allowed size of {max_bytes} bytes")]
+    InputTooLarge { max_bytes: usize },
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("contract validation failed: {0:?}")]
@@ -403,29 +413,48 @@ pub struct RepoCheckSummary {
     pub invalid_stop_decisions: usize,
     pub valid_session_launch_specs: usize,
     pub invalid_session_launch_specs: usize,
+    pub valid_encrypted_sync_envelopes: usize,
+    pub invalid_encrypted_sync_envelopes: usize,
     pub compatibility_ok: bool,
+}
+
+/// Reads at most `max_bytes` from `reader`, returning `InputTooLarge` if
+/// more bytes are available.
+pub fn read_bounded_with_limit(
+    reader: impl Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ValidatorError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes as u64) + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(ValidatorError::InputTooLarge { max_bytes });
+    }
+    Ok(buf)
 }
 
 /// Reads at most `MAX_INPUT_BYTES` from `reader`, returning `InputTooLarge` if
 /// more bytes are available.
 pub fn read_bounded(reader: impl Read) -> Result<Vec<u8>, ValidatorError> {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((MAX_INPUT_BYTES as u64) + 1);
-    limited.read_to_end(&mut buf)?;
-    if buf.len() > MAX_INPUT_BYTES {
-        return Err(ValidatorError::InputTooLarge);
+    read_bounded_with_limit(reader, MAX_INPUT_BYTES)
+}
+
+/// Reads at most `max_bytes` from `path` (or stdin when `path == "-"`).
+pub fn read_path_or_stdin_with_limit(
+    path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ValidatorError> {
+    if path == "-" {
+        read_bounded_with_limit(io::stdin().lock(), max_bytes)
+    } else {
+        let file = File::open(path)?;
+        read_bounded_with_limit(file, max_bytes)
     }
-    Ok(buf)
 }
 
 /// Reads at most `MAX_INPUT_BYTES` from `path` (or stdin when `path == "-"`).
 pub fn read_path_or_stdin(path: &str) -> Result<Vec<u8>, ValidatorError> {
-    if path == "-" {
-        read_bounded(io::stdin().lock())
-    } else {
-        let file = File::open(path)?;
-        read_bounded(file)
-    }
+    read_path_or_stdin_with_limit(path, MAX_INPUT_BYTES)
 }
 
 fn is_non_empty(value: &str) -> bool {
@@ -690,18 +719,23 @@ pub fn check_peer_compatibility(
     Ok((req.matches(&ver), entry.version_range.clone()))
 }
 
+fn max_bytes_for_kind(kind: ContractKind) -> usize {
+    match kind {
+        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
+        ContractKind::EncryptedSyncEnvelope => MAX_ENCRYPTED_SYNC_JSON_BYTES,
+        _ => MAX_INPUT_BYTES,
+    }
+}
+
 /// Validates raw UTF-8 JSON bytes as the specified [`ContractKind`].
 pub fn validate_bytes(
     kind: ContractKind,
     bytes: &[u8],
     repo_root: Option<&Path>,
 ) -> Result<(), ValidatorError> {
-    let max_bytes = match kind {
-        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
-        _ => MAX_INPUT_BYTES,
-    };
+    let max_bytes = max_bytes_for_kind(kind);
     if bytes.len() > max_bytes {
-        return Err(ValidatorError::InputTooLarge);
+        return Err(ValidatorError::InputTooLarge { max_bytes });
     }
     match kind {
         ContractKind::DeliveryEnvelope => {
@@ -727,6 +761,15 @@ pub fn validate_bytes(
         ContractKind::SessionStatus => {
             let status: SessionStatusV1 = serde_json::from_slice(bytes)?;
             validate_session_status(&status).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::EncryptedSyncEnvelope => {
+            let env: EncryptedEnvelopeV1 = serde_json::from_slice(bytes)?;
+            validate_encrypted_sync_envelope(&env).map_err(|e| match e {
+                EncryptedSyncError::ValidationFailed { violations } => {
+                    ValidatorError::Invalid(violations)
+                }
+                other => ValidatorError::Invalid(vec![other.to_string()]),
+            })
         }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
@@ -769,14 +812,19 @@ fn check_suite(
         ));
     }
 
+    let max_bytes = max_bytes_for_kind(kind);
     for path in &valid_files {
-        let bytes = read_bounded(File::open(path)?)?;
+        let bytes = read_bounded_with_limit(File::open(path)?, max_bytes)?;
         if let Err(err) = validate_bytes(kind, &bytes, None) {
             failures.push(format!("VALID {label} failed ({}): {err}", path.display()));
         }
     }
     for path in &invalid_files {
-        let bytes = read_bounded(File::open(path)?)?;
+        let bytes = match read_bounded_with_limit(File::open(path)?, max_bytes) {
+            Ok(raw) => raw,
+            Err(ValidatorError::InputTooLarge { .. }) => continue,
+            Err(err) => return Err(err),
+        };
         if validate_bytes(kind, &bytes, None).is_ok() {
             failures.push(format!(
                 "INVALID {label} unexpectedly passed ({})",
@@ -861,6 +909,15 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     }
     invalid_session_launch_specs += sl_crossfield_files.len();
 
+    let es_root = root.join("schemas/fixtures/encrypted-sync-v1");
+    let (valid_encrypted_sync_envelopes, invalid_encrypted_sync_envelopes) = check_suite(
+        "encrypted-sync",
+        &es_root.join("valid"),
+        &es_root.join("invalid"),
+        ContractKind::EncryptedSyncEnvelope,
+        &mut failures,
+    )?;
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -887,6 +944,55 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_stop_decisions,
         valid_session_launch_specs,
         invalid_session_launch_specs,
+        valid_encrypted_sync_envelopes,
+        invalid_encrypted_sync_envelopes,
         compatibility_ok,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn check_suite_counts_oversized_invalid_fixture_as_rejected() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "foundry-validator-oversized-{}-{nanos}",
+            std::process::id()
+        ));
+        let valid_dir = base.join("valid");
+        let invalid_dir = base.join("invalid");
+        fs::create_dir_all(&valid_dir).expect("create valid dir");
+        fs::create_dir_all(&invalid_dir).expect("create invalid dir");
+
+        let valid_fixture =
+            include_bytes!("../../../schemas/fixtures/stop-hook-v1/decisions/valid/01-allow.json");
+        fs::write(valid_dir.join("01-allow.json"), valid_fixture).expect("write valid fixture");
+
+        let mut oversized = valid_fixture.to_vec();
+        oversized.resize(foundry_stop_hook::MAX_DECISION_BYTES + 1, b' ');
+        fs::write(invalid_dir.join("01-oversized.json"), &oversized)
+            .expect("write oversized invalid fixture");
+
+        let mut failures = Vec::new();
+        let result = check_suite(
+            "stop-decision",
+            &valid_dir,
+            &invalid_dir,
+            ContractKind::StopHookDecision,
+            &mut failures,
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        let (valid_count, invalid_count) =
+            result.expect("oversized invalid fixture must not abort check_suite");
+        assert_eq!(valid_count, 1);
+        assert_eq!(invalid_count, 1);
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+    }
 }

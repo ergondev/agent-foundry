@@ -16,6 +16,8 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_stop_decisions >= 4);
     assert!(summary.valid_session_launch_specs >= 4);
     assert!(summary.invalid_session_launch_specs >= 7);
+    assert!(summary.valid_encrypted_sync_envelopes >= 3);
+    assert!(summary.invalid_encrypted_sync_envelopes >= 7);
     assert!(summary.compatibility_ok);
 }
 
@@ -49,6 +51,12 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaVersion": "agent-foundry.session-launch.v1",
                 "version": "1.0.0",
                 "schemaPath": "schemas/session-launch-v1.schema.json",
+                "specPath": null
+            },
+            "encrypted-sync-v1": {
+                "schemaVersion": "agent-foundry.encrypted-sync.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/encrypted-sync-v1.schema.json",
                 "specPath": null
             },
             "compatibility-v1": {
@@ -86,7 +94,16 @@ fn compatibility_accepts_sibling_repo_manifest() {
 fn read_bounded_rejects_oversized_input() {
     let data = vec![b'a'; foundry_validator::MAX_INPUT_BYTES + 1];
     let err = read_bounded(data.as_slice()).expect_err("must reject > 2 MiB");
-    assert!(matches!(err, ValidatorError::InputTooLarge));
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_validator::MAX_INPUT_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_validator::MAX_INPUT_BYTES.to_string())
+    );
 }
 
 #[test]
@@ -143,5 +160,47 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
         None,
     )
     .expect_err("decision > 64 KiB must fail");
-    assert!(matches!(err, ValidatorError::InputTooLarge));
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_stop_hook::MAX_DECISION_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_stop_hook::MAX_DECISION_BYTES.to_string()),
+        "error message must report the 64 KiB limit, got: {err}"
+    );
+
+    // Encrypted-sync envelopes allow > 2 MiB JSON up to MAX_ENCRYPTED_SYNC_JSON_BYTES (24 MiB).
+    let mut padded_es =
+        include_bytes!("../../../schemas/fixtures/encrypted-sync-v1/valid/genesis-seq1.json")
+            .to_vec();
+    padded_es.resize(foundry_validator::MAX_INPUT_BYTES + 1024, b' ');
+    foundry_validator::validate_bytes(
+        foundry_validator::ContractKind::EncryptedSyncEnvelope,
+        &padded_es,
+        None,
+    )
+    .expect("encrypted-sync > 2 MiB and <= 24 MiB must be accepted");
+
+    let mut oversized_es = vec![b' '; foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES + 1];
+    oversized_es[0] = b'{';
+    let err = foundry_validator::validate_bytes(
+        foundry_validator::ContractKind::EncryptedSyncEnvelope,
+        &oversized_es,
+        None,
+    )
+    .expect_err("encrypted-sync > 24 MiB must fail");
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES.to_string()),
+        "error message must report the 24 MiB limit, got: {err}"
+    );
 }

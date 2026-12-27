@@ -2,11 +2,14 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use foundry_validator::{ContractKind, check_repo, read_path_or_stdin, validate_bytes};
+use foundry_validator::{
+    ContractKind, MAX_ENCRYPTED_SYNC_JSON_BYTES, MAX_INPUT_BYTES, check_repo,
+    read_path_or_stdin_with_limit, validate_bytes,
+};
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, compatibility"
+        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, encrypted-sync, compatibility"
     );
 }
 
@@ -15,7 +18,12 @@ fn run() -> Result<(), String> {
     match args.as_slice() {
         [cmd, kind_str, path] if cmd == "validate" => {
             let kind: ContractKind = kind_str.parse()?;
-            let bytes = read_path_or_stdin(path).map_err(|e| e.to_string())?;
+            let max_bytes = match kind {
+                ContractKind::EncryptedSyncEnvelope => MAX_ENCRYPTED_SYNC_JSON_BYTES,
+                _ => MAX_INPUT_BYTES,
+            };
+            let bytes =
+                read_path_or_stdin_with_limit(path, max_bytes).map_err(|e| e.to_string())?;
             let repo_root = if path != "-" && kind == ContractKind::Compatibility {
                 match Path::new(path).parent() {
                     Some(p) if !p.as_os_str().is_empty() => Some(p),
@@ -35,7 +43,7 @@ fn run() -> Result<(), String> {
         [cmd, root] if cmd == "check-repo" => {
             let summary = check_repo(Path::new(root)).map_err(|e| e.to_string())?;
             println!(
-                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, compatibility.json={}",
+                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, {} valid / {} invalid encrypted sync envelopes, compatibility.json={}",
                 summary.valid_envelopes,
                 summary.invalid_envelopes,
                 summary.valid_events,
@@ -46,6 +54,8 @@ fn run() -> Result<(), String> {
                 summary.invalid_stop_decisions,
                 summary.valid_session_launch_specs,
                 summary.invalid_session_launch_specs,
+                summary.valid_encrypted_sync_envelopes,
+                summary.invalid_encrypted_sync_envelopes,
                 summary.compatibility_ok,
             );
             Ok(())
