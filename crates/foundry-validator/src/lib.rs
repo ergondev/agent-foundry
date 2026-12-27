@@ -820,7 +820,11 @@ fn check_suite(
         }
     }
     for path in &invalid_files {
-        let bytes = read_bounded_with_limit(File::open(path)?, max_bytes)?;
+        let bytes = match read_bounded_with_limit(File::open(path)?, max_bytes) {
+            Ok(raw) => raw,
+            Err(ValidatorError::InputTooLarge { .. }) => continue,
+            Err(err) => return Err(err),
+        };
         if validate_bytes(kind, &bytes, None).is_ok() {
             failures.push(format!(
                 "INVALID {label} unexpectedly passed ({})",
@@ -944,4 +948,51 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_encrypted_sync_envelopes,
         compatibility_ok,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn check_suite_counts_oversized_invalid_fixture_as_rejected() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "foundry-validator-oversized-{}-{nanos}",
+            std::process::id()
+        ));
+        let valid_dir = base.join("valid");
+        let invalid_dir = base.join("invalid");
+        fs::create_dir_all(&valid_dir).expect("create valid dir");
+        fs::create_dir_all(&invalid_dir).expect("create invalid dir");
+
+        let valid_fixture =
+            include_bytes!("../../../schemas/fixtures/stop-hook-v1/decisions/valid/01-allow.json");
+        fs::write(valid_dir.join("01-allow.json"), valid_fixture).expect("write valid fixture");
+
+        let mut oversized = valid_fixture.to_vec();
+        oversized.resize(foundry_stop_hook::MAX_DECISION_BYTES + 1, b' ');
+        fs::write(invalid_dir.join("01-oversized.json"), &oversized)
+            .expect("write oversized invalid fixture");
+
+        let mut failures = Vec::new();
+        let result = check_suite(
+            "stop-decision",
+            &valid_dir,
+            &invalid_dir,
+            ContractKind::StopHookDecision,
+            &mut failures,
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        let (valid_count, invalid_count) =
+            result.expect("oversized invalid fixture must not abort check_suite");
+        assert_eq!(valid_count, 1);
+        assert_eq!(invalid_count, 1);
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+    }
 }
