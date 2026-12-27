@@ -81,7 +81,8 @@
           "const": "agent-foundry.compatibility.v1"
         },
         "repository": {
-          "const": "ergondev/agent-foundry"
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+/(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9._-]+$"
         },
         "version": {
           "$ref": "#/$defs/SemVer"

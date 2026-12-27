@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-bad-null-res",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "container"
+  },
+  "resources": {
+    "cpuMillicoresLimit": null,
+    "timeoutSeconds": 60
+  },
+  "gateway": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "authRef": "secret://vault/key"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-status-001",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "state": "running",
+  "backendKind": "kubernetes_pod",
+  "backendHandle": "pod/agent-runtime/sess-status-001",
+  "exitCode": null,
+  "failureReason": null,
+  "updatedAt": "2026-12-27T12:00:00Z"
+}

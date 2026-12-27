@@ -6,7 +6,7 @@ use foundry_validator::{ContractKind, check_repo, read_path_or_stdin, validate_b
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, compatibility"
+        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, compatibility"
     );
 }
 
@@ -25,13 +25,17 @@ fn run() -> Result<(), String> {
                 None
             };
             validate_bytes(kind, &bytes, repo_root).map_err(|e| e.to_string())?;
-            println!("OK: {kind_str} ({path})");
+            println!(
+                "OK: {} ({})",
+                sanitize_terminal_output(kind_str),
+                sanitize_terminal_output(path)
+            );
             Ok(())
         }
         [cmd, root] if cmd == "check-repo" => {
             let summary = check_repo(Path::new(root)).map_err(|e| e.to_string())?;
             println!(
-                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, compatibility.json={}",
+                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, compatibility.json={}",
                 summary.valid_envelopes,
                 summary.invalid_envelopes,
                 summary.valid_events,
@@ -40,6 +44,8 @@ fn run() -> Result<(), String> {
                 summary.invalid_stop_requests,
                 summary.valid_stop_decisions,
                 summary.invalid_stop_decisions,
+                summary.valid_session_launch_specs,
+                summary.invalid_session_launch_specs,
                 summary.compatibility_ok,
             );
             Ok(())

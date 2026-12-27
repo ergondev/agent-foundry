@@ -1,0 +1,36 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-ctr-001",
+  "threadId": "thr-002",
+  "runId": "run-002",
+  "role": "reviewer",
+  "delegated": true,
+  "backend": {
+    "kind": "container",
+    "targetRef": "oci://local",
+    "imageRef": "ghcr.io/example/agent-runtime:1.2.0",
+    "workspaceRelPath": "src/project"
+  },
+  "resources": {
+    "cpuMillicoresRequest": 1000,
+    "cpuMillicoresLimit": 2000,
+    "memoryBytesRequest": 1073741824,
+    "memoryBytesLimit": 2147483648,
+    "timeoutSeconds": 1800,
+    "maxProcesses": 128
+  },
+  "gateway": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5-5",
+    "authRef": "secret://vault/gateway-anthropic-key"
+  },
+  "guard": {
+    "profile": "readonly",
+    "enforce": true
+  },
+  "stopHook": {
+    "enabled": true,
+    "maxAttempts": 1,
+    "flavour": "claude"
+  }
+}

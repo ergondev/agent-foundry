@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-status-002",
+  "threadId": "thr-002",
+  "runId": "run-002",
+  "state": "completed",
+  "backendKind": "container",
+  "backendHandle": "ctr-002",
+  "exitCode": 0,
+  "failureReason": null,
+  "updatedAt": "2024-02-29T23:59:59Z"
+}

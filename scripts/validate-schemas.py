@@ -35,12 +35,27 @@ AGENT_DOTS_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "agent-dots-v1"
 AGENT_DOTS_VALID_DIR = AGENT_DOTS_FIXTURES_DIR / "valid"
 AGENT_DOTS_INVALID_DIR = AGENT_DOTS_FIXTURES_DIR / "invalid"
 
+SESSION_LAUNCH_SCHEMA_PATH = ROOT / "schemas" / "session-launch-v1.schema.json"
+SESSION_LAUNCH_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "session-launch-v1"
+SESSION_LAUNCH_VALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "valid"
+SESSION_LAUNCH_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "invalid"
+SESSION_LAUNCH_CROSSFIELD_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "invalid-crossfield"
+SESSION_STATUS_VALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "status-valid"
+SESSION_STATUS_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "status-invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
+SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
-COMPAT_REPOSITORY = "ergondev/agent-foundry"
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
-    {"message-delivery-v1", "stop-hook-v1", "agent-dots-v1", "compatibility-v1"}
+    {
+        "message-delivery-v1",
+        "stop-hook-v1",
+        "agent-dots-v1",
+        "session-launch-v1",
+        "compatibility-v1",
+    }
 )
 EXPECTED_COMPAT_PEERS = frozenset(
     {
@@ -499,6 +514,359 @@ def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
     return errors
 
 
+SESSION_LIFECYCLE_STATES = frozenset(
+    {"pending", "provisioning", "running", "draining", "completed", "failed", "cancelled"}
+)
+SESSION_BACKEND_KINDS = frozenset(
+    {"kubernetes_pod", "container", "host_process", "sandbox_vm", "custom"}
+)
+SESSION_REQUIRED_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "sessionId",
+        "threadId",
+        "runId",
+        "role",
+        "delegated",
+        "backend",
+        "resources",
+        "gateway",
+    }
+)
+SESSION_OPTIONAL_FIELDS = frozenset(
+    {
+        "toolset",
+        "guard",
+        "compaction",
+        "stopHook",
+        "delivery",
+        "dots",
+        "pinnedSkills",
+        "secretRefs",
+        "createdAt",
+    }
+)
+SESSION_STATUS_REQUIRED_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "sessionId",
+        "threadId",
+        "runId",
+        "state",
+        "backendKind",
+        "updatedAt",
+    }
+)
+SESSION_STATUS_OPTIONAL_FIELDS = frozenset({"backendHandle", "exitCode", "failureReason"})
+
+
+def is_safe_rel_path(value: object) -> bool:
+    if not isinstance(value, str) or not is_non_empty_str(value) or len(value) > 512:
+        return False
+    if value.startswith("/") or "\\" in value or "\x00" in value:
+        return False
+    return not any(seg in ("", ".", "..") for seg in value.split("/"))
+
+
+def is_valid_secret_uri(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 12 <= len(value) <= 512
+        and bool(AGENT_DOTS_SECRET_URI_RE.match(value))
+    )
+
+
+def _check_non_empty_len(errors: list[str], field: str, value: object, max_len: int) -> None:
+    if not is_non_empty_str(value) or len(value) > max_len:
+        errors.append(f"{field} must be a non-empty string <= {max_len} chars")
+
+
+def validate_session_launch_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing SessionLaunchSpecV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["session launch spec must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = SESSION_REQUIRED_FIELDS - keys
+    extra = keys - (SESSION_REQUIRED_FIELDS | SESSION_OPTIONAL_FIELDS)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != SESSION_LAUNCH_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {SESSION_LAUNCH_SCHEMA_VERSION!r}")
+    for field, max_len in (("sessionId", 256), ("threadId", 256), ("runId", 256), ("role", 128)):
+        _check_non_empty_len(errors, field, data[field], max_len)
+    if not isinstance(data["delegated"], bool):
+        errors.append("delegated must be a boolean")
+
+    backend = data["backend"]
+    if not isinstance(backend, dict):
+        errors.append("backend must be an object")
+    else:
+        bkeys = set(backend.keys())
+        if "kind" not in bkeys:
+            errors.append("backend.kind is required")
+        bextra = bkeys - {"kind", "targetRef", "imageRef", "workspaceRelPath", "annotations"}
+        if bextra:
+            errors.append(f"backend has unexpected fields: {sorted(bextra)}")
+        if not isinstance(backend.get("kind"), str) or backend.get("kind") not in SESSION_BACKEND_KINDS:
+            errors.append(f"backend.kind invalid: {backend.get('kind')!r}")
+        if "targetRef" in backend:
+            _check_non_empty_len(errors, "backend.targetRef", backend["targetRef"], 256)
+        if "imageRef" in backend:
+            _check_non_empty_len(errors, "backend.imageRef", backend["imageRef"], 512)
+        if "workspaceRelPath" in backend and not is_safe_rel_path(backend["workspaceRelPath"]):
+            errors.append("backend.workspaceRelPath must be a safe relative path")
+        if "annotations" in backend:
+            ann = backend["annotations"]
+            if not isinstance(ann, dict) or len(ann) > 64:
+                errors.append("backend.annotations must be an object with at most 64 entries")
+            else:
+                for k, v in ann.items():
+                    _check_non_empty_len(errors, "backend.annotations key", k, 128)
+                    if not isinstance(v, str) or len(v) > 512 or "\x00" in v:
+                        errors.append("backend.annotations value must be a string <= 512 chars without NUL")
+
+    res = data["resources"]
+    if not isinstance(res, dict):
+        errors.append("resources must be an object")
+    else:
+        rallowed = {
+            "cpuMillicoresRequest",
+            "cpuMillicoresLimit",
+            "memoryBytesRequest",
+            "memoryBytesLimit",
+            "diskBytesRequest",
+            "diskBytesLimit",
+            "timeoutSeconds",
+            "maxProcesses",
+        }
+        rextra = set(res.keys()) - rallowed
+        if rextra:
+            errors.append(f"resources has unexpected fields: {sorted(rextra)}")
+        timeout = res.get("timeoutSeconds")
+        if not (is_strict_int(timeout) and 1 <= timeout <= 604800):
+            errors.append("resources.timeoutSeconds must be an integer between 1 and 604800")
+        for req_k, lim_k, max_val in (
+            ("cpuMillicoresRequest", "cpuMillicoresLimit", 1_000_000),
+            ("memoryBytesRequest", "memoryBytesLimit", UINT64_MAX),
+            ("diskBytesRequest", "diskBytesLimit", UINT64_MAX),
+        ):
+            req_v = res.get(req_k)
+            lim_v = res.get(lim_k)
+            if req_k in res and not (is_strict_int(req_v) and 1 <= req_v <= max_val):
+                errors.append(f"resources.{req_k} must be between 1 and {max_val}")
+            if lim_k in res and not (is_strict_int(lim_v) and 1 <= lim_v <= max_val):
+                errors.append(f"resources.{lim_k} must be between 1 and {max_val}")
+            if is_strict_int(req_v) and is_strict_int(lim_v) and lim_v < req_v:
+                errors.append(f"resources.{lim_k} must be >= {req_k}")
+        if "maxProcesses" in res:
+            mp = res["maxProcesses"]
+            if not (is_strict_int(mp) and 1 <= mp <= 1_000_000):
+                errors.append("resources.maxProcesses must be an integer between 1 and 1000000")
+
+    gw = data["gateway"]
+    if not isinstance(gw, dict):
+        errors.append("gateway must be an object")
+    else:
+        gkeys = set(gw.keys())
+        gmissing = {"provider", "model", "authRef"} - gkeys
+        gextra = gkeys - {"provider", "model", "authRef", "endpointRef"}
+        if gmissing:
+            errors.append(f"gateway missing required fields: {sorted(gmissing)}")
+        if gextra:
+            errors.append(f"gateway has unexpected fields: {sorted(gextra)}")
+        if "provider" in gw:
+            _check_non_empty_len(errors, "gateway.provider", gw["provider"], 128)
+        if "model" in gw:
+            _check_non_empty_len(errors, "gateway.model", gw["model"], 256)
+        if not is_valid_secret_uri(gw.get("authRef")):
+            errors.append("gateway.authRef must be a valid secret://<store>/<key> URI")
+        if "endpointRef" in gw:
+            _check_non_empty_len(errors, "gateway.endpointRef", gw["endpointRef"], 512)
+
+    if "toolset" in data:
+        ts = data["toolset"]
+        if not isinstance(ts, dict):
+            errors.append("toolset must be an object")
+        else:
+            ts_keys = set(ts.keys())
+            if not {"mountSpecRef", "layers"}.issubset(ts_keys):
+                errors.append("toolset requires mountSpecRef and layers")
+            if ts_keys - {"mountSpecRef", "layers", "manifestRelPath"}:
+                errors.append(f"toolset has unexpected fields: {sorted(ts_keys - {'mountSpecRef', 'layers', 'manifestRelPath'})}")
+            if "mountSpecRef" in ts:
+                _check_non_empty_len(errors, "toolset.mountSpecRef", ts["mountSpecRef"], 256)
+            layers = ts.get("layers")
+            if not isinstance(layers, list) or len(layers) > 64:
+                errors.append("toolset.layers must be a list with at most 64 items")
+            else:
+                for idx, layer in enumerate(layers):
+                    _check_non_empty_len(errors, f"toolset.layers[{idx}]", layer, 128)
+            if "manifestRelPath" in ts and not is_safe_rel_path(ts["manifestRelPath"]):
+                errors.append("toolset.manifestRelPath must be a safe relative path")
+
+    if "guard" in data:
+        g = data["guard"]
+        if not isinstance(g, dict):
+            errors.append("guard must be an object")
+        else:
+            g_keys = set(g.keys())
+            if "profile" not in g_keys:
+                errors.append("guard.profile is required")
+            if g_keys - {"profile", "hookConfigRelPath", "enforce"}:
+                errors.append(f"guard has unexpected fields: {sorted(g_keys - {'profile', 'hookConfigRelPath', 'enforce'})}")
+            if "profile" in g:
+                _check_non_empty_len(errors, "guard.profile", g["profile"], 128)
+            if "hookConfigRelPath" in g and not is_safe_rel_path(g["hookConfigRelPath"]):
+                errors.append("guard.hookConfigRelPath must be a safe relative path")
+            if "enforce" in g and not isinstance(g["enforce"], bool):
+                errors.append("guard.enforce must be a boolean")
+
+    if "compaction" in data:
+        c = data["compaction"]
+        if not isinstance(c, dict):
+            errors.append("compaction must be an object")
+        else:
+            c_keys = set(c.keys())
+            if not {"contextBudgetTokens", "thresholdRatio"}.issubset(c_keys):
+                errors.append("compaction requires contextBudgetTokens and thresholdRatio")
+            if c_keys - {"contextBudgetTokens", "thresholdRatio", "strategy"}:
+                errors.append(f"compaction has unexpected fields: {sorted(c_keys - {'contextBudgetTokens', 'thresholdRatio', 'strategy'})}")
+            budget = c.get("contextBudgetTokens")
+            if not (is_strict_int(budget) and 1 <= budget <= UINT64_MAX):
+                errors.append("compaction.contextBudgetTokens must be a uint64 >= 1")
+            ratio = c.get("thresholdRatio")
+            if (
+                isinstance(ratio, bool)
+                or not isinstance(ratio, (int, float))
+                or not (0.0 < float(ratio) <= 1.0)
+            ):
+                errors.append("compaction.thresholdRatio must be in (0.0, 1.0]")
+            if "strategy" in c:
+                _check_non_empty_len(errors, "compaction.strategy", c["strategy"], 128)
+
+    if "stopHook" in data:
+        sh = data["stopHook"]
+        if not isinstance(sh, dict):
+            errors.append("stopHook must be an object")
+        else:
+            sh_keys = set(sh.keys())
+            if not {"enabled", "maxAttempts"}.issubset(sh_keys):
+                errors.append("stopHook requires enabled and maxAttempts")
+            if sh_keys - {"enabled", "maxAttempts", "policyProfile", "flavour"}:
+                errors.append(f"stopHook has unexpected fields: {sorted(sh_keys - {'enabled', 'maxAttempts', 'policyProfile', 'flavour'})}")
+            if "enabled" in sh and not isinstance(sh["enabled"], bool):
+                errors.append("stopHook.enabled must be a boolean")
+            if not (is_strict_int(sh.get("maxAttempts")) and 1 <= sh["maxAttempts"] <= 10):
+                errors.append("stopHook.maxAttempts must be an integer between 1 and 10")
+            if "policyProfile" in sh:
+                _check_non_empty_len(errors, "stopHook.policyProfile", sh["policyProfile"], 128)
+            if "flavour" in sh:
+                _check_non_empty_len(errors, "stopHook.flavour", sh["flavour"], 64)
+
+    if "delivery" in data:
+        d = data["delivery"]
+        if not isinstance(d, dict):
+            errors.append("delivery must be an object")
+        else:
+            d_keys = set(d.keys())
+            if "channel" not in d_keys:
+                errors.append("delivery.channel is required")
+            if d_keys - {"channel", "queueEnabled", "steeringEnabled"}:
+                errors.append(f"delivery has unexpected fields: {sorted(d_keys - {'channel', 'queueEnabled', 'steeringEnabled'})}")
+            if "channel" in d:
+                _check_non_empty_len(errors, "delivery.channel", d["channel"], 128)
+            for bfield in ("queueEnabled", "steeringEnabled"):
+                if bfield in d and not isinstance(d[bfield], bool):
+                    errors.append(f"delivery.{bfield} must be a boolean")
+
+    if "dots" in data:
+        dt = data["dots"]
+        if not isinstance(dt, dict):
+            errors.append("dots must be an object")
+        else:
+            dt_keys = set(dt.keys())
+            if "profileRef" not in dt_keys:
+                errors.append("dots.profileRef is required")
+            if dt_keys - {"profileRef", "overlayRelPath"}:
+                errors.append(f"dots has unexpected fields: {sorted(dt_keys - {'profileRef', 'overlayRelPath'})}")
+            if "profileRef" in dt:
+                _check_non_empty_len(errors, "dots.profileRef", dt["profileRef"], 256)
+            if "overlayRelPath" in dt and not is_safe_rel_path(dt["overlayRelPath"]):
+                errors.append("dots.overlayRelPath must be a safe relative path")
+
+    if "pinnedSkills" in data:
+        skills = data["pinnedSkills"]
+        if not isinstance(skills, list) or len(skills) > 128:
+            errors.append("pinnedSkills must be a list with at most 128 items")
+        else:
+            for idx, skill in enumerate(skills):
+                _check_non_empty_len(errors, f"pinnedSkills[{idx}]", skill, 128)
+                if isinstance(skill, str) and "," in skill:
+                    errors.append(f"pinnedSkills[{idx}] must not contain commas")
+
+    if "secretRefs" in data:
+        srefs = data["secretRefs"]
+        if not isinstance(srefs, list) or len(srefs) > 64:
+            errors.append("secretRefs must be a list with at most 64 items")
+        else:
+            for idx, sr in enumerate(srefs):
+                if not isinstance(sr, dict) or set(sr.keys()) != {"name", "ref"}:
+                    errors.append(f"secretRefs[{idx}] must be an object with exact keys name, ref")
+                    continue
+                _check_non_empty_len(errors, f"secretRefs[{idx}].name", sr["name"], 128)
+                if not is_valid_secret_uri(sr["ref"]):
+                    errors.append(f"secretRefs[{idx}].ref must be a valid secret://<store>/<key> URI")
+
+    if "createdAt" in data and not is_rfc3339(data["createdAt"]):
+        errors.append("createdAt must be a valid RFC 3339 date-time string")
+
+    return errors
+
+
+def validate_session_status_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing SessionStatusV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["session status must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = SESSION_STATUS_REQUIRED_FIELDS - keys
+    extra = keys - (SESSION_STATUS_REQUIRED_FIELDS | SESSION_STATUS_OPTIONAL_FIELDS)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != SESSION_LAUNCH_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {SESSION_LAUNCH_SCHEMA_VERSION!r}")
+    for field in ("sessionId", "threadId", "runId"):
+        _check_non_empty_len(errors, field, data[field], 256)
+    if not isinstance(data["state"], str) or data["state"] not in SESSION_LIFECYCLE_STATES:
+        errors.append(f"unknown state: {data['state']!r}")
+    if not isinstance(data["backendKind"], str) or data["backendKind"] not in SESSION_BACKEND_KINDS:
+        errors.append(f"unknown backendKind: {data['backendKind']!r}")
+    if "backendHandle" in data and data["backendHandle"] is not None:
+        _check_non_empty_len(errors, "backendHandle", data["backendHandle"], 256)
+    if "exitCode" in data and data["exitCode"] is not None:
+        ec = data["exitCode"]
+        if not (is_strict_int(ec) and -2147483648 <= ec <= 2147483647):
+            errors.append("exitCode must be null or an int32 integer")
+    if "failureReason" in data and data["failureReason"] is not None:
+        _check_non_empty_len(errors, "failureReason", data["failureReason"], 4096)
+    if not is_rfc3339(data["updatedAt"]):
+        errors.append("updatedAt must be a valid RFC 3339 date-time string")
+    return errors
+
+
 def validate_compatibility_stdlib(data: object) -> list[str]:
     """Strict stdlib validator enforcing CompatibilityManifestV1 invariants."""
     errors: list[str] = []
@@ -518,8 +886,9 @@ def validate_compatibility_stdlib(data: object) -> list[str]:
 
     if data["schemaVersion"] != COMPAT_SCHEMA_VERSION:
         errors.append(f"schemaVersion must equal {COMPAT_SCHEMA_VERSION!r}")
-    if data["repository"] != COMPAT_REPOSITORY:
-        errors.append(f"repository must equal {COMPAT_REPOSITORY!r}")
+    repo = data["repository"]
+    if not isinstance(repo, str) or not REPO_SLUG_RE.match(repo):
+        errors.append("repository must be a valid 'owner/repo' slug without '..'")
     for ver_field in ("version", "nextVersion"):
         val = data[ver_field]
         if not isinstance(val, str) or not SEMVER_RE.match(val):
@@ -814,6 +1183,9 @@ def main() -> int:
     if not AGENT_DOTS_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {AGENT_DOTS_SCHEMA_PATH}")
         return 1
+    if not SESSION_LAUNCH_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {SESSION_LAUNCH_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -847,12 +1219,27 @@ def main() -> int:
         if required_def not in agent_dots_defs:
             failures.append(f"agent-dots schema missing $defs.{required_def}")
 
+    session_launch_schema = json.loads(SESSION_LAUNCH_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if session_launch_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"session-launch schema $schema must be {DRAFT_2020_12}")
+    session_defs = session_launch_schema.get("$defs", {})
+    for required_def in (
+        "SessionLifecycleState",
+        "RuntimeBackendKind",
+        "SessionLaunchSpecV1",
+        "SessionStatusV1",
+    ):
+        if required_def not in session_defs:
+            failures.append(f"session-launch schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
     stop_dec_validator = None
     compat_validator = None
     agent_dots_validator = None
+    session_launch_validator = None
+    session_status_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -860,6 +1247,7 @@ def main() -> int:
         Draft202012Validator.check_schema(stop_schema)
         Draft202012Validator.check_schema(compat_schema)
         Draft202012Validator.check_schema(agent_dots_schema)
+        Draft202012Validator.check_schema(session_launch_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -881,6 +1269,18 @@ def main() -> int:
 
         compat_validator = Draft202012Validator(compat_schema, format_checker=format_checker)
         agent_dots_validator = Draft202012Validator(agent_dots_schema, format_checker=format_checker)
+        session_launch_validator = Draft202012Validator(
+            session_launch_schema, format_checker=format_checker
+        )
+        session_status_schema = {
+            "$schema": DRAFT_2020_12,
+            "$ref": "#/$defs/SessionStatusV1",
+            "$defs": session_defs,
+        }
+        Draft202012Validator.check_schema(session_status_schema)
+        session_status_validator = Draft202012Validator(
+            session_status_schema, format_checker=format_checker
+        )
 
         js_version = importlib.metadata.version("jsonschema")
         print(f"jsonschema {js_version} Draft 2020-12 check: OK")
@@ -935,6 +1335,36 @@ def main() -> int:
         min_invalid=5,
         failures=failures,
     )
+    sl_valid, sl_invalid = run_fixture_suite(
+        label="session-launch",
+        valid_dir=SESSION_LAUNCH_VALID_DIR,
+        invalid_dir=SESSION_LAUNCH_INVALID_DIR,
+        stdlib_fn=validate_session_launch_stdlib,
+        js_validator=session_launch_validator,
+        min_invalid=6,
+        failures=failures,
+    )
+    ss_valid, ss_invalid = run_fixture_suite(
+        label="session-status",
+        valid_dir=SESSION_STATUS_VALID_DIR,
+        invalid_dir=SESSION_STATUS_INVALID_DIR,
+        stdlib_fn=validate_session_status_stdlib,
+        js_validator=session_status_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+
+    sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not sl_crossfield_files:
+        failures.append("session-launch-crossfield: no fixtures found")
+    for path in sl_crossfield_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_session_launch_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID session-launch-crossfield passed stdlib check ({path.name})")
+            print(f"  [session-launch:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [session-launch:crossfield-invalid] {path.name}: rejected as expected")
 
     crossfield_files = sorted(STOP_REQ_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not crossfield_files:
@@ -985,6 +1415,8 @@ def main() -> int:
         f"{stop_req_valid} valid / {stop_req_invalid} invalid stop requests, "
         f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions, "
         f"{ad_valid} valid / {ad_invalid} invalid agent-dots manifests, "
+        f"{sl_valid} valid / {sl_invalid} invalid session-launch specs, "
+        f"{ss_valid} valid / {ss_invalid} invalid session statuses, "
         f"compatibility.json OK)."
     )
     return 0

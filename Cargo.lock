@@ -16,10 +16,20 @@ name = "foundry-mcp"
 version = "0.2.0"
 dependencies = [
  "foundry-delivery",
+ "foundry-session",
  "foundry-stop-hook",
  "foundry-validator",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "foundry-session"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -36,6 +46,7 @@ name = "foundry-validator"
 version = "0.2.0"
 dependencies = [
  "foundry-delivery",
+ "foundry-session",
  "foundry-stop-hook",
  "semver",
  "serde",

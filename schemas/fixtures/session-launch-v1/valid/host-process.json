@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-host-001",
+  "threadId": "thr-003",
+  "runId": "run-003",
+  "role": "orchestrator",
+  "delegated": false,
+  "backend": {
+    "kind": "host_process",
+    "targetRef": "local-runner-01",
+    "workspaceRelPath": "repo"
+  },
+  "resources": {
+    "memoryBytesLimit": 4294967296,
+    "timeoutSeconds": 7200,
+    "maxProcesses": 512
+  },
+  "gateway": {
+    "provider": "google",
+    "model": "gemini-helium",
+    "authRef": "secret://vault/gateway-google-key"
+  },
+  "compaction": {
+    "contextBudgetTokens": 200000,
+    "thresholdRatio": 0.75
+  },
+  "delivery": {
+    "channel": "interactive",
+    "queueEnabled": true,
+    "steeringEnabled": true
+  }
+}

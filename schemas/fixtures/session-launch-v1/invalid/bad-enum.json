@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-bad-002",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "docker_compose"
+  },
+  "resources": {
+    "timeoutSeconds": 60
+  },
+  "gateway": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "authRef": "secret://vault/key"
+  }
+}
