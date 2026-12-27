@@ -34,6 +34,7 @@ fn initialize_and_tools_list() {
             "foundry_validate_stop_hook",
             "foundry_validate_session_launch",
             "foundry_validate_encrypted_sync",
+            "foundry_validate_approval_contract",
             "foundry_compatibility",
         ]
     );
@@ -343,4 +344,49 @@ fn validate_encrypted_sync_tool() {
         }),
     );
     assert_eq!(err["result"]["isError"], true);
+}
+
+#[test]
+fn validate_approval_contract_tool() {
+    let server = FoundryMcpServer::new();
+    let valid_req: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/approval-contract-v1/valid/01-request-with-controls.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": { "payload": valid_req }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_req: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/approval-contract-v1/invalid/05-invalid-date-time.json"
+    ))
+    .unwrap();
+    let err = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": { "payload": invalid_req }
+            }
+        }),
+    );
+    assert_eq!(err["result"]["isError"], true);
+
+    let dup_line = r#"{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"foundry_validate_approval_contract","arguments":{"payload":{"schema_version":1,"approval_id":"apr_1","request_hash":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90","decision":"approved","decision":"declined","decided_by":"owner@example.com","actor_kind":"owner","decided_at":"2026-12-27T15:05:12Z","settled":true}}}}"#;
+    let dup_reply: Value = serde_json::from_str(&server.handle_line(dup_line).expect("reply"))
+        .expect("valid json error");
+    assert_eq!(dup_reply["error"]["code"], -32700);
 }

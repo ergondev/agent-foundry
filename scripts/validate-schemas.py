@@ -48,6 +48,11 @@ ENCRYPTED_SYNC_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "encrypted-sync-v1
 ENCRYPTED_SYNC_VALID_DIR = ENCRYPTED_SYNC_FIXTURES_DIR / "valid"
 ENCRYPTED_SYNC_INVALID_DIR = ENCRYPTED_SYNC_FIXTURES_DIR / "invalid"
 
+APPROVAL_CONTRACT_SCHEMA_PATH = ROOT / "schemas" / "approval-contract-v1.schema.json"
+APPROVAL_CONTRACT_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "approval-contract-v1"
+APPROVAL_CONTRACT_VALID_DIR = APPROVAL_CONTRACT_FIXTURES_DIR / "valid"
+APPROVAL_CONTRACT_INVALID_DIR = APPROVAL_CONTRACT_FIXTURES_DIR / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
@@ -61,6 +66,7 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "agent-dots-v1",
         "session-launch-v1",
         "encrypted-sync-v1",
+        "approval-contract-v1",
         "compatibility-v1",
     }
 )
@@ -1009,6 +1015,301 @@ def validate_encrypted_sync_stdlib(data: object) -> list[str]:
     return errors
 
 
+APPROVAL_GRANT_SCOPES = frozenset({"one_shot", "same_thread", "thread_tree"})
+APPROVAL_DECISION_STATUSES = frozenset({"approved", "declined"})
+APPROVAL_DECISION_ACTORS = frozenset({"owner", "agent", "system"})
+APPROVAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
+APPROVAL_REQ_HASH_RE = re.compile(r"^(?:[0-9a-f]{64})?\Z")
+APPROVAL_DEC_HASH_RE = re.compile(r"^[0-9a-f]{64}\Z")
+APPROVAL_SUBJECT_REQUIRED = frozenset({"node"})
+APPROVAL_SUBJECT_OPTIONAL = frozenset(
+    {"namespace", "pod", "pod_uid", "session", "thread", "lineage", "unit"}
+)
+APPROVAL_REQUEST_REQUIRED = frozenset(
+    {
+        "schema_version",
+        "approval_id",
+        "request_hash",
+        "action",
+        "grant_scope",
+        "title",
+        "summary",
+        "expires_at",
+        "subject",
+        "target",
+    }
+)
+APPROVAL_REQUEST_OPTIONAL = frozenset({"reason", "controls"})
+APPROVAL_DECISION_REQUIRED = frozenset(
+    {
+        "schema_version",
+        "approval_id",
+        "request_hash",
+        "decision",
+        "decided_by",
+        "actor_kind",
+        "decided_at",
+        "settled",
+    }
+)
+APPROVAL_DECISION_OPTIONAL = frozenset({"granted", "reason", "action", "thread_id"})
+
+
+def _is_u64(value: object) -> bool:
+    return is_strict_int(value) and 0 <= value <= UINT64_MAX
+
+
+def _is_json_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_approval_action_kind(errors: list[str], field: str, value: object) -> None:
+    if not isinstance(value, str) or len(value) < 1:
+        errors.append(f"{field} must be a non-empty string")
+
+
+def _validate_approval_subject(errors: list[str], value: object) -> None:
+    if not isinstance(value, dict):
+        errors.append("subject must be an object")
+        return
+    keys = set(value.keys())
+    missing = APPROVAL_SUBJECT_REQUIRED - keys
+    extra = keys - (APPROVAL_SUBJECT_REQUIRED | APPROVAL_SUBJECT_OPTIONAL)
+    if missing:
+        errors.append(f"subject missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"subject has unexpected fields: {sorted(extra)}")
+    for field in ("node", "namespace", "pod", "pod_uid", "session", "thread", "unit"):
+        if field in value and not isinstance(value[field], str):
+            errors.append(f"subject.{field} must be a string")
+    if "lineage" in value:
+        lineage = value["lineage"]
+        if not isinstance(lineage, list) or not all(isinstance(item, str) for item in lineage):
+            errors.append("subject.lineage must be an array of strings")
+
+
+def _validate_memory_headroom(errors: list[str], prefix: str, value: object) -> None:
+    if not isinstance(value, dict):
+        errors.append(f"{prefix} must be an object")
+        return
+    required = {"host_total_bytes", "host_available_bytes", "host_reserve_ratio"}
+    optional = {"psi_some_avg60", "psi_full_avg60"}
+    keys = set(value.keys())
+    missing = required - keys
+    extra = keys - (required | optional)
+    if missing:
+        errors.append(f"{prefix} missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"{prefix} has unexpected fields: {sorted(extra)}")
+    for field in ("host_total_bytes", "host_available_bytes"):
+        if field in value and not _is_u64(value[field]):
+            errors.append(f"{prefix}.{field} must be a uint64 integer")
+    if "host_reserve_ratio" in value and not _is_json_number(value["host_reserve_ratio"]):
+        errors.append(f"{prefix}.host_reserve_ratio must be a number")
+    for field in ("psi_some_avg60", "psi_full_avg60"):
+        if field in value and value[field] is not None and not _is_json_number(value[field]):
+            errors.append(f"{prefix}.{field} must be a number or null")
+
+
+def _validate_approval_control(errors: list[str], idx: int, value: object) -> None:
+    prefix = f"controls[{idx}]"
+    if not isinstance(value, dict):
+        errors.append(f"{prefix} must be an object")
+        return
+    if "type" not in value or not isinstance(value["type"], str):
+        errors.append(f"{prefix}.type must be a string discriminator")
+        return
+    ctype = value["type"]
+    keys = set(value.keys())
+    if ctype == "duration_select":
+        required = {"type", "id", "label", "options_secs", "requested_secs", "min_secs", "max_secs"}
+        optional = {"allow_custom"}
+        missing = required - keys
+        extra = keys - (required | optional)
+        if missing:
+            errors.append(f"{prefix} missing required fields: {sorted(missing)}")
+        if extra:
+            errors.append(f"{prefix} has unexpected fields: {sorted(extra)}")
+        for field in ("id", "label"):
+            if field in value and not isinstance(value[field], str):
+                errors.append(f"{prefix}.{field} must be a string")
+        if "options_secs" in value:
+            opts = value["options_secs"]
+            if not isinstance(opts, list) or not all(_is_u64(item) for item in opts):
+                errors.append(f"{prefix}.options_secs must be an array of uint64 integers")
+        for field in ("requested_secs", "min_secs", "max_secs"):
+            if field in value and not _is_u64(value[field]):
+                errors.append(f"{prefix}.{field} must be a uint64 integer")
+        if "allow_custom" in value and not isinstance(value["allow_custom"], bool):
+            errors.append(f"{prefix}.allow_custom must be a boolean")
+    elif ctype == "memory_slider":
+        required = {
+            "type",
+            "id",
+            "label",
+            "current_bytes",
+            "requested_bytes",
+            "min_bytes",
+            "max_bytes",
+            "step_bytes",
+        }
+        optional = {"headroom"}
+        missing = required - keys
+        extra = keys - (required | optional)
+        if missing:
+            errors.append(f"{prefix} missing required fields: {sorted(missing)}")
+        if extra:
+            errors.append(f"{prefix} has unexpected fields: {sorted(extra)}")
+        for field in ("id", "label"):
+            if field in value and not isinstance(value[field], str):
+                errors.append(f"{prefix}.{field} must be a string")
+        for field in ("current_bytes", "requested_bytes", "min_bytes", "max_bytes", "step_bytes"):
+            if field in value and not _is_u64(value[field]):
+                errors.append(f"{prefix}.{field} must be a uint64 integer")
+        if "headroom" in value and value["headroom"] is not None:
+            _validate_memory_headroom(errors, f"{prefix}.headroom", value["headroom"])
+    elif ctype == "cpu_slider":
+        required = {
+            "type",
+            "id",
+            "label",
+            "current_milli",
+            "requested_milli",
+            "min_milli",
+            "max_milli",
+            "step_milli",
+        }
+        missing = required - keys
+        extra = keys - required
+        if missing:
+            errors.append(f"{prefix} missing required fields: {sorted(missing)}")
+        if extra:
+            errors.append(f"{prefix} has unexpected fields: {sorted(extra)}")
+        for field in ("id", "label"):
+            if field in value and not isinstance(value[field], str):
+                errors.append(f"{prefix}.{field} must be a string")
+        for field in ("current_milli", "requested_milli", "min_milli", "max_milli", "step_milli"):
+            if field in value and not _is_u64(value[field]):
+                errors.append(f"{prefix}.{field} must be a uint64 integer")
+    else:
+        errors.append(f"{prefix}.type invalid: {ctype!r}")
+
+
+def _validate_approval_request_stdlib(data: dict[str, object]) -> list[str]:
+    errors: list[str] = []
+    keys = set(data.keys())
+    missing = APPROVAL_REQUEST_REQUIRED - keys
+    extra = keys - (APPROVAL_REQUEST_REQUIRED | APPROVAL_REQUEST_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if not (is_strict_int(data["schema_version"]) and data["schema_version"] == 1):
+        errors.append("schema_version must equal integer 1")
+    approval_id = data["approval_id"]
+    if not isinstance(approval_id, str) or not APPROVAL_ID_RE.match(approval_id):
+        errors.append("approval_id must match ^[A-Za-z0-9_-]{1,128}$")
+    req_hash = data["request_hash"]
+    if not isinstance(req_hash, str) or not APPROVAL_REQ_HASH_RE.match(req_hash):
+        errors.append("request_hash must be empty or 64 lowercase hex chars")
+    _validate_approval_action_kind(errors, "action", data["action"])
+    if not isinstance(data["grant_scope"], str) or data["grant_scope"] not in APPROVAL_GRANT_SCOPES:
+        errors.append(f"invalid grant_scope: {data['grant_scope']!r}")
+    for field in ("title", "summary"):
+        if not isinstance(data[field], str):
+            errors.append(f"{field} must be a string")
+    if "reason" in data and not isinstance(data["reason"], str):
+        errors.append("reason must be a string")
+    if not is_rfc3339(data["expires_at"]):
+        errors.append("expires_at must be a valid RFC 3339 date-time string")
+    _validate_approval_subject(errors, data["subject"])
+    if "controls" in data:
+        controls = data["controls"]
+        if not isinstance(controls, list):
+            errors.append("controls must be an array")
+        else:
+            for idx, ctrl in enumerate(controls):
+                _validate_approval_control(errors, idx, ctrl)
+    return errors
+
+
+def _validate_approval_decision_stdlib(data: dict[str, object]) -> list[str]:
+    errors: list[str] = []
+    keys = set(data.keys())
+    missing = APPROVAL_DECISION_REQUIRED - keys
+    extra = keys - (APPROVAL_DECISION_REQUIRED | APPROVAL_DECISION_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if not (is_strict_int(data["schema_version"]) and data["schema_version"] == 1):
+        errors.append("schema_version must equal integer 1")
+    approval_id = data["approval_id"]
+    if not isinstance(approval_id, str) or not APPROVAL_ID_RE.match(approval_id):
+        errors.append("approval_id must match ^[A-Za-z0-9_-]{1,128}$")
+    req_hash = data["request_hash"]
+    if not isinstance(req_hash, str) or not APPROVAL_DEC_HASH_RE.match(req_hash):
+        errors.append("request_hash must be 64 lowercase hex chars")
+    if not isinstance(data["decision"], str) or data["decision"] not in APPROVAL_DECISION_STATUSES:
+        errors.append(f"invalid decision: {data['decision']!r}")
+    if not isinstance(data["decided_by"], str):
+        errors.append("decided_by must be a string")
+    if not isinstance(data["actor_kind"], str) or data["actor_kind"] not in APPROVAL_DECISION_ACTORS:
+        errors.append(f"invalid actor_kind: {data['actor_kind']!r}")
+    if not is_rfc3339(data["decided_at"]):
+        errors.append("decided_at must be a valid RFC 3339 date-time string")
+    if not isinstance(data["settled"], bool):
+        errors.append("settled must be a boolean")
+    if "granted" in data:
+        granted = data["granted"]
+        if not isinstance(granted, dict):
+            errors.append("granted must be an object")
+        else:
+            allowed = {"duration_seconds", "memory_bytes", "cpu_millis", "extra"}
+            gextra = set(granted.keys()) - allowed
+            if gextra:
+                errors.append(f"granted has unexpected fields: {sorted(gextra)}")
+            for field in ("duration_seconds", "memory_bytes", "cpu_millis"):
+                if field in granted and granted[field] is not None and not _is_u64(granted[field]):
+                    errors.append(f"granted.{field} must be a uint64 integer or null")
+            if "extra" in granted:
+                extra_map = granted["extra"]
+                if not isinstance(extra_map, dict) or len(extra_map) != 0:
+                    errors.append("granted.extra must be an empty object")
+    if "reason" in data and data["reason"] is not None and not isinstance(data["reason"], str):
+        errors.append("reason must be a string or null")
+    if "action" in data and data["action"] is not None:
+        _validate_approval_action_kind(errors, "action", data["action"])
+    if (
+        "thread_id" in data
+        and data["thread_id"] is not None
+        and not isinstance(data["thread_id"], str)
+    ):
+        errors.append("thread_id must be a string or null")
+    return errors
+
+
+def validate_approval_contract_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing approval-contract-v1 oneOf invariants."""
+    if not isinstance(data, dict):
+        return ["approval contract payload must be a JSON object"]
+
+    req_errors = _validate_approval_request_stdlib(data)
+    dec_errors = _validate_approval_decision_stdlib(data)
+    matches = (not req_errors, not dec_errors)
+    if matches == (True, False) or matches == (False, True):
+        return []
+    if matches == (True, True):
+        return ["payload matched both StructuredApprovalRequest and StructuredApprovalDecision"]
+    return [f"request: {req_errors}", f"decision: {dec_errors}"]
+
+
 def validate_compatibility_stdlib(data: object) -> list[str]:
     """Strict stdlib validator enforcing CompatibilityManifestV1 invariants."""
     errors: list[str] = []
@@ -1339,6 +1640,9 @@ def main() -> int:
     if not ENCRYPTED_SYNC_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {ENCRYPTED_SYNC_SCHEMA_PATH}")
         return 1
+    if not APPROVAL_CONTRACT_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {APPROVAL_CONTRACT_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -1393,6 +1697,21 @@ def main() -> int:
         if required_def not in es_defs:
             failures.append(f"encrypted-sync schema missing $defs.{required_def}")
 
+    approval_contract_schema = json.loads(APPROVAL_CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if approval_contract_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"approval-contract schema $schema must be {DRAFT_2020_12}")
+    ac_defs = approval_contract_schema.get("$defs", {})
+    for required_def in (
+        "ApprovalActionKind",
+        "ApprovalGrantScope",
+        "ApprovalSubject",
+        "ApprovalControl",
+        "StructuredApprovalRequest",
+        "StructuredApprovalDecision",
+    ):
+        if required_def not in ac_defs:
+            failures.append(f"approval-contract schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -1402,6 +1721,7 @@ def main() -> int:
     session_launch_validator = None
     session_status_validator = None
     encrypted_sync_validator = None
+    approval_contract_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -1411,6 +1731,7 @@ def main() -> int:
         Draft202012Validator.check_schema(agent_dots_schema)
         Draft202012Validator.check_schema(session_launch_schema)
         Draft202012Validator.check_schema(encrypted_sync_schema)
+        Draft202012Validator.check_schema(approval_contract_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -1446,6 +1767,9 @@ def main() -> int:
         )
         encrypted_sync_validator = Draft202012Validator(
             encrypted_sync_schema, format_checker=format_checker
+        )
+        approval_contract_validator = Draft202012Validator(
+            approval_contract_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -1528,6 +1852,15 @@ def main() -> int:
         min_invalid=7,
         failures=failures,
     )
+    ac_valid, ac_invalid = run_fixture_suite(
+        label="approval-contract",
+        valid_dir=APPROVAL_CONTRACT_VALID_DIR,
+        invalid_dir=APPROVAL_CONTRACT_INVALID_DIR,
+        stdlib_fn=validate_approval_contract_stdlib,
+        js_validator=approval_contract_validator,
+        min_invalid=6,
+        failures=failures,
+    )
 
     sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not sl_crossfield_files:
@@ -1593,6 +1926,7 @@ def main() -> int:
         f"{sl_valid} valid / {sl_invalid} invalid session-launch specs, "
         f"{ss_valid} valid / {ss_invalid} invalid session statuses, "
         f"{es_valid} valid / {es_invalid} invalid encrypted sync envelopes, "
+        f"{ac_valid} valid / {ac_invalid} invalid approval contracts, "
         f"compatibility.json OK)."
     )
     return 0

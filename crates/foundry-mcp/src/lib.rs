@@ -18,7 +18,8 @@ use foundry_stop_hook::{
     validate_request,
 };
 use foundry_validator::{
-    CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility, validate_compatibility,
+    CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility,
+    validate_approval_contract_value, validate_compatibility,
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -441,6 +442,7 @@ impl FoundryMcpServer {
             "foundry_validate_stop_hook" => call_validate_stop_hook(&mut args),
             "foundry_validate_session_launch" => call_validate_session_launch(&mut args),
             "foundry_validate_encrypted_sync" => call_validate_encrypted_sync(&mut args),
+            "foundry_validate_approval_contract" => call_validate_approval_contract(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
             other => {
                 return json_rpc_error(
@@ -693,6 +695,19 @@ fn call_validate_encrypted_sync(args: &mut Map<String, Value>) -> Result<(bool, 
     }
 }
 
+fn call_validate_approval_contract(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    let payload = args
+        .remove("payload")
+        .ok_or_else(|| "missing required argument 'payload'".to_string())?;
+    match validate_approval_contract_value(&payload) {
+        Ok(()) => Ok((false, json!({ "valid": true, "kind": "approval-contract" }))),
+        Err(errors) => Ok((
+            true,
+            json!({ "valid": false, "kind": "approval-contract", "errors": errors }),
+        )),
+    }
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -756,6 +771,19 @@ fn tool_definitions() -> Value {
         {
             "name": "foundry_validate_encrypted_sync",
             "description": "Validate an EncryptedEnvelopeV1 JSON payload against agent-foundry.encrypted-sync.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit; use foundry-validate CLI for envelopes up to 24 MiB JSON / 16 MiB ciphertext).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_approval_contract",
+            "description": "Validate a StructuredApprovalRequest or StructuredApprovalDecision JSON payload against agent-resource.approval-contract.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
             "inputSchema": {
                 "type": "object",
                 "required": ["payload"],
