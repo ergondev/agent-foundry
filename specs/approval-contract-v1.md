@@ -2,7 +2,7 @@
 
 - **Schema version:** `agent-resource.approval-contract.v1` (`schema_version: 1`)
 - **Status:** Canonical v1 registration
-- **Canonical source:** `ergondev/agent-resource` (`schemas/approval-contract-v1.schema.json`, commit `c362e6bd3d576cd68e8a3f0b711cf0856c126a1c`, `ergondev/agent-resource#10`)
+- **Canonical source:** `ergondev/agent-resource` (`schemas/approval-contract-v1.schema.json`, commit `7c3082eaf4cd4d7cfd3d9520b8ea27b8daa3bdaf`, `ergondev/agent-resource#11`)
 - **Mirrored schema file:** `schemas/approval-contract-v1.schema.json`
 
 ## 1. Purpose and Scope

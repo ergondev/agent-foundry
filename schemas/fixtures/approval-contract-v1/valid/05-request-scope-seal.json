@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "approval_id": "apr_scope_seal_005",
+  "request_hash": "a3f5c8e1d9b240678123456789abcdef0123456789abcdef0123456789abcdef",
+  "action": "scope_seal",
+  "grant_scope": "same_thread",
+  "title": "Seal nested resource scope",
+  "summary": "Seal a nested multi-dimensional resource scope for this thread.",
+  "expires_at": "2026-12-28T17:00:00Z",
+  "subject": {
+    "node": "worker-01"
+  },
+  "target": {
+    "scope": "nested-worker-scope",
+    "dimensions": ["memory", "cpu"]
+  }
+}
