@@ -1,6 +1,10 @@
 //! Bounded-read validator library for Agent Foundry wire contracts and
 //! `compatibility.json`.
 
+pub mod approval_contract;
+
+pub use approval_contract::validate_approval_contract_value;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
@@ -50,6 +54,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "agent-dots-v1",
     "session-launch-v1",
     "encrypted-sync-v1",
+    "approval-contract-v1",
     "compatibility-v1",
 ];
 
@@ -75,6 +80,7 @@ pub enum ContractKind {
     SessionLaunchSpec,
     SessionStatus,
     EncryptedSyncEnvelope,
+    ApprovalContract,
     Compatibility,
 }
 
@@ -90,9 +96,10 @@ impl std::str::FromStr for ContractKind {
             "session-launch-spec" | "session-launch" => Ok(Self::SessionLaunchSpec),
             "session-status" => Ok(Self::SessionStatus),
             "encrypted-sync" | "encrypted-sync-envelope" => Ok(Self::EncryptedSyncEnvelope),
+            "approval-contract" | "approval-contract-v1" => Ok(Self::ApprovalContract),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|compatibility)"
             )),
         }
     }
@@ -415,6 +422,8 @@ pub struct RepoCheckSummary {
     pub invalid_session_launch_specs: usize,
     pub valid_encrypted_sync_envelopes: usize,
     pub invalid_encrypted_sync_envelopes: usize,
+    pub valid_approval_contracts: usize,
+    pub invalid_approval_contracts: usize,
     pub compatibility_ok: bool,
 }
 
@@ -771,6 +780,10 @@ pub fn validate_bytes(
                 other => ValidatorError::Invalid(vec![other.to_string()]),
             })
         }
+        ContractKind::ApprovalContract => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_approval_contract_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -918,6 +931,15 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         &mut failures,
     )?;
 
+    let ac_root = root.join("schemas/fixtures/approval-contract-v1");
+    let (valid_approval_contracts, invalid_approval_contracts) = check_suite(
+        "approval-contract",
+        &ac_root.join("valid"),
+        &ac_root.join("invalid"),
+        ContractKind::ApprovalContract,
+        &mut failures,
+    )?;
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -946,6 +968,8 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_session_launch_specs,
         valid_encrypted_sync_envelopes,
         invalid_encrypted_sync_envelopes,
+        valid_approval_contracts,
+        invalid_approval_contracts,
         compatibility_ok,
     })
 }

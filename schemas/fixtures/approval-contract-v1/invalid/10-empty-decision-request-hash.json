@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "approval_id": "apr_bad_010",
+  "request_hash": "",
+  "decision": "declined",
+  "decided_by": "owner@example.com",
+  "actor_kind": "owner",
+  "decided_at": "2026-12-27T15:05:12Z",
+  "settled": true
+}

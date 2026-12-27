@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "approval_id": "apr_custom_004",
+  "request_hash": "",
+  "action": "custom_deploy_gate",
+  "grant_scope": "one_shot",
+  "title": "Custom action approval",
+  "summary": "Verify empty request_hash and custom non-empty action string.",
+  "expires_at": "2026-12-27T17:00:00Z",
+  "subject": {
+    "node": "worker-02"
+  },
+  "target": {
+    "env": "staging"
+  }
+}

@@ -34,6 +34,7 @@ fn initialize_and_tools_list() {
             "foundry_validate_stop_hook",
             "foundry_validate_session_launch",
             "foundry_validate_encrypted_sync",
+            "foundry_validate_approval_contract",
             "foundry_compatibility",
         ]
     );
@@ -343,4 +344,127 @@ fn validate_encrypted_sync_tool() {
         }),
     );
     assert_eq!(err["result"]["isError"], true);
+}
+
+#[test]
+fn validate_approval_contract_tool() {
+    let server = FoundryMcpServer::new();
+    let valid_req: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/approval-contract-v1/valid/01-request-with-controls.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": { "payload": valid_req }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_req: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/approval-contract-v1/invalid/05-invalid-date-time.json"
+    ))
+    .unwrap();
+    let err = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": { "payload": invalid_req }
+            }
+        }),
+    );
+    assert_eq!(err["result"]["isError"], true);
+
+    let dup_line = r#"{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"foundry_validate_approval_contract","arguments":{"payload":{"schema_version":1,"approval_id":"apr_1","request_hash":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90","decision":"approved","decision":"declined","decided_by":"owner@example.com","actor_kind":"owner","decided_at":"2026-12-27T15:05:12Z","settled":true}}}}"#;
+    let dup_reply: Value = serde_json::from_str(&server.handle_line(dup_line).expect("reply"))
+        .expect("valid json error");
+    assert_eq!(dup_reply["error"]["code"], -32700);
+
+    // M1: large malformed controls array must not amplify error reply size.
+    let many_bad_controls = vec![json!(0); 2000];
+    let amp_res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 63,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": {
+                    "payload": {
+                        "schema_version": 1,
+                        "approval_id": "apr_amp",
+                        "request_hash": "",
+                        "action": "pod_raise",
+                        "grant_scope": "one_shot",
+                        "title": "Amplification test",
+                        "summary": "Verify bounded error reply.",
+                        "expires_at": "2026-12-27T16:30:00Z",
+                        "subject": { "node": "worker-01" },
+                        "target": {},
+                        "controls": many_bad_controls
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(amp_res["result"]["isError"], true);
+    let amp_text = amp_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        amp_text.len() <= 2048,
+        "expected bounded error reply <= 2048 bytes, got {}",
+        amp_text.len()
+    );
+
+    // M1: 2 KB unknown key must be truncated before echoing.
+    let long_key = "k".repeat(2048);
+    let mut payload_obj = json!({
+        "schema_version": 1,
+        "approval_id": "apr_key",
+        "request_hash": "",
+        "action": "pod_raise",
+        "grant_scope": "one_shot",
+        "title": "Long key test",
+        "summary": "Verify unknown key truncation.",
+        "expires_at": "2026-12-27T16:30:00Z",
+        "subject": { "node": "worker-01" },
+        "target": {}
+    });
+    payload_obj
+        .as_object_mut()
+        .unwrap()
+        .insert(long_key.clone(), json!(true));
+    let key_res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 64,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_approval_contract",
+                "arguments": { "payload": payload_obj }
+            }
+        }),
+    );
+    assert_eq!(key_res["result"]["isError"], true);
+    let key_text = key_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !key_text.contains(&long_key),
+        "expected 2 KB unknown key to be truncated"
+    );
+    assert!(
+        key_text.len() <= 1024,
+        "expected compact error reply <= 1024 bytes, got {}",
+        key_text.len()
+    );
 }

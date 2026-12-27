@@ -1,8 +1,8 @@
 {
   "schemaVersion": "agent-foundry.compatibility.v1",
   "repository": "ergondev/agent-foundry",
-  "version": "0.4.0",
-  "nextVersion": "0.5.0",
+  "version": "0.5.0",
+  "nextVersion": "0.6.0",
   "contracts": {
     "message-delivery-v1": {
       "schemaVersion": "agent-foundry.message-delivery.v1",
@@ -33,6 +33,12 @@
       "version": "1.0.0",
       "schemaPath": "schemas/encrypted-sync-v1.schema.json",
       "specPath": "specs/encrypted-sync-v1.md"
+    },
+    "approval-contract-v1": {
+      "schemaVersion": "agent-resource.approval-contract.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/approval-contract-v1.schema.json",
+      "specPath": "specs/approval-contract-v1.md"
     },
     "compatibility-v1": {
       "schemaVersion": "agent-foundry.compatibility.v1",
@@ -68,6 +74,7 @@
       "repository": "ergondev/agent-resource",
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": [
+        "approval-contract-v1",
         "compatibility-v1"
       ]
     },
