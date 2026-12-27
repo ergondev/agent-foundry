@@ -94,7 +94,16 @@ fn compatibility_accepts_sibling_repo_manifest() {
 fn read_bounded_rejects_oversized_input() {
     let data = vec![b'a'; foundry_validator::MAX_INPUT_BYTES + 1];
     let err = read_bounded(data.as_slice()).expect_err("must reject > 2 MiB");
-    assert!(matches!(err, ValidatorError::InputTooLarge));
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_validator::MAX_INPUT_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_validator::MAX_INPUT_BYTES.to_string())
+    );
 }
 
 #[test]
@@ -151,7 +160,17 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
         None,
     )
     .expect_err("decision > 64 KiB must fail");
-    assert!(matches!(err, ValidatorError::InputTooLarge));
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_stop_hook::MAX_DECISION_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_stop_hook::MAX_DECISION_BYTES.to_string()),
+        "error message must report the 64 KiB limit, got: {err}"
+    );
 
     // Encrypted-sync envelopes allow > 2 MiB JSON up to MAX_ENCRYPTED_SYNC_JSON_BYTES (24 MiB).
     let mut padded_es =
@@ -173,5 +192,15 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
         None,
     )
     .expect_err("encrypted-sync > 24 MiB must fail");
-    assert!(matches!(err, ValidatorError::InputTooLarge));
+    assert!(matches!(
+        err,
+        ValidatorError::InputTooLarge {
+            max_bytes: foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES
+        }
+    ));
+    assert!(
+        err.to_string()
+            .contains(&foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES.to_string()),
+        "error message must report the 24 MiB limit, got: {err}"
+    );
 }

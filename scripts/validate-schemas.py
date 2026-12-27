@@ -1270,8 +1270,7 @@ def run_fixture_suite(
             payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
         except ValueError as exc:
             case_failures.append(f"VALID {label} failed JSON parse ({path.name}): {exc}")
-            payload = None
-        if payload is not None:
+        else:
             stdlib_errors = stdlib_fn(payload)
             if stdlib_errors:
                 case_failures.append(f"VALID {label} failed stdlib check ({path.name}): {stdlib_errors}")

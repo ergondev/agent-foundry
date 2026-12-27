@@ -391,8 +391,8 @@ impl<'de> Deserialize<'de> for CompatibilityManifestV1 {
 pub enum ValidatorError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error("input exceeds maximum allowed size of {MAX_INPUT_BYTES} bytes")]
-    InputTooLarge,
+    #[error("input exceeds maximum allowed size of {max_bytes} bytes")]
+    InputTooLarge { max_bytes: usize },
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("contract validation failed: {0:?}")]
@@ -428,7 +428,7 @@ pub fn read_bounded_with_limit(
     let mut limited = reader.take((max_bytes as u64) + 1);
     limited.read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
-        return Err(ValidatorError::InputTooLarge);
+        return Err(ValidatorError::InputTooLarge { max_bytes });
     }
     Ok(buf)
 }
@@ -719,19 +719,23 @@ pub fn check_peer_compatibility(
     Ok((req.matches(&ver), entry.version_range.clone()))
 }
 
+fn max_bytes_for_kind(kind: ContractKind) -> usize {
+    match kind {
+        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
+        ContractKind::EncryptedSyncEnvelope => MAX_ENCRYPTED_SYNC_JSON_BYTES,
+        _ => MAX_INPUT_BYTES,
+    }
+}
+
 /// Validates raw UTF-8 JSON bytes as the specified [`ContractKind`].
 pub fn validate_bytes(
     kind: ContractKind,
     bytes: &[u8],
     repo_root: Option<&Path>,
 ) -> Result<(), ValidatorError> {
-    let max_bytes = match kind {
-        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
-        ContractKind::EncryptedSyncEnvelope => MAX_ENCRYPTED_SYNC_JSON_BYTES,
-        _ => MAX_INPUT_BYTES,
-    };
+    let max_bytes = max_bytes_for_kind(kind);
     if bytes.len() > max_bytes {
-        return Err(ValidatorError::InputTooLarge);
+        return Err(ValidatorError::InputTooLarge { max_bytes });
     }
     match kind {
         ContractKind::DeliveryEnvelope => {
@@ -808,14 +812,15 @@ fn check_suite(
         ));
     }
 
+    let max_bytes = max_bytes_for_kind(kind);
     for path in &valid_files {
-        let bytes = read_bounded(File::open(path)?)?;
+        let bytes = read_bounded_with_limit(File::open(path)?, max_bytes)?;
         if let Err(err) = validate_bytes(kind, &bytes, None) {
             failures.push(format!("VALID {label} failed ({}): {err}", path.display()));
         }
     }
     for path in &invalid_files {
-        let bytes = read_bounded(File::open(path)?)?;
+        let bytes = read_bounded_with_limit(File::open(path)?, max_bytes)?;
         if validate_bytes(kind, &bytes, None).is_ok() {
             failures.push(format!(
                 "INVALID {label} unexpectedly passed ({})",
