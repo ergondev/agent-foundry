@@ -1,0 +1,827 @@
+//! Bounded-read validator library for Agent Foundry wire contracts and
+//! `compatibility.json`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use foundry_delivery::{
+    DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
+    validate_transition_event,
+};
+use foundry_stop_hook::{
+    StopHookDecisionV1, StopHookRequestV1, validate_decision, validate_request,
+};
+use semver::{Version, VersionReq};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum validation errors collected before truncating further error accumulation.
+const MAX_VIOLATIONS: usize = 64;
+/// Maximum characters of an untrusted value echoed into a validation error message.
+const MAX_ERR_VALUE_CHARS: usize = 64;
+
+/// Maximum bytes read from any input file or stdin stream (2 MiB).
+pub const MAX_INPUT_BYTES: usize = 2_097_152;
+
+/// Canonical schema version for `compatibility.json`.
+pub const COMPATIBILITY_SCHEMA_VERSION: &str = "agent-foundry.compatibility.v1";
+
+/// Canonical repository identifier for `compatibility.json`.
+pub const COMPATIBILITY_REPOSITORY: &str = "ergondev/agent-foundry";
+
+/// Required contract keys in `compatibility.json`.
+pub const REQUIRED_CONTRACTS: &[&str] = &[
+    "message-delivery-v1",
+    "stop-hook-v1",
+    "agent-dots-v1",
+    "compatibility-v1",
+];
+
+/// Required ecosystem peer keys in `compatibility.json`.
+pub const REQUIRED_PEERS: &[&str] = &[
+    "agent-toolset",
+    "agent-guard",
+    "agent-gateway",
+    "agent-resource",
+    "agent-compaction",
+    "agent-depot",
+    "agent-dots",
+    "agent-surfaces",
+];
+
+/// Supported contract kinds accepted by `foundry-validate validate <kind> <path|->`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    DeliveryEnvelope,
+    DeliveryEvent,
+    StopHookRequest,
+    StopHookDecision,
+    Compatibility,
+}
+
+impl std::str::FromStr for ContractKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "delivery-envelope" | "envelope" => Ok(Self::DeliveryEnvelope),
+            "delivery-event" | "event" => Ok(Self::DeliveryEvent),
+            "stop-hook-request" | "stop-request" => Ok(Self::StopHookRequest),
+            "stop-hook-decision" | "stop-decision" => Ok(Self::StopHookDecision),
+            "compatibility" => Ok(Self::Compatibility),
+            other => Err(format!(
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|compatibility)"
+            )),
+        }
+    }
+}
+
+/// Entry describing a single contract inside `compatibility.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractEntryV1 {
+    pub schema_version: String,
+    pub version: String,
+    pub schema_path: String,
+    pub spec_path: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ContractEntryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ContractVisitor;
+
+        impl<'de> Visitor<'de> for ContractVisitor {
+            type Value = ContractEntryV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ContractEntryV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut version: Option<String> = None;
+                let mut schema_path: Option<String> = None;
+                let mut spec_path: Option<Option<String>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "schemaPath" => {
+                            if schema_path.is_some() {
+                                return Err(de::Error::duplicate_field("schemaPath"));
+                            }
+                            schema_path = Some(map.next_value()?);
+                        }
+                        "specPath" => {
+                            if spec_path.is_some() {
+                                return Err(de::Error::duplicate_field("specPath"));
+                            }
+                            spec_path = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in contract entry"));
+                        }
+                    }
+                }
+
+                Ok(ContractEntryV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    schema_path: schema_path
+                        .ok_or_else(|| de::Error::missing_field("schemaPath"))?,
+                    spec_path: spec_path.ok_or_else(|| de::Error::missing_field("specPath"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ContractVisitor)
+    }
+}
+
+/// Entry describing a sibling Agent Foundry peer repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerEntryV1 {
+    pub repository: String,
+    pub version_range: String,
+    pub contracts: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for PeerEntryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PeerVisitor;
+
+        impl<'de> Visitor<'de> for PeerVisitor {
+            type Value = PeerEntryV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a PeerEntryV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut repository: Option<String> = None;
+                let mut version_range: Option<String> = None;
+                let mut contracts: Option<Vec<String>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "repository" => {
+                            if repository.is_some() {
+                                return Err(de::Error::duplicate_field("repository"));
+                            }
+                            repository = Some(map.next_value()?);
+                        }
+                        "versionRange" => {
+                            if version_range.is_some() {
+                                return Err(de::Error::duplicate_field("versionRange"));
+                            }
+                            version_range = Some(map.next_value()?);
+                        }
+                        "contracts" => {
+                            if contracts.is_some() {
+                                return Err(de::Error::duplicate_field("contracts"));
+                            }
+                            contracts = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::custom("unexpected field in peer entry"));
+                        }
+                    }
+                }
+
+                Ok(PeerEntryV1 {
+                    repository: repository.ok_or_else(|| de::Error::missing_field("repository"))?,
+                    version_range: version_range
+                        .ok_or_else(|| de::Error::missing_field("versionRange"))?,
+                    contracts: contracts.ok_or_else(|| de::Error::missing_field("contracts"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PeerVisitor)
+    }
+}
+
+/// Wrapper around `BTreeMap<String, V>` whose `Deserialize` rejects duplicate keys.
+struct StrictBTreeMap<V>(BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for StrictBTreeMap<V> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictMapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for StrictMapVisitor<V> {
+            type Value = StrictBTreeMap<V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, V>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom("duplicate key in object"));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictBTreeMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(StrictMapVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Parsed `compatibility.json` manifest (`agent-foundry.compatibility.v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityManifestV1 {
+    pub schema_version: String,
+    pub repository: String,
+    pub version: String,
+    pub next_version: String,
+    pub contracts: BTreeMap<String, ContractEntryV1>,
+    pub peers: BTreeMap<String, PeerEntryV1>,
+}
+
+impl<'de> Deserialize<'de> for CompatibilityManifestV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = CompatibilityManifestV1;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a CompatibilityManifestV1 JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut repository: Option<String> = None;
+                let mut version: Option<String> = None;
+                let mut next_version: Option<String> = None;
+                let mut contracts: Option<BTreeMap<String, ContractEntryV1>> = None;
+                let mut peers: Option<BTreeMap<String, PeerEntryV1>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "repository" => {
+                            if repository.is_some() {
+                                return Err(de::Error::duplicate_field("repository"));
+                            }
+                            repository = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "nextVersion" => {
+                            if next_version.is_some() {
+                                return Err(de::Error::duplicate_field("nextVersion"));
+                            }
+                            next_version = Some(map.next_value()?);
+                        }
+                        "contracts" => {
+                            if contracts.is_some() {
+                                return Err(de::Error::duplicate_field("contracts"));
+                            }
+                            let parsed: StrictBTreeMap<ContractEntryV1> = map.next_value()?;
+                            contracts = Some(parsed.0);
+                        }
+                        "peers" => {
+                            if peers.is_some() {
+                                return Err(de::Error::duplicate_field("peers"));
+                            }
+                            let parsed: StrictBTreeMap<PeerEntryV1> = map.next_value()?;
+                            peers = Some(parsed.0);
+                        }
+                        _ => {
+                            return Err(de::Error::custom(
+                                "unexpected field in compatibility manifest",
+                            ));
+                        }
+                    }
+                }
+
+                Ok(CompatibilityManifestV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    repository: repository.ok_or_else(|| de::Error::missing_field("repository"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    next_version: next_version
+                        .ok_or_else(|| de::Error::missing_field("nextVersion"))?,
+                    contracts: contracts.ok_or_else(|| de::Error::missing_field("contracts"))?,
+                    peers: peers.ok_or_else(|| de::Error::missing_field("peers"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ManifestVisitor)
+    }
+}
+
+/// Errors produced during bounded reading, parsing, or validation.
+#[derive(Debug, Error)]
+pub enum ValidatorError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("input exceeds maximum allowed size of {MAX_INPUT_BYTES} bytes")]
+    InputTooLarge,
+    #[error("JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("contract validation failed: {0:?}")]
+    Invalid(Vec<String>),
+}
+
+/// Summary returned by [`check_repo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoCheckSummary {
+    pub valid_envelopes: usize,
+    pub invalid_envelopes: usize,
+    pub valid_events: usize,
+    pub invalid_events: usize,
+    pub valid_stop_requests: usize,
+    pub invalid_stop_requests: usize,
+    pub valid_stop_decisions: usize,
+    pub invalid_stop_decisions: usize,
+    pub compatibility_ok: bool,
+}
+
+/// Reads at most `MAX_INPUT_BYTES` from `reader`, returning `InputTooLarge` if
+/// more bytes are available.
+pub fn read_bounded(reader: impl Read) -> Result<Vec<u8>, ValidatorError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((MAX_INPUT_BYTES as u64) + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > MAX_INPUT_BYTES {
+        return Err(ValidatorError::InputTooLarge);
+    }
+    Ok(buf)
+}
+
+/// Reads at most `MAX_INPUT_BYTES` from `path` (or stdin when `path == "-"`).
+pub fn read_path_or_stdin(path: &str) -> Result<Vec<u8>, ValidatorError> {
+    if path == "-" {
+        read_bounded(io::stdin().lock())
+    } else {
+        let file = File::open(path)?;
+        read_bounded(file)
+    }
+}
+
+fn is_non_empty(value: &str) -> bool {
+    !value.is_empty() && value.chars().any(|c| !c.is_whitespace())
+}
+
+fn short_label(value: &str) -> String {
+    let mut out: String = value.chars().take(MAX_ERR_VALUE_CHARS).collect();
+    if value.chars().count() > MAX_ERR_VALUE_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+fn push_violation(v: &mut Vec<String>, msg: String) {
+    if v.len() < MAX_VIOLATIONS {
+        v.push(msg);
+    }
+}
+
+/// Returns `true` when `rel` is a safe repository-relative path with only normal
+/// path components (no leading `/`, no `..`, no `.`, no empty segments, no backslashes, no NUL).
+pub fn is_safe_relative_path(rel: &str) -> bool {
+    if !is_non_empty(rel) || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn file_exists_within_root(canonical_root: &Path, rel: &str) -> bool {
+    let joined = canonical_root.join(rel);
+    match fs::canonicalize(&joined) {
+        Ok(canon) => canon.starts_with(canonical_root) && canon.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Validates a parsed [`CompatibilityManifestV1`]. If `repo_root` is provided,
+/// also verifies that every declared `schemaPath` and non-null `specPath` exists
+/// inside `repo_root` without escaping via traversal or symlinks.
+pub fn validate_compatibility(
+    manifest: &CompatibilityManifestV1,
+    repo_root: Option<&Path>,
+) -> Result<(), ValidatorError> {
+    let mut v = Vec::new();
+    let canonical_root = match repo_root {
+        Some(root) => match fs::canonicalize(root) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                push_violation(
+                    &mut v,
+                    "repo_root does not exist or cannot be canonicalized".to_string(),
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    if manifest.schema_version != COMPATIBILITY_SCHEMA_VERSION {
+        push_violation(
+            &mut v,
+            format!("schemaVersion must equal '{COMPATIBILITY_SCHEMA_VERSION}'"),
+        );
+    }
+    if manifest.repository != COMPATIBILITY_REPOSITORY {
+        push_violation(
+            &mut v,
+            format!("repository must equal '{COMPATIBILITY_REPOSITORY}'"),
+        );
+    }
+    if Version::parse(&manifest.version).is_err() {
+        push_violation(
+            &mut v,
+            format!(
+                "version is not valid SemVer: '{}'",
+                short_label(&manifest.version)
+            ),
+        );
+    }
+    if Version::parse(&manifest.next_version).is_err() {
+        push_violation(
+            &mut v,
+            format!(
+                "nextVersion is not valid SemVer: '{}'",
+                short_label(&manifest.next_version)
+            ),
+        );
+    }
+
+    for &required in REQUIRED_CONTRACTS {
+        if !manifest.contracts.contains_key(required) {
+            push_violation(
+                &mut v,
+                format!("contracts missing required entry '{required}'"),
+            );
+        }
+    }
+    for (name, entry) in &manifest.contracts {
+        if v.len() >= MAX_VIOLATIONS {
+            break;
+        }
+        let cname = short_label(name);
+        if !is_non_empty(&entry.schema_version) {
+            push_violation(
+                &mut v,
+                format!("contracts.{cname}.schemaVersion must be non-empty"),
+            );
+        }
+        if Version::parse(&entry.version).is_err() {
+            push_violation(
+                &mut v,
+                format!(
+                    "contracts.{cname}.version is not valid SemVer: '{}'",
+                    short_label(&entry.version)
+                ),
+            );
+        }
+        if !is_safe_relative_path(&entry.schema_path) {
+            push_violation(
+                &mut v,
+                format!("contracts.{cname}.schemaPath must be a safe relative path"),
+            );
+        } else if let Some(root) = canonical_root.as_deref()
+            && !file_exists_within_root(root, &entry.schema_path)
+        {
+            push_violation(
+                &mut v,
+                format!(
+                    "contracts.{cname}.schemaPath does not exist within repo root: '{}'",
+                    short_label(&entry.schema_path)
+                ),
+            );
+        }
+        if let Some(spec_path) = &entry.spec_path {
+            if !is_safe_relative_path(spec_path) {
+                push_violation(
+                    &mut v,
+                    format!("contracts.{cname}.specPath must be null or a safe relative path"),
+                );
+            } else if let Some(root) = canonical_root.as_deref()
+                && !file_exists_within_root(root, spec_path)
+            {
+                push_violation(
+                    &mut v,
+                    format!(
+                        "contracts.{cname}.specPath does not exist within repo root: '{}'",
+                        short_label(spec_path)
+                    ),
+                );
+            }
+        }
+    }
+
+    for &required in REQUIRED_PEERS {
+        if !manifest.peers.contains_key(required) {
+            push_violation(&mut v, format!("peers missing required entry '{required}'"));
+        }
+    }
+    for (name, entry) in &manifest.peers {
+        if v.len() >= MAX_VIOLATIONS {
+            break;
+        }
+        let pname = short_label(name);
+        if !is_non_empty(&entry.repository) {
+            push_violation(
+                &mut v,
+                format!("peers.{pname}.repository must be non-empty"),
+            );
+        }
+        if VersionReq::parse(&entry.version_range).is_err() {
+            push_violation(
+                &mut v,
+                format!(
+                    "peers.{pname}.versionRange is not valid SemVer range: '{}'",
+                    short_label(&entry.version_range)
+                ),
+            );
+        }
+        for (idx, contract) in entry.contracts.iter().enumerate() {
+            if v.len() >= MAX_VIOLATIONS {
+                break;
+            }
+            if !manifest.contracts.contains_key(contract) {
+                push_violation(
+                    &mut v,
+                    format!(
+                        "peers.{pname}.contracts[{idx}] references unknown contract '{}'",
+                        short_label(contract)
+                    ),
+                );
+            }
+        }
+    }
+
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidatorError::Invalid(v))
+    }
+}
+
+/// Checks whether a peer version satisfies the declared SemVer range in `manifest`.
+pub fn check_peer_compatibility(
+    manifest: &CompatibilityManifestV1,
+    peer: &str,
+    version_str: &str,
+) -> Result<(bool, String), ValidatorError> {
+    let entry = manifest.peers.get(peer).ok_or_else(|| {
+        ValidatorError::Invalid(vec![format!(
+            "unknown peer repository '{}'",
+            short_label(peer)
+        )])
+    })?;
+    let req = VersionReq::parse(&entry.version_range).map_err(|e| {
+        ValidatorError::Invalid(vec![format!(
+            "invalid declared versionRange for '{}': {e}",
+            short_label(peer)
+        )])
+    })?;
+    let ver = Version::parse(version_str).map_err(|e| {
+        ValidatorError::Invalid(vec![format!(
+            "invalid peer version '{}': {e}",
+            short_label(version_str)
+        )])
+    })?;
+    Ok((req.matches(&ver), entry.version_range.clone()))
+}
+
+/// Validates raw UTF-8 JSON bytes as the specified [`ContractKind`].
+pub fn validate_bytes(
+    kind: ContractKind,
+    bytes: &[u8],
+    repo_root: Option<&Path>,
+) -> Result<(), ValidatorError> {
+    let max_bytes = match kind {
+        ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
+        _ => MAX_INPUT_BYTES,
+    };
+    if bytes.len() > max_bytes {
+        return Err(ValidatorError::InputTooLarge);
+    }
+    match kind {
+        ContractKind::DeliveryEnvelope => {
+            let env: MessageDeliveryEnvelopeV1 = serde_json::from_slice(bytes)?;
+            validate_envelope(&env).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::DeliveryEvent => {
+            let evt: DeliveryTransitionEventV1 = serde_json::from_slice(bytes)?;
+            validate_transition_event(&evt).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::StopHookRequest => {
+            let req: StopHookRequestV1 = serde_json::from_slice(bytes)?;
+            validate_request(&req).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::StopHookDecision => {
+            let dec: StopHookDecisionV1 = serde_json::from_slice(bytes)?;
+            validate_decision(&dec).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::Compatibility => {
+            let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
+            validate_compatibility(&manifest, repo_root)
+        }
+    }
+}
+
+fn json_files(dir: &Path) -> Result<Vec<PathBuf>, ValidatorError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn check_suite(
+    label: &str,
+    valid_dir: &Path,
+    invalid_dir: &Path,
+    kind: ContractKind,
+    failures: &mut Vec<String>,
+) -> Result<(usize, usize), ValidatorError> {
+    let valid_files = json_files(valid_dir)?;
+    let invalid_files = json_files(invalid_dir)?;
+    if valid_files.is_empty() {
+        failures.push(format!(
+            "{label}: no valid fixtures in {}",
+            valid_dir.display()
+        ));
+    }
+    if invalid_files.is_empty() {
+        failures.push(format!(
+            "{label}: no invalid fixtures in {}",
+            invalid_dir.display()
+        ));
+    }
+
+    for path in &valid_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if let Err(err) = validate_bytes(kind, &bytes, None) {
+            failures.push(format!("VALID {label} failed ({}): {err}", path.display()));
+        }
+    }
+    for path in &invalid_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(kind, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID {label} unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    Ok((valid_files.len(), invalid_files.len()))
+}
+
+/// Runs all fixture suites and `compatibility.json` checks against `root`.
+pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
+    let mut failures = Vec::new();
+    let md_root = root.join("schemas/fixtures/message-delivery-v1");
+    let sh_root = root.join("schemas/fixtures/stop-hook-v1");
+
+    let (valid_envelopes, invalid_envelopes) = check_suite(
+        "envelope",
+        &md_root.join("valid"),
+        &md_root.join("invalid"),
+        ContractKind::DeliveryEnvelope,
+        &mut failures,
+    )?;
+    let (valid_events, invalid_events) = check_suite(
+        "event",
+        &md_root.join("events/valid"),
+        &md_root.join("events/invalid"),
+        ContractKind::DeliveryEvent,
+        &mut failures,
+    )?;
+    let (valid_stop_requests, mut invalid_stop_requests) = check_suite(
+        "stop-request",
+        &sh_root.join("requests/valid"),
+        &sh_root.join("requests/invalid"),
+        ContractKind::StopHookRequest,
+        &mut failures,
+    )?;
+
+    let crossfield_files = json_files(&sh_root.join("requests/invalid-crossfield"))?;
+    if crossfield_files.is_empty() {
+        failures.push("stop-request-crossfield: no fixtures found".to_string());
+    }
+    for path in &crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::StopHookRequest, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID stop-request-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_stop_requests += crossfield_files.len();
+
+    let (valid_stop_decisions, invalid_stop_decisions) = check_suite(
+        "stop-decision",
+        &sh_root.join("decisions/valid"),
+        &sh_root.join("decisions/invalid"),
+        ContractKind::StopHookDecision,
+        &mut failures,
+    )?;
+
+    let compat_path = root.join("compatibility.json");
+    let compat_bytes = read_bounded(File::open(&compat_path)?)?;
+    let compatibility_ok =
+        match validate_bytes(ContractKind::Compatibility, &compat_bytes, Some(root)) {
+            Ok(()) => true,
+            Err(err) => {
+                failures.push(format!("compatibility.json failed: {err}"));
+                false
+            }
+        };
+
+    if !failures.is_empty() {
+        return Err(ValidatorError::Invalid(failures));
+    }
+
+    Ok(RepoCheckSummary {
+        valid_envelopes,
+        invalid_envelopes,
+        valid_events,
+        invalid_events,
+        valid_stop_requests,
+        invalid_stop_requests,
+        valid_stop_decisions,
+        invalid_stop_decisions,
+        compatibility_ok,
+    })
+}

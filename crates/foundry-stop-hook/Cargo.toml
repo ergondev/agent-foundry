@@ -1,0 +1,13 @@
+[package]
+name = "foundry-stop-hook"
+description = "Canonical v1 turn-end stop hook contract types, validator, truncation, and provider flavour mapping for Agent Foundry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

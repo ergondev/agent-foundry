@@ -1,0 +1,245 @@
+use foundry_mcp::FoundryMcpServer;
+use serde_json::{Value, json};
+
+fn call(server: &FoundryMcpServer, req: Value) -> Value {
+    server
+        .handle_value(&req)
+        .expect("expected JSON-RPC response")
+}
+
+#[test]
+fn initialize_and_tools_list() {
+    let server = FoundryMcpServer::new();
+
+    let init = call(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "foundry-mcp");
+
+    let list = call(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "foundry_validate_delivery",
+            "foundry_validate_stop_hook",
+            "foundry_compatibility",
+        ]
+    );
+}
+
+#[test]
+fn notifications_return_no_response() {
+    let server = FoundryMcpServer::new();
+    assert!(
+        server
+            .handle_value(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .is_none()
+    );
+}
+
+#[test]
+fn validate_delivery_and_stop_hook_tools() {
+    let server = FoundryMcpServer::new();
+
+    let valid_env: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/message-delivery-v1/valid/committed.json"
+    ))
+    .unwrap();
+    let res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_delivery",
+                "arguments": { "kind": "envelope", "payload": valid_env }
+            }
+        }),
+    );
+    assert_eq!(res["result"]["isError"], false);
+
+    let warn_dec: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/stop-hook-v1/decisions/valid/03-block-warn.json"
+    ))
+    .unwrap();
+    let res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_stop_hook",
+                "arguments": { "kind": "decision", "flavour": "claude", "payload": warn_dec }
+            }
+        }),
+    );
+    assert_eq!(res["result"]["isError"], false);
+    let inner: Value =
+        serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["rendered"]["exitCode"], 0);
+    assert_eq!(inner["rendered"]["stdout"], "");
+}
+
+#[test]
+fn compatibility_tool_returns_manifest_and_checks_peer_range() {
+    let server = FoundryMcpServer::new();
+
+    let full = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "foundry_compatibility", "arguments": {} }
+        }),
+    );
+    assert_eq!(full["result"]["isError"], false);
+    let manifest: Value =
+        serde_json::from_str(full["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(manifest["schemaVersion"], "agent-foundry.compatibility.v1");
+
+    let ok_peer = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_compatibility",
+                "arguments": { "peer": "agent-guard", "version": "0.2.0" }
+            }
+        }),
+    );
+    assert_eq!(ok_peer["result"]["isError"], false);
+
+    let bad_peer = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_compatibility",
+                "arguments": { "peer": "agent-guard", "version": "2.0.0" }
+            }
+        }),
+    );
+    assert_eq!(bad_peer["result"]["isError"], true);
+}
+
+#[test]
+fn stdio_rejects_oversized_and_invalid_utf8_lines_and_recovers() {
+    use std::io::Cursor;
+
+    let server = FoundryMcpServer::new();
+    let mut input = Vec::new();
+    // Line 1: oversized (> MAX_LINE_BYTES)
+    input.extend(std::iter::repeat_n(b'x', foundry_mcp::MAX_LINE_BYTES + 128));
+    input.push(b'\n');
+    // Line 2: invalid UTF-8
+    input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    // Line 3: valid ping request after recovery
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#);
+    input.push(b'\n');
+
+    let mut reader = Cursor::new(input);
+    let mut output = Vec::new();
+    server
+        .serve_stdio(&mut reader, &mut output)
+        .expect("serve_stdio should handle errors gracefully");
+
+    let text = String::from_utf8(output).expect("valid utf8 output");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json response"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], -32600);
+    assert_eq!(lines[1]["error"]["code"], -32700);
+    assert_eq!(lines[2]["id"], 99);
+    assert_eq!(lines[2]["result"], json!({}));
+}
+
+#[test]
+fn rejects_incomplete_decision_and_non_string_tool_args() {
+    let server = FoundryMcpServer::new();
+
+    // Missing required `gateId` and `reason` must fail validation.
+    let res = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_stop_hook",
+                "arguments": {
+                    "kind": "decision",
+                    "payload": {
+                        "schemaVersion": "agent-foundry.stop-hook.v1",
+                        "decision": "allow",
+                        "severity": "enforce"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(res["result"]["isError"], true);
+
+    // Non-string `kind` must return JSON-RPC -32602 instead of silently defaulting.
+    let bad_kind = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_delivery",
+                "arguments": { "kind": 123, "payload": {} }
+            }
+        }),
+    );
+    assert_eq!(bad_kind["error"]["code"], -32602);
+
+    // M2: duplicate object keys in raw JSON-RPC line must be rejected with -32700.
+    let dup_line = r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"foundry_validate_stop_hook","arguments":{"kind":"decision","flavour":"claude","payload":{"schemaVersion":"agent-foundry.stop-hook.v1","decision":"block","gateId":"g1","reason":"fix","severity":"enforce","severity":"warn"}}}}"#;
+    let dup_reply: Value = serde_json::from_str(&server.handle_line(dup_line).expect("reply"))
+        .expect("valid json error");
+    assert_eq!(dup_reply["error"]["code"], -32700);
+
+    // M1: object-form enum variant over MCP must fail validation.
+    let obj_enum = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_stop_hook",
+                "arguments": {
+                    "kind": "decision",
+                    "payload": {
+                        "schemaVersion": "agent-foundry.stop-hook.v1",
+                        "decision": {"allow": null},
+                        "gateId": null,
+                        "reason": null,
+                        "severity": "enforce"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(obj_enum["result"]["isError"], true);
+}

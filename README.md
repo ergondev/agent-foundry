@@ -16,13 +16,33 @@ Agent Foundry repository under `ergondev`.
 - [`schemas/fixtures/stop-hook-v1/`](schemas/fixtures/stop-hook-v1/): Valid and invalid test fixtures covering request and decision invariants.
 - [`schemas/agent-dots-v1.schema.json`](schemas/agent-dots-v1.schema.json): Mirrored JSON Schema Draft 2020-12 contract for `agent-dots` `schema_version = 1` node manifests (`RawNode`).
 - [`schemas/fixtures/agent-dots-v1/`](schemas/fixtures/agent-dots-v1/): Valid and invalid test fixtures for `agent-dots` node manifests.
+- [`schemas/compatibility-v1.schema.json`](schemas/compatibility-v1.schema.json): JSON Schema Draft 2020-12 contract for the ecosystem peer compatibility manifest (`compatibility.json`).
+
+## Compatibility Manifest (`compatibility.json`)
+
+[`compatibility.json`](compatibility.json) declares the `agent-foundry` version, contract versions (`message-delivery-v1`, `stop-hook-v1`, `agent-dots-v1`, `compatibility-v1`), and compatible SemVer ranges for sibling Agent Foundry repositories (`agent-toolset`, `agent-guard`, `agent-gateway`, `agent-resource`, `agent-compaction`, `agent-depot`, `agent-dots`, `agent-surfaces`).
+
+## Rust Workspace (`crates/`)
+
+- [`crates/foundry-delivery`](crates/foundry-delivery): Canonical `message-delivery-v1` types, validators, and thread-safe `ThreadDeliveryCoordinator` with atomic steering-window lock, `clientMessageId` idempotency, FIFO queue lane, and monotonic `u64` `sequenceOrdinal` allocation.
+- [`crates/foundry-stop-hook`](crates/foundry-stop-hook): Canonical `stop-hook-v1` types, validators, deterministic 2 MiB budget truncation (`truncate_request_to_budget`), and provider flavour mapping (`format_for_flavour`).
+- [`crates/foundry-validator`](crates/foundry-validator): Bounded-read (2 MiB max) validator library and `foundry-validate` CLI (`validate <kind> <path|->`, `check-repo <root>`).
+- [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, and `foundry_compatibility`.
 
 ## Validation
 
-Run the schema, fixture, and public-repo hygiene checks locally:
+Run the schema, fixture, compatibility, and public-repo hygiene checks locally:
 
 ```bash
 python3 scripts/validate-schemas.py
 ```
 
-The script always runs its strict built-in stdlib validator. If `jsonschema` is installed, it also validates the schema document and every fixture with `Draft202012Validator`.
+The script always runs its strict built-in stdlib validator. If `jsonschema` is installed, it also validates each schema document, `compatibility.json`, and every fixture with `Draft202012Validator`.
+
+Run the Rust workspace checks:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
