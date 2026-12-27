@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "approval_id": "apr_scope_extend_006",
+  "request_hash": "b4e6d9f2e0c35178923456789abcdef0123456789abcdef0123456789abcdef0",
+  "action": "scope_extend",
+  "grant_scope": "thread_tree",
+  "title": "Extend sealed resource scope",
+  "summary": "Extend the sealed resource scope duration and budget.",
+  "expires_at": "2026-12-28T18:00:00Z",
+  "subject": {
+    "node": "worker-01"
+  },
+  "target": {
+    "scope": "nested-worker-scope",
+    "extend_seconds": 1800
+  }
+}
