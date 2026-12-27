@@ -165,3 +165,77 @@ fn dry_run_backend_lifecycle_and_transitions() {
     let reparsed: SessionStatusV1 = serde_json::from_str(&status_json).unwrap();
     assert_eq!(reparsed, terminated);
 }
+
+#[test]
+fn status_fixtures_validate_and_reject_invalid() {
+    let valid_files = json_files(&fixture_dir().join("status-valid"));
+    assert!(valid_files.len() >= 3);
+    for path in valid_files {
+        let raw = fs::read_to_string(&path).unwrap();
+        let status: SessionStatusV1 =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        validate_session_status(&status).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+
+    let invalid_files = json_files(&fixture_dir().join("status-invalid"));
+    assert!(invalid_files.len() >= 4);
+    for path in invalid_files {
+        let raw = fs::read_to_string(&path).unwrap();
+        let accepted = serde_json::from_str::<SessionStatusV1>(&raw)
+            .ok()
+            .and_then(|status| validate_session_status(&status).ok())
+            .is_some();
+        assert!(
+            !accepted,
+            "invalid status fixture unexpectedly passed: {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn dry_run_backend_handles_256_char_session_id() {
+    let raw = fs::read_to_string(fixture_dir().join("valid/kubernetes-pod.json")).unwrap();
+    let mut spec: SessionLaunchSpecV1 = serde_json::from_str(&raw).unwrap();
+    spec.session_id = "s".repeat(256);
+
+    let backend = DryRunBackend::new(RuntimeBackendKind::KubernetesPod);
+    let status = backend
+        .launch(&spec)
+        .expect("256-char sessionId must succeed");
+    validate_session_status(&status).expect("generated status must be valid");
+    let handle = status.backend_handle.expect("backend_handle must be set");
+    assert!(
+        handle.chars().count() <= 256,
+        "handle exceeded 256 chars: {}",
+        handle.chars().count()
+    );
+}
+
+#[test]
+fn rfc3339_calendar_clock_and_offset_bounds() {
+    let raw = fs::read_to_string(fixture_dir().join("status-valid/running.json")).unwrap();
+    let base: SessionStatusV1 = serde_json::from_str(&raw).unwrap();
+
+    for bad in [
+        "2026-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-27T25:00:00Z",
+        "2026-12-27T00:60:00Z",
+        "2026-12-27T00:00:00+25:00",
+    ] {
+        let mut s = base.clone();
+        s.updated_at = bad.to_string();
+        assert!(
+            validate_session_status(&s).is_err(),
+            "timestamp must be rejected: {bad}"
+        );
+    }
+
+    let mut leap = base;
+    leap.updated_at = "2024-02-29T23:59:59Z".to_string();
+    assert!(
+        validate_session_status(&leap).is_ok(),
+        "leap-year timestamp must be accepted"
+    );
+}

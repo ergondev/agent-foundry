@@ -1535,6 +1535,7 @@ impl RuntimeBackend for DryRunBackend {
         if guard.contains_key(&spec.session_id) {
             return Err(SessionError::AlreadyExists(spec.session_id.clone()));
         }
+        let handle = bounded_backend_handle(self.kind, &spec.session_id);
         let status = SessionStatusV1 {
             schema_version: SCHEMA_VERSION.to_string(),
             session_id: spec.session_id.clone(),
@@ -1542,11 +1543,12 @@ impl RuntimeBackend for DryRunBackend {
             run_id: spec.run_id.clone(),
             state: SessionLifecycleState::Running,
             backend_kind: self.kind,
-            backend_handle: Some(format!("dry-run:{}:{}", self.kind, spec.session_id)),
+            backend_handle: Some(handle),
             exit_code: None,
             failure_reason: None,
             updated_at: self.clock_timestamp.clone(),
         };
+        validate_session_status(&status)?;
         guard.insert(spec.session_id.clone(), status.clone());
         Ok(status)
     }
@@ -1580,11 +1582,14 @@ impl RuntimeBackend for DryRunBackend {
                 to: SessionLifecycleState::Cancelled,
             });
         }
-        current.state = SessionLifecycleState::Cancelled;
-        current.exit_code = Some(130);
-        current.failure_reason = reason.map(str::to_string);
-        current.updated_at = self.clock_timestamp.clone();
-        Ok(current.clone())
+        let mut updated = current.clone();
+        updated.state = SessionLifecycleState::Cancelled;
+        updated.exit_code = Some(130);
+        updated.failure_reason = reason.map(str::to_string);
+        updated.updated_at = self.clock_timestamp.clone();
+        validate_session_status(&updated)?;
+        *current = updated.clone();
+        Ok(updated)
     }
 }
 
@@ -1647,24 +1652,81 @@ pub fn is_valid_secret_ref(value: &str) -> bool {
     !store.is_empty() && !key.is_empty() && !store.contains('\0') && !key.contains('\0')
 }
 
+fn bounded_backend_handle(kind: RuntimeBackendKind, session_id: &str) -> String {
+    const MAX_HANDLE_CHARS: usize = 256;
+    let raw = format!("dry-run:{kind}:{session_id}");
+    if raw.chars().count() <= MAX_HANDLE_CHARS {
+        return raw;
+    }
+    // Deterministic 64-bit FNV-1a digest suffix keeps truncated handles unique and <= 256 chars.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let suffix = format!("-{hash:016x}");
+    let keep = MAX_HANDLE_CHARS - suffix.len();
+    let mut out: String = raw.chars().take(keep).collect();
+    out.push_str(&suffix);
+    out
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_u32(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() || !slice.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+}
+
 fn is_basic_rfc3339(value: &str) -> bool {
-    // Structural check matching YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)
+    // Full RFC 3339 check: YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)
     let bytes = value.as_bytes();
     if bytes.len() < 20 {
         return false;
     }
-    let digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
-    if !digits(&bytes[0..4])
-        || bytes[4] != b'-'
-        || !digits(&bytes[5..7])
+    if bytes[4] != b'-'
         || bytes[7] != b'-'
-        || !digits(&bytes[8..10])
         || bytes[10] != b'T'
-        || !digits(&bytes[11..13])
         || bytes[13] != b':'
-        || !digits(&bytes[14..16])
         || bytes[16] != b':'
-        || !digits(&bytes[17..19])
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_ascii_u32(&bytes[0..4]),
+        parse_ascii_u32(&bytes[5..7]),
+        parse_ascii_u32(&bytes[8..10]),
+        parse_ascii_u32(&bytes[11..13]),
+        parse_ascii_u32(&bytes[14..16]),
+        parse_ascii_u32(&bytes[17..19]),
+    ) else {
+        return false;
+    };
+    if year == 0
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
     {
         return false;
     }
@@ -1680,12 +1742,17 @@ fn is_basic_rfc3339(value: &str) -> bool {
         }
     }
     let tz = &bytes[idx..];
-    tz == b"Z"
-        || (tz.len() == 6
-            && (tz[0] == b'+' || tz[0] == b'-')
-            && digits(&tz[1..3])
-            && tz[3] == b':'
-            && digits(&tz[4..6]))
+    if tz == b"Z" {
+        return true;
+    }
+    if tz.len() != 6 || (tz[0] != b'+' && tz[0] != b'-') || tz[3] != b':' {
+        return false;
+    }
+    let (Some(tz_hour), Some(tz_minute)) = (parse_ascii_u32(&tz[1..3]), parse_ascii_u32(&tz[4..6]))
+    else {
+        return false;
+    };
+    tz_hour <= 23 && tz_minute <= 59
 }
 
 /// Validates all structural, security, and cross-field invariants of a [`SessionLaunchSpecV1`].

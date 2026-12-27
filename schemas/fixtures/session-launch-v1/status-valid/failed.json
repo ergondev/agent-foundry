@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-status-003",
+  "threadId": "thr-003",
+  "runId": "run-003",
+  "state": "failed",
+  "backendKind": "host_process",
+  "exitCode": 1,
+  "failureReason": "process exited unexpectedly",
+  "updatedAt": "2026-12-27T12:00:00+07:00"
+}

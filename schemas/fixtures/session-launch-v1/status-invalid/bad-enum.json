@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-status-bad-003",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "state": "sleeping",
+  "backendKind": "container",
+  "updatedAt": "2026-12-27T12:00:00Z"
+}
