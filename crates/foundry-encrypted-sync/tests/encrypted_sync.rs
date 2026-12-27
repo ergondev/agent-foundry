@@ -379,6 +379,42 @@ fn conflict_resolution_all_cases() {
         SyncResolution::LastWriterWinsRemote
     );
 
+    // Divergent last-writer-wins: same sequence, sub-nanosecond timestamps preserve exact ordering
+    let lww_subns_a = seal_bundle(SealParams {
+        bundle_id: "bundle-cr",
+        namespace: "sync",
+        sequence: 2,
+        prev_hash: Some(&"a".repeat(64)),
+        created_at: "2026-12-27T12:00:00.0000000001Z",
+        conflict_policy: ConflictPolicy::LastWriterWins,
+        signer_key_id: "signer-1",
+        signing_key: &sk,
+        recipients: std::slice::from_ref(&rec),
+        files: &sample_files(),
+    })
+    .unwrap();
+    let lww_subns_b = seal_bundle(SealParams {
+        bundle_id: "bundle-cr",
+        namespace: "sync",
+        sequence: 2,
+        prev_hash: Some(&"a".repeat(64)),
+        created_at: "2026-12-27T12:00:00.0000000002Z",
+        conflict_policy: ConflictPolicy::LastWriterWins,
+        signer_key_id: "signer-1",
+        signing_key: &sk,
+        recipients: std::slice::from_ref(&rec),
+        files: &sample_files(),
+    })
+    .unwrap();
+    assert_eq!(
+        resolve_conflict(&lww_subns_a, &lww_subns_b).unwrap(),
+        SyncResolution::LastWriterWinsRemote
+    );
+    assert_eq!(
+        resolve_conflict(&lww_subns_b, &lww_subns_a).unwrap(),
+        SyncResolution::LastWriterWinsLocal
+    );
+
     // Divergent last-writer-wins: same sequence & instant, higher hash wins deterministically
     let lww_tie_a = seal_bundle(SealParams {
         bundle_id: "bundle-cr",
@@ -423,12 +459,49 @@ fn strict_deserialization_and_validation_helpers() {
     assert!(!is_valid_rfc3339("2026-02-29T12:00:00Z"));
     assert!(!is_valid_rfc3339("2026-12-27T24:00:00Z"));
     assert!(!is_valid_rfc3339("2026-12-27T12:00:00+24:00"));
+    assert!(!is_valid_rfc3339("2026-12-27T12:00:00+01:60"));
     assert_eq!(
         parse_rfc3339_utc("2026-12-27T19:00:00+07:00"),
         parse_rfc3339_utc("2026-12-27T12:00:00Z")
     );
+    assert_eq!(
+        parse_rfc3339_utc("2026-12-27T12:00:00.50Z"),
+        parse_rfc3339_utc("2026-12-27T12:00:00.5Z")
+    );
+    assert!(
+        parse_rfc3339_utc("2026-12-27T12:00:00.0000000001Z")
+            < parse_rfc3339_utc("2026-12-27T12:00:00.0000000002Z")
+    );
+
+    // 65-char multibyte UTF-8 identifier (130 bytes, 65 Unicode scalar values) must pass <= 128 chars.
+    let id_unicode = age::x25519::Identity::generate();
+    let rec_unicode = identity_public_recipient(&id_unicode);
+    let sk_unicode = signing_key_from_byte(23);
+    let multibyte_65: String = "é".repeat(65);
+    assert_eq!(multibyte_65.len(), 130);
+    assert_eq!(multibyte_65.chars().count(), 65);
+    let unicode_env = seal_bundle(SealParams {
+        bundle_id: &multibyte_65,
+        namespace: "ns",
+        sequence: 1,
+        prev_hash: None,
+        created_at: "2026-12-27T12:00:00Z",
+        conflict_policy: ConflictPolicy::ExplicitConflict,
+        signer_key_id: "signer-1",
+        signing_key: &sk_unicode,
+        recipients: &[rec_unicode],
+        files: &sample_files(),
+    })
+    .expect("65-char multibyte UTF-8 bundleId must be accepted");
+    validate_envelope(&unicode_env).expect("validate_envelope must accept 65-char multibyte id");
+    // 129-char multibyte UTF-8 identifier must fail (> 128 chars).
+    let mut too_long = unicode_env;
+    too_long.bundle_id = "é".repeat(129);
+    assert!(validate_envelope(&too_long).is_err());
 
     assert!(is_safe_relative_path("ssh/config"));
+    assert!(is_safe_relative_path(&"é".repeat(300)));
+    assert!(!is_safe_relative_path(&"é".repeat(513)));
     assert!(!is_safe_relative_path("/etc/passwd"));
     assert!(!is_safe_relative_path("../secret"));
     assert!(!is_safe_relative_path("a/./b"));

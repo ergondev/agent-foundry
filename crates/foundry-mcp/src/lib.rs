@@ -25,6 +25,10 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
 
 /// Maximum bytes allowed for a single JSON-RPC line on stdio (2 MiB).
+///
+/// Control-plane inline validation uses this bounded 2 MiB transport cap.
+/// For full-size `encrypted-sync-v1` envelopes (up to 16 MiB ciphertext /
+/// 24 MiB JSON), use `foundry-validate validate encrypted-sync <path|->`.
 pub const MAX_LINE_BYTES: usize = MAX_INPUT_BYTES;
 
 /// Maximum characters echoed from untrusted identifiers in error messages.
@@ -751,7 +755,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "foundry_validate_encrypted_sync",
-            "description": "Validate an EncryptedEnvelopeV1 JSON payload against agent-foundry.encrypted-sync.v1 invariants.",
+            "description": "Validate an EncryptedEnvelopeV1 JSON payload against agent-foundry.encrypted-sync.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit; use foundry-validate CLI for envelopes up to 24 MiB JSON / 16 MiB ciphertext).",
             "inputSchema": {
                 "type": "object",
                 "required": ["payload"],

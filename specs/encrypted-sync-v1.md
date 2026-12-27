@@ -118,7 +118,7 @@ Revoked identities cannot decrypt the rotated envelope because the fresh `age` f
    - Under `"explicit-conflict"` (if either envelope uses `"explicit-conflict"`, to avoid silent data loss): return `Conflict { local_hash, remote_hash }`.
    - Under `"last-writer-wins"` (both envelopes use `"last-writer-wins"`): choose the deterministic winner by:
      1. Higher `sequence`
-     2. Later `createdAt` UTC instant (parsed with timezone offset applied, preserving sub-second precision)
+     2. Later `createdAt` UTC instant (parsed with timezone offset applied, preserving full arbitrary-length fractional second precision with trailing zeroes normalized)
      3. Lexicographically higher `envelope_hash` as deterministic tie-breaker.
      Returns `LastWriterWinsLocal` or `LastWriterWinsRemote`.
 
@@ -130,3 +130,5 @@ Revoked identities cannot decrypt the rotated envelope because the fresh `age` f
 4. **Strict RFC 3339:** Leap-year-aware calendar validation, clock `0..=23:0..=59:0..=59`, and offset `0..=23:0..=59`.
 5. **No `null` on non-nullable fields:** `prevHash` MUST be omitted on sequence 1 and present as a 64-char lowercase hex string on sequence > 1. Explicit `null` is rejected.
 6. **Clean-room permissive licensing:** Zero GPL/AGPL dependencies; all direct and transitive Rust crates use permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, CC0-1.0, etc.).
+7. **Validator and MCP transport size limits:** `foundry-validate` accepts up to `24 MiB` JSON (`MAX_ENCRYPTED_SYNC_JSON_BYTES`) for `encrypted-sync` file/stdin validation to cover full `16 MiB` ciphertext envelopes. `foundry-mcp` keeps a `2 MiB` stdio JSON-RPC line cap (`MAX_LINE_BYTES`) for inline control-plane validation; validate larger envelopes via `foundry-validate validate encrypted-sync <path|->`.
+8. **Character-count bounds:** Identifier and relative-path length bounds (`bundleId`, `namespace`, `signerKeyId` `<= 128`, `path` `<= 512`) count Unicode scalar values, matching JSON Schema `maxLength` and Python `len()`. Byte limits apply only where explicitly stated (decoded ciphertext and plaintext file content sizes).

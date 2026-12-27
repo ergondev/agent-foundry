@@ -218,9 +218,28 @@ def is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def load_json_no_duplicates(text: str) -> object:
+    """Parse JSON while rejecting duplicate object keys at any nesting depth."""
+
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON object key: {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
+
+
 def is_rfc3339(value: object) -> bool:
     if not isinstance(value, str) or not RFC3339_RE.match(value):
         return False
+    if not value.endswith("Z"):
+        offset_hour = int(value[-5:-3])
+        offset_min = int(value[-2:])
+        if not (0 <= offset_hour <= 23 and 0 <= offset_min <= 59):
+            return False
     try:
         datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -1246,15 +1265,20 @@ def run_fixture_suite(
         )
 
     for path in valid_files:
-        payload = json.loads(path.read_text(encoding="utf-8"))
         case_failures: list[str] = []
-        stdlib_errors = stdlib_fn(payload)
-        if stdlib_errors:
-            case_failures.append(f"VALID {label} failed stdlib check ({path.name}): {stdlib_errors}")
-        if js_validator is not None:
-            js_errors = [e.message for e in js_validator.iter_errors(payload)]
-            if js_errors:
-                case_failures.append(f"VALID {label} failed jsonschema ({path.name}): {js_errors}")
+        try:
+            payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            case_failures.append(f"VALID {label} failed JSON parse ({path.name}): {exc}")
+            payload = None
+        if payload is not None:
+            stdlib_errors = stdlib_fn(payload)
+            if stdlib_errors:
+                case_failures.append(f"VALID {label} failed stdlib check ({path.name}): {stdlib_errors}")
+            if js_validator is not None:
+                js_errors = [e.message for e in js_validator.iter_errors(payload)]
+                if js_errors:
+                    case_failures.append(f"VALID {label} failed jsonschema ({path.name}): {js_errors}")
         if case_failures:
             failures.extend(case_failures)
             print(f"  [{label}:valid]   {path.name}: FAILED")
@@ -1262,8 +1286,12 @@ def run_fixture_suite(
             print(f"  [{label}:valid]   {path.name}: OK")
 
     for path in invalid_files:
-        payload = json.loads(path.read_text(encoding="utf-8"))
         case_failures = []
+        try:
+            payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            print(f"  [{label}:invalid] {path.name}: rejected as expected ({exc})")
+            continue
         stdlib_errors = stdlib_fn(payload)
         if not stdlib_errors:
             case_failures.append(f"INVALID {label} passed stdlib check ({path.name})")

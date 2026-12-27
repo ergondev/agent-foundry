@@ -33,6 +33,10 @@ const MAX_ERR_VALUE_CHARS: usize = 64;
 /// Maximum bytes read from any input file or stdin stream (2 MiB).
 pub const MAX_INPUT_BYTES: usize = 2_097_152;
 
+/// Maximum bytes read for an `encrypted-sync` envelope JSON file or stdin stream (24 MiB),
+/// accommodating up to 16 MiB decoded ciphertext (~22.37 MiB base64) plus envelope metadata.
+pub const MAX_ENCRYPTED_SYNC_JSON_BYTES: usize = 24 * 1024 * 1024;
+
 /// Canonical schema version for `compatibility.json`.
 pub const COMPATIBILITY_SCHEMA_VERSION: &str = "agent-foundry.compatibility.v1";
 
@@ -414,26 +418,43 @@ pub struct RepoCheckSummary {
     pub compatibility_ok: bool,
 }
 
-/// Reads at most `MAX_INPUT_BYTES` from `reader`, returning `InputTooLarge` if
+/// Reads at most `max_bytes` from `reader`, returning `InputTooLarge` if
 /// more bytes are available.
-pub fn read_bounded(reader: impl Read) -> Result<Vec<u8>, ValidatorError> {
+pub fn read_bounded_with_limit(
+    reader: impl Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ValidatorError> {
     let mut buf = Vec::new();
-    let mut limited = reader.take((MAX_INPUT_BYTES as u64) + 1);
+    let mut limited = reader.take((max_bytes as u64) + 1);
     limited.read_to_end(&mut buf)?;
-    if buf.len() > MAX_INPUT_BYTES {
+    if buf.len() > max_bytes {
         return Err(ValidatorError::InputTooLarge);
     }
     Ok(buf)
 }
 
-/// Reads at most `MAX_INPUT_BYTES` from `path` (or stdin when `path == "-"`).
-pub fn read_path_or_stdin(path: &str) -> Result<Vec<u8>, ValidatorError> {
+/// Reads at most `MAX_INPUT_BYTES` from `reader`, returning `InputTooLarge` if
+/// more bytes are available.
+pub fn read_bounded(reader: impl Read) -> Result<Vec<u8>, ValidatorError> {
+    read_bounded_with_limit(reader, MAX_INPUT_BYTES)
+}
+
+/// Reads at most `max_bytes` from `path` (or stdin when `path == "-"`).
+pub fn read_path_or_stdin_with_limit(
+    path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ValidatorError> {
     if path == "-" {
-        read_bounded(io::stdin().lock())
+        read_bounded_with_limit(io::stdin().lock(), max_bytes)
     } else {
         let file = File::open(path)?;
-        read_bounded(file)
+        read_bounded_with_limit(file, max_bytes)
     }
+}
+
+/// Reads at most `MAX_INPUT_BYTES` from `path` (or stdin when `path == "-"`).
+pub fn read_path_or_stdin(path: &str) -> Result<Vec<u8>, ValidatorError> {
+    read_path_or_stdin_with_limit(path, MAX_INPUT_BYTES)
 }
 
 fn is_non_empty(value: &str) -> bool {
@@ -706,6 +727,7 @@ pub fn validate_bytes(
 ) -> Result<(), ValidatorError> {
     let max_bytes = match kind {
         ContractKind::StopHookDecision => foundry_stop_hook::MAX_DECISION_BYTES,
+        ContractKind::EncryptedSyncEnvelope => MAX_ENCRYPTED_SYNC_JSON_BYTES,
         _ => MAX_INPUT_BYTES,
     };
     if bytes.len() > max_bytes {

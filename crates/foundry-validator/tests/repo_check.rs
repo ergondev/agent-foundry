@@ -152,4 +152,26 @@ fn compatibility_rejects_path_traversal_and_missing_spec_path() {
     )
     .expect_err("decision > 64 KiB must fail");
     assert!(matches!(err, ValidatorError::InputTooLarge));
+
+    // Encrypted-sync envelopes allow > 2 MiB JSON up to MAX_ENCRYPTED_SYNC_JSON_BYTES (24 MiB).
+    let mut padded_es =
+        include_bytes!("../../../schemas/fixtures/encrypted-sync-v1/valid/genesis-seq1.json")
+            .to_vec();
+    padded_es.resize(foundry_validator::MAX_INPUT_BYTES + 1024, b' ');
+    foundry_validator::validate_bytes(
+        foundry_validator::ContractKind::EncryptedSyncEnvelope,
+        &padded_es,
+        None,
+    )
+    .expect("encrypted-sync > 2 MiB and <= 24 MiB must be accepted");
+
+    let mut oversized_es = vec![b' '; foundry_validator::MAX_ENCRYPTED_SYNC_JSON_BYTES + 1];
+    oversized_es[0] = b'{';
+    let err = foundry_validator::validate_bytes(
+        foundry_validator::ContractKind::EncryptedSyncEnvelope,
+        &oversized_es,
+        None,
+    )
+    .expect_err("encrypted-sync > 24 MiB must fail");
+    assert!(matches!(err, ValidatorError::InputTooLarge));
 }

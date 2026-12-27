@@ -600,10 +600,10 @@ pub fn is_valid_age_recipient(value: &str) -> bool {
     ok_chars && age::x25519::Recipient::from_str(value).is_ok()
 }
 
-/// Returns `true` when `rel` is a safe relative path (`1..=512`, no leading `/`, no `..`, no `.`,
+/// Returns `true` when `rel` is a safe relative path (`1..=512` Unicode chars, no leading `/`, no `..`, no `.`,
 /// no empty segments, no backslashes, no NUL bytes).
 pub fn is_safe_relative_path(rel: &str) -> bool {
-    if !is_non_empty(rel) || rel.len() > MAX_FILE_PATH_LEN {
+    if !is_non_empty(rel) || rel.chars().count() > MAX_FILE_PATH_LEN {
         return false;
     }
     if rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
@@ -651,8 +651,10 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Parses and strictly validates an RFC 3339 date-time string, returning UTC `(epoch_seconds, nanos)`.
-pub fn parse_rfc3339_utc(value: &str) -> Option<(i64, u32)> {
+/// Parses and strictly validates an RFC 3339 date-time string, returning UTC
+/// `(epoch_seconds, frac_digits)` where `frac_digits` has trailing `'0'` stripped
+/// so lexicographical comparison matches exact decimal fraction ordering at any precision.
+pub fn parse_rfc3339_utc(value: &str) -> Option<(i64, String)> {
     let bytes = value.as_bytes();
     if bytes.len() < 20 {
         return None;
@@ -691,21 +693,19 @@ pub fn parse_rfc3339_utc(value: &str) -> Option<(i64, u32)> {
     }
 
     let mut idx = 19;
-    let mut nanos: u32 = 0;
+    let mut frac_digits = String::new();
     if bytes.get(idx) == Some(&b'.') {
         idx += 1;
         let frac_start = idx;
-        let mut place: u32 = 100_000_000;
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            if place > 0 {
-                nanos += u32::from(bytes[idx] - b'0') * place;
-                place /= 10;
-            }
             idx += 1;
         }
         if idx == frac_start {
             return None;
         }
+        let frac_str = std::str::from_utf8(&bytes[frac_start..idx]).ok()?;
+        let trimmed = frac_str.trim_end_matches('0');
+        frac_digits.push_str(trimmed);
     }
 
     let offset_seconds: i64 = match bytes.get(idx) {
@@ -734,7 +734,7 @@ pub fn parse_rfc3339_utc(value: &str) -> Option<(i64, u32)> {
     let local_secs =
         days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
     let utc_secs = local_secs - offset_seconds;
-    Some((utc_secs, nanos))
+    Some((utc_secs, frac_digits))
 }
 
 /// Validates an RFC 3339 date-time string with mandatory timezone designator.
@@ -830,7 +830,7 @@ pub fn validate_envelope(envelope: &EncryptedEnvelopeV1) -> Result<(), Encrypted
         ("namespace", envelope.namespace.as_str()),
         ("signerKeyId", envelope.signer_key_id.as_str()),
     ] {
-        if !is_non_empty(value) || value.len() > MAX_ID_LEN {
+        if !is_non_empty(value) || value.chars().count() > MAX_ID_LEN {
             push_violation(
                 &mut v,
                 format!("{field} must be a non-empty string <= {MAX_ID_LEN} chars"),
