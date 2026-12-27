@@ -1,0 +1,346 @@
+{
+  "family": "ergondev-live-trace",
+  "direction": "a-live-trace",
+  "states": [
+    "idle",
+    "thinking",
+    "success",
+    "error"
+  ],
+  "cuts": [
+    "full",
+    "small"
+  ],
+  "pngSizes": [
+    16,
+    32,
+    128,
+    512
+  ],
+  "projects": [
+    {
+      "name": "agent-codemode",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-codemode/idle.svg",
+          "small": "svg/agent-codemode/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-codemode/thinking.svg",
+          "small": "svg/agent-codemode/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-codemode/success.svg",
+          "small": "svg/agent-codemode/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-codemode/error.svg",
+          "small": "svg/agent-codemode/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-codemode-16.png",
+        "32": "png/agent-codemode-32.png",
+        "128": "png/agent-codemode-128.png",
+        "512": "png/agent-codemode-512.png"
+      }
+    },
+    {
+      "name": "agent-compaction",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-compaction/idle.svg",
+          "small": "svg/agent-compaction/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-compaction/thinking.svg",
+          "small": "svg/agent-compaction/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-compaction/success.svg",
+          "small": "svg/agent-compaction/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-compaction/error.svg",
+          "small": "svg/agent-compaction/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-compaction-16.png",
+        "32": "png/agent-compaction-32.png",
+        "128": "png/agent-compaction-128.png",
+        "512": "png/agent-compaction-512.png"
+      }
+    },
+    {
+      "name": "agent-depot",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-depot/idle.svg",
+          "small": "svg/agent-depot/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-depot/thinking.svg",
+          "small": "svg/agent-depot/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-depot/success.svg",
+          "small": "svg/agent-depot/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-depot/error.svg",
+          "small": "svg/agent-depot/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-depot-16.png",
+        "32": "png/agent-depot-32.png",
+        "128": "png/agent-depot-128.png",
+        "512": "png/agent-depot-512.png"
+      }
+    },
+    {
+      "name": "agent-dots",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-dots/idle.svg",
+          "small": "svg/agent-dots/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-dots/thinking.svg",
+          "small": "svg/agent-dots/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-dots/success.svg",
+          "small": "svg/agent-dots/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-dots/error.svg",
+          "small": "svg/agent-dots/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-dots-16.png",
+        "32": "png/agent-dots-32.png",
+        "128": "png/agent-dots-128.png",
+        "512": "png/agent-dots-512.png"
+      }
+    },
+    {
+      "name": "agent-foundry",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-foundry/idle.svg",
+          "small": "svg/agent-foundry/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-foundry/thinking.svg",
+          "small": "svg/agent-foundry/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-foundry/success.svg",
+          "small": "svg/agent-foundry/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-foundry/error.svg",
+          "small": "svg/agent-foundry/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-foundry-16.png",
+        "32": "png/agent-foundry-32.png",
+        "128": "png/agent-foundry-128.png",
+        "512": "png/agent-foundry-512.png"
+      }
+    },
+    {
+      "name": "agent-gateway",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-gateway/idle.svg",
+          "small": "svg/agent-gateway/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-gateway/thinking.svg",
+          "small": "svg/agent-gateway/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-gateway/success.svg",
+          "small": "svg/agent-gateway/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-gateway/error.svg",
+          "small": "svg/agent-gateway/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-gateway-16.png",
+        "32": "png/agent-gateway-32.png",
+        "128": "png/agent-gateway-128.png",
+        "512": "png/agent-gateway-512.png"
+      }
+    },
+    {
+      "name": "agent-guard",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-guard/idle.svg",
+          "small": "svg/agent-guard/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-guard/thinking.svg",
+          "small": "svg/agent-guard/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-guard/success.svg",
+          "small": "svg/agent-guard/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-guard/error.svg",
+          "small": "svg/agent-guard/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-guard-16.png",
+        "32": "png/agent-guard-32.png",
+        "128": "png/agent-guard-128.png",
+        "512": "png/agent-guard-512.png"
+      }
+    },
+    {
+      "name": "agent-resource",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-resource/idle.svg",
+          "small": "svg/agent-resource/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-resource/thinking.svg",
+          "small": "svg/agent-resource/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-resource/success.svg",
+          "small": "svg/agent-resource/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-resource/error.svg",
+          "small": "svg/agent-resource/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-resource-16.png",
+        "32": "png/agent-resource-32.png",
+        "128": "png/agent-resource-128.png",
+        "512": "png/agent-resource-512.png"
+      }
+    },
+    {
+      "name": "agent-router",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-router/idle.svg",
+          "small": "svg/agent-router/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-router/thinking.svg",
+          "small": "svg/agent-router/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-router/success.svg",
+          "small": "svg/agent-router/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-router/error.svg",
+          "small": "svg/agent-router/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-router-16.png",
+        "32": "png/agent-router-32.png",
+        "128": "png/agent-router-128.png",
+        "512": "png/agent-router-512.png"
+      }
+    },
+    {
+      "name": "agent-surfaces",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-surfaces/idle.svg",
+          "small": "svg/agent-surfaces/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-surfaces/thinking.svg",
+          "small": "svg/agent-surfaces/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-surfaces/success.svg",
+          "small": "svg/agent-surfaces/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-surfaces/error.svg",
+          "small": "svg/agent-surfaces/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-surfaces-16.png",
+        "32": "png/agent-surfaces-32.png",
+        "128": "png/agent-surfaces-128.png",
+        "512": "png/agent-surfaces-512.png"
+      }
+    },
+    {
+      "name": "agent-toolset",
+      "svg": {
+        "idle": {
+          "full": "svg/agent-toolset/idle.svg",
+          "small": "svg/agent-toolset/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/agent-toolset/thinking.svg",
+          "small": "svg/agent-toolset/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/agent-toolset/success.svg",
+          "small": "svg/agent-toolset/success.small.svg"
+        },
+        "error": {
+          "full": "svg/agent-toolset/error.svg",
+          "small": "svg/agent-toolset/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/agent-toolset-16.png",
+        "32": "png/agent-toolset-32.png",
+        "128": "png/agent-toolset-128.png",
+        "512": "png/agent-toolset-512.png"
+      }
+    },
+    {
+      "name": "ergon",
+      "svg": {
+        "idle": {
+          "full": "svg/ergon/idle.svg",
+          "small": "svg/ergon/idle.small.svg"
+        },
+        "thinking": {
+          "full": "svg/ergon/thinking.svg",
+          "small": "svg/ergon/thinking.small.svg"
+        },
+        "success": {
+          "full": "svg/ergon/success.svg",
+          "small": "svg/ergon/success.small.svg"
+        },
+        "error": {
+          "full": "svg/ergon/error.svg",
+          "small": "svg/ergon/error.small.svg"
+        }
+      },
+      "png": {
+        "16": "png/ergon-16.png",
+        "32": "png/ergon-32.png",
+        "128": "png/ergon-128.png",
+        "512": "png/ergon-512.png"
+      }
+    }
+  ]
+}
