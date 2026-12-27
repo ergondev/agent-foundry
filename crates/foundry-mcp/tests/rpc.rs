@@ -32,6 +32,7 @@ fn initialize_and_tools_list() {
         vec![
             "foundry_validate_delivery",
             "foundry_validate_stop_hook",
+            "foundry_validate_session_launch",
             "foundry_compatibility",
         ]
     );
@@ -242,4 +243,63 @@ fn rejects_incomplete_decision_and_non_string_tool_args() {
         }),
     );
     assert_eq!(obj_enum["result"]["isError"], true);
+}
+
+#[test]
+fn validate_session_launch_and_caps_serde_errors() {
+    let server = FoundryMcpServer::new();
+    let valid_spec: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/session-launch-v1/valid/kubernetes-pod.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_session_launch",
+                "arguments": { "kind": "spec", "payload": valid_spec }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    // Oversized string in a typed field must have its serde error message capped (<= 256 bytes).
+    let huge = "a".repeat(4096);
+    let oversized = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_session_launch",
+                "arguments": {
+                    "kind": "spec",
+                    "payload": {
+                        "schemaVersion": "agent-foundry.session-launch.v1",
+                        "sessionId": "s1",
+                        "threadId": "t1",
+                        "runId": "r1",
+                        "role": "worker",
+                        "delegated": huge,
+                        "backend": { "kind": "custom" },
+                        "resources": { "timeoutSeconds": 60 },
+                        "gateway": { "provider": "p", "model": "m", "authRef": "secret://vault/k" }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(oversized["result"]["isError"], true);
+    let inner: Value =
+        serde_json::from_str(oversized["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let err_msg = inner["errors"][0].as_str().unwrap();
+    assert!(
+        err_msg.len() <= 256,
+        "expected capped error <= 256 bytes, got {}",
+        err_msg.len()
+    );
 }

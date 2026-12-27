@@ -38,7 +38,7 @@ jobs:
           CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.cargo/|rust-toolchain|rustfmt\.toml|clippy\.toml|\.github/workflows/ci\.yml)'; then
+          if echo "$CHANGED" | grep -Eq '^"?(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.cargo/|rust-toolchain|\.?rustfmt\.toml|\.?clippy\.toml|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"

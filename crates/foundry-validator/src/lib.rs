@@ -11,6 +11,9 @@ use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
 };
+use foundry_session::{
+    SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
+};
 use foundry_stop_hook::{
     StopHookDecisionV1, StopHookRequestV1, validate_decision, validate_request,
 };
@@ -38,6 +41,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "message-delivery-v1",
     "stop-hook-v1",
     "agent-dots-v1",
+    "session-launch-v1",
     "compatibility-v1",
 ];
 
@@ -60,6 +64,8 @@ pub enum ContractKind {
     DeliveryEvent,
     StopHookRequest,
     StopHookDecision,
+    SessionLaunchSpec,
+    SessionStatus,
     Compatibility,
 }
 
@@ -72,9 +78,11 @@ impl std::str::FromStr for ContractKind {
             "delivery-event" | "event" => Ok(Self::DeliveryEvent),
             "stop-hook-request" | "stop-request" => Ok(Self::StopHookRequest),
             "stop-hook-decision" | "stop-decision" => Ok(Self::StopHookDecision),
+            "session-launch-spec" | "session-launch" => Ok(Self::SessionLaunchSpec),
+            "session-status" => Ok(Self::SessionStatus),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|compatibility)"
             )),
         }
     }
@@ -393,6 +401,8 @@ pub struct RepoCheckSummary {
     pub invalid_stop_requests: usize,
     pub valid_stop_decisions: usize,
     pub invalid_stop_decisions: usize,
+    pub valid_session_launch_specs: usize,
+    pub invalid_session_launch_specs: usize,
     pub compatibility_ok: bool,
 }
 
@@ -458,6 +468,25 @@ pub fn is_safe_relative_path(rel: &str) -> bool {
     has_component
 }
 
+/// Returns `true` when `repo` matches `^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$` without `..` segments.
+pub fn is_valid_repository_slug(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return false;
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return false;
+    }
+    owner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
 fn file_exists_within_root(canonical_root: &Path, rel: &str) -> bool {
     let joined = canonical_root.join(rel);
     match fs::canonicalize(&joined) {
@@ -494,10 +523,13 @@ pub fn validate_compatibility(
             format!("schemaVersion must equal '{COMPATIBILITY_SCHEMA_VERSION}'"),
         );
     }
-    if manifest.repository != COMPATIBILITY_REPOSITORY {
+    if !is_valid_repository_slug(&manifest.repository) {
         push_violation(
             &mut v,
-            format!("repository must equal '{COMPATIBILITY_REPOSITORY}'"),
+            format!(
+                "repository must be a valid 'owner/repo' slug without '..': '{}'",
+                short_label(&manifest.repository)
+            ),
         );
     }
     if Version::parse(&manifest.version).is_err() {
@@ -688,6 +720,14 @@ pub fn validate_bytes(
             let dec: StopHookDecisionV1 = serde_json::from_slice(bytes)?;
             validate_decision(&dec).map_err(|e| ValidatorError::Invalid(e.violations))
         }
+        ContractKind::SessionLaunchSpec => {
+            let spec: SessionLaunchSpecV1 = serde_json::from_slice(bytes)?;
+            validate_session_launch_spec(&spec).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::SessionStatus => {
+            let status: SessionStatusV1 = serde_json::from_slice(bytes)?;
+            validate_session_status(&status).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -798,6 +838,29 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         &mut failures,
     )?;
 
+    let sl_root = root.join("schemas/fixtures/session-launch-v1");
+    let (valid_session_launch_specs, mut invalid_session_launch_specs) = check_suite(
+        "session-launch",
+        &sl_root.join("valid"),
+        &sl_root.join("invalid"),
+        ContractKind::SessionLaunchSpec,
+        &mut failures,
+    )?;
+    let sl_crossfield_files = json_files(&sl_root.join("invalid-crossfield"))?;
+    if sl_crossfield_files.is_empty() {
+        failures.push("session-launch-crossfield: no fixtures found".to_string());
+    }
+    for path in &sl_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::SessionLaunchSpec, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID session-launch-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_session_launch_specs += sl_crossfield_files.len();
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -822,6 +885,8 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_stop_requests,
         valid_stop_decisions,
         invalid_stop_decisions,
+        valid_session_launch_specs,
+        invalid_session_launch_specs,
         compatibility_ok,
     })
 }

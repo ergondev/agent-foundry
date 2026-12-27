@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-bad-004",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "host_process"
+  },
+  "resources": {
+    "timeoutSeconds": 60
+  }
+}

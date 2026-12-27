@@ -1,0 +1,77 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-k8s-001",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "kubernetes_pod",
+    "targetRef": "namespace/agent-runtime",
+    "imageRef": "ghcr.io/example/agent-runtime:1.2.0",
+    "workspaceRelPath": "workspaces/repo-a",
+    "annotations": {
+      "runtime.profile": "standard"
+    }
+  },
+  "resources": {
+    "cpuMillicoresRequest": 500,
+    "cpuMillicoresLimit": 2000,
+    "memoryBytesRequest": 536870912,
+    "memoryBytesLimit": 2147483648,
+    "diskBytesRequest": 1073741824,
+    "diskBytesLimit": 10737418240,
+    "timeoutSeconds": 3600,
+    "maxProcesses": 256
+  },
+  "gateway": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "authRef": "secret://vault/gateway-openai-key",
+    "endpointRef": "gateway://default"
+  },
+  "toolset": {
+    "mountSpecRef": "toolset://base-rust/v1",
+    "layers": [
+      "base",
+      "rust"
+    ],
+    "manifestRelPath": "toolsets/rust.json"
+  },
+  "guard": {
+    "profile": "strict",
+    "hookConfigRelPath": "guards/default.json",
+    "enforce": true
+  },
+  "compaction": {
+    "contextBudgetTokens": 128000,
+    "thresholdRatio": 0.8,
+    "strategy": "summary-and-trim"
+  },
+  "stopHook": {
+    "enabled": true,
+    "maxAttempts": 2,
+    "policyProfile": "default",
+    "flavour": "canonical"
+  },
+  "delivery": {
+    "channel": "default",
+    "queueEnabled": true,
+    "steeringEnabled": true
+  },
+  "dots": {
+    "profileRef": "dots://worker-default",
+    "overlayRelPath": "dots/worker.toml"
+  },
+  "pinnedSkills": [
+    "verification",
+    "rust-workspace"
+  ],
+  "secretRefs": [
+    {
+      "name": "GITHUB_TOKEN",
+      "ref": "secret://vault/github-read-token"
+    }
+  ],
+  "createdAt": "2026-12-27T01:00:00Z"
+}

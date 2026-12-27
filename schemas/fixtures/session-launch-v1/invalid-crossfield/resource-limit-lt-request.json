@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-bad-cf-001",
+  "threadId": "thr-001",
+  "runId": "run-001",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "kubernetes_pod"
+  },
+  "resources": {
+    "cpuMillicoresRequest": 2000,
+    "cpuMillicoresLimit": 500,
+    "timeoutSeconds": 60
+  },
+  "gateway": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "authRef": "secret://vault/key"
+  }
+}

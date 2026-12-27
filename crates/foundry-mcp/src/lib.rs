@@ -7,6 +7,9 @@ use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
 };
+use foundry_session::{
+    SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
+};
 use foundry_stop_hook::{
     ProviderFlavour, StopHookDecisionV1, StopHookRequestV1, format_for_flavour, validate_decision,
     validate_request,
@@ -23,6 +26,40 @@ pub const MAX_LINE_BYTES: usize = MAX_INPUT_BYTES;
 
 /// Maximum characters echoed from untrusted identifiers in error messages.
 const MAX_ERR_LABEL_CHARS: usize = 64;
+/// Maximum bytes echoed from serde parse/deserialization errors in MCP replies.
+const MAX_SERDE_ERROR_BYTES: usize = 256;
+
+fn sanitize_and_cap_error(msg: &str) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in msg.chars() {
+        let mut buf = [0u8; 16];
+        let piece: &str = if ch.is_control() {
+            let mut n = 0;
+            for b in ch
+                .escape_default()
+                .flat_map(|c| c.encode_utf8(&mut [0; 4]).bytes().collect::<Vec<_>>())
+            {
+                if n < buf.len() {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+            std::str::from_utf8(&buf[..n]).unwrap_or("?")
+        } else {
+            ch.encode_utf8(&mut buf[..4])
+        };
+        if out.len() + piece.len() > MAX_SERDE_ERROR_BYTES.saturating_sub(3) {
+            truncated = true;
+            break;
+        }
+        out.push_str(piece);
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
 
 fn short_label(value: &str) -> String {
     let mut out = String::new();
@@ -291,8 +328,10 @@ impl FoundryMcpServer {
         let req: StrictValue = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
+                let capped = sanitize_and_cap_error(&err.to_string());
                 return Some(
-                    json_rpc_error(Value::Null, -32700, &format!("parse error: {err}")).to_string(),
+                    json_rpc_error(Value::Null, -32700, &format!("parse error: {capped}"))
+                        .to_string(),
                 );
             }
         };
@@ -393,6 +432,7 @@ impl FoundryMcpServer {
         let outcome = match name.as_str() {
             "foundry_validate_delivery" => call_validate_delivery(&mut args),
             "foundry_validate_stop_hook" => call_validate_stop_hook(&mut args),
+            "foundry_validate_session_launch" => call_validate_session_launch(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
             other => {
                 return json_rpc_error(
@@ -474,7 +514,10 @@ fn call_validate_delivery(args: &mut Map<String, Value>) -> Result<(bool, Value)
         "envelope" => {
             let parsed: Result<MessageDeliveryEnvelopeV1, _> = serde_json::from_value(payload);
             match parsed {
-                Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
                 Ok(env) => match validate_envelope(&env) {
                     Ok(()) => Ok((false, json!({ "valid": true, "kind": "envelope" }))),
                     Err(err) => Ok((
@@ -487,7 +530,10 @@ fn call_validate_delivery(args: &mut Map<String, Value>) -> Result<(bool, Value)
         "event" => {
             let parsed: Result<DeliveryTransitionEventV1, _> = serde_json::from_value(payload);
             match parsed {
-                Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
                 Ok(evt) => match validate_transition_event(&evt) {
                     Ok(()) => Ok((false, json!({ "valid": true, "kind": "event" }))),
                     Err(err) => Ok((
@@ -517,7 +563,10 @@ fn call_validate_stop_hook(args: &mut Map<String, Value>) -> Result<(bool, Value
         "request" => {
             let parsed: Result<StopHookRequestV1, _> = serde_json::from_value(payload);
             match parsed {
-                Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
                 Ok(req) => match validate_request(&req) {
                     Ok(()) => Ok((false, json!({ "valid": true, "kind": "request" }))),
                     Err(err) => Ok((
@@ -530,7 +579,10 @@ fn call_validate_stop_hook(args: &mut Map<String, Value>) -> Result<(bool, Value
         "decision" => {
             let parsed: Result<StopHookDecisionV1, _> = serde_json::from_value(payload);
             match parsed {
-                Err(err) => Ok((true, json!({ "valid": false, "errors": [err.to_string()] }))),
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
                 Ok(dec) => match validate_decision(&dec) {
                     Err(err) => Ok((
                         true,
@@ -558,6 +610,52 @@ fn call_validate_stop_hook(args: &mut Map<String, Value>) -> Result<(bool, Value
         }
         other => Err(format!(
             "invalid kind '{}' (expected 'request' or 'decision')",
+            short_label(other)
+        )),
+    }
+}
+
+fn call_validate_session_launch(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    let kind = optional_str_arg(args, "kind")?.unwrap_or("spec").to_owned();
+    let payload = args
+        .remove("payload")
+        .ok_or_else(|| "missing required argument 'payload'".to_string())?;
+
+    match kind.as_str() {
+        "spec" => {
+            let parsed: Result<SessionLaunchSpecV1, _> = serde_json::from_value(payload);
+            match parsed {
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
+                Ok(spec) => match validate_session_launch_spec(&spec) {
+                    Ok(()) => Ok((false, json!({ "valid": true, "kind": "spec" }))),
+                    Err(err) => Ok((
+                        true,
+                        json!({ "valid": false, "kind": "spec", "errors": err.violations }),
+                    )),
+                },
+            }
+        }
+        "status" => {
+            let parsed: Result<SessionStatusV1, _> = serde_json::from_value(payload);
+            match parsed {
+                Err(err) => Ok((
+                    true,
+                    json!({ "valid": false, "errors": [sanitize_and_cap_error(&err.to_string())] }),
+                )),
+                Ok(status) => match validate_session_status(&status) {
+                    Ok(()) => Ok((false, json!({ "valid": true, "kind": "status" }))),
+                    Err(err) => Ok((
+                        true,
+                        json!({ "valid": false, "kind": "status", "errors": err.violations }),
+                    )),
+                },
+            }
+        }
+        other => Err(format!(
+            "invalid kind '{}' (expected 'spec' or 'status')",
             short_label(other)
         )),
     }
@@ -598,6 +696,24 @@ fn tool_definitions() -> Value {
                     "flavour": {
                         "type": "string",
                         "enum": ["canonical", "claude", "codex", "agy-stop", "exit2"]
+                    },
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_session_launch",
+            "description": "Validate a SessionLaunchSpecV1 or SessionStatusV1 JSON payload against agent-foundry.session-launch.v1 invariants.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["spec", "status"],
+                        "default": "spec"
                     },
                     "payload": {
                         "type": "object"

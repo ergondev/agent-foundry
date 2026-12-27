@@ -1,0 +1,475 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/session-launch-v1.schema.json",
+  "title": "Agent Foundry Session Launch & Runtime Contract (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for SessionLaunchSpecV1 (schema root) and SessionStatusV1 (#/$defs/SessionStatusV1) (agent-foundry.session-launch.v1).",
+  "$ref": "#/$defs/SessionLaunchSpecV1",
+  "$defs": {
+    "NonEmptyString64": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "\\S"
+    },
+    "NonEmptyString128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "NonEmptyString256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
+    "NonEmptyString512": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "\\S"
+    },
+    "NonEmptyString4096": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "\\S"
+    },
+    "SkillName128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^,]*[^,\\s][^,]*$"
+    },
+    "SafeRelativePath512": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*\\u0000)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*/$).+$"
+    },
+    "SecretRefV1": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 512,
+      "pattern": "^secret://[^/\\s]+/[^\\s]+$"
+    },
+    "SessionLifecycleState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "provisioning",
+        "running",
+        "draining",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "RuntimeBackendKind": {
+      "type": "string",
+      "enum": [
+        "kubernetes_pod",
+        "container",
+        "host_process",
+        "sandbox_vm",
+        "custom"
+      ]
+    },
+    "RuntimeBackendTargetV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RuntimeBackendKind"
+        },
+        "targetRef": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "imageRef": {
+          "$ref": "#/$defs/NonEmptyString512"
+        },
+        "workspaceRelPath": {
+          "$ref": "#/$defs/SafeRelativePath512"
+        },
+        "annotations": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "\\S"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[^\\u0000]*$"
+          }
+        }
+      }
+    },
+    "ResourceBudgetV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "timeoutSeconds"
+      ],
+      "properties": {
+        "cpuMillicoresRequest": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "cpuMillicoresLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "memoryBytesRequest": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "memoryBytesLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "diskBytesRequest": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "diskBytesLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800
+        },
+        "maxProcesses": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        }
+      }
+    },
+    "GatewayConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model",
+        "authRef"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "model": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "authRef": {
+          "$ref": "#/$defs/SecretRefV1"
+        },
+        "endpointRef": {
+          "$ref": "#/$defs/NonEmptyString512"
+        }
+      }
+    },
+    "ToolsetConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mountSpecRef",
+        "layers"
+      ],
+      "properties": {
+        "mountSpecRef": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "layers": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/NonEmptyString128"
+          }
+        },
+        "manifestRelPath": {
+          "$ref": "#/$defs/SafeRelativePath512"
+        }
+      }
+    },
+    "GuardConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ],
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "hookConfigRelPath": {
+          "$ref": "#/$defs/SafeRelativePath512"
+        },
+        "enforce": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CompactionConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contextBudgetTokens",
+        "thresholdRatio"
+      ],
+      "properties": {
+        "contextBudgetTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "thresholdRatio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "strategy": {
+          "$ref": "#/$defs/NonEmptyString128"
+        }
+      }
+    },
+    "StopHookConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "maxAttempts"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "maxAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "policyProfile": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "flavour": {
+          "$ref": "#/$defs/NonEmptyString64"
+        }
+      }
+    },
+    "DeliveryConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel"
+      ],
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "queueEnabled": {
+          "type": "boolean"
+        },
+        "steeringEnabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DotsConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileRef"
+      ],
+      "properties": {
+        "profileRef": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "overlayRelPath": {
+          "$ref": "#/$defs/SafeRelativePath512"
+        }
+      }
+    },
+    "NamedSecretRefV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "ref"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "ref": {
+          "$ref": "#/$defs/SecretRefV1"
+        }
+      }
+    },
+    "SessionLaunchSpecV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sessionId",
+        "threadId",
+        "runId",
+        "role",
+        "delegated",
+        "backend",
+        "resources",
+        "gateway"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.session-launch.v1"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "threadId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "runId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "role": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "delegated": {
+          "type": "boolean"
+        },
+        "backend": {
+          "$ref": "#/$defs/RuntimeBackendTargetV1"
+        },
+        "resources": {
+          "$ref": "#/$defs/ResourceBudgetV1"
+        },
+        "gateway": {
+          "$ref": "#/$defs/GatewayConfigV1"
+        },
+        "toolset": {
+          "$ref": "#/$defs/ToolsetConfigV1"
+        },
+        "guard": {
+          "$ref": "#/$defs/GuardConfigV1"
+        },
+        "compaction": {
+          "$ref": "#/$defs/CompactionConfigV1"
+        },
+        "stopHook": {
+          "$ref": "#/$defs/StopHookConfigV1"
+        },
+        "delivery": {
+          "$ref": "#/$defs/DeliveryConfigV1"
+        },
+        "dots": {
+          "$ref": "#/$defs/DotsConfigV1"
+        },
+        "pinnedSkills": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/SkillName128"
+          }
+        },
+        "secretRefs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/NamedSecretRefV1"
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "SessionStatusV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sessionId",
+        "threadId",
+        "runId",
+        "state",
+        "backendKind",
+        "updatedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.session-launch.v1"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "threadId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "runId": {
+          "$ref": "#/$defs/NonEmptyString256"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionLifecycleState"
+        },
+        "backendKind": {
+          "$ref": "#/$defs/RuntimeBackendKind"
+        },
+        "backendHandle": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/NonEmptyString256"
+            }
+          ]
+        },
+        "exitCode": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            }
+          ]
+        },
+        "failureReason": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/NonEmptyString4096"
+            }
+          ]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

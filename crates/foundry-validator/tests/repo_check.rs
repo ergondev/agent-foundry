@@ -14,7 +14,72 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_stop_requests >= 7);
     assert!(summary.valid_stop_decisions >= 3);
     assert!(summary.invalid_stop_decisions >= 4);
+    assert!(summary.valid_session_launch_specs >= 4);
+    assert!(summary.invalid_session_launch_specs >= 7);
     assert!(summary.compatibility_ok);
+}
+
+#[test]
+fn compatibility_accepts_sibling_repo_manifest() {
+    let sibling_manifest = r#"{
+        "schemaVersion": "agent-foundry.compatibility.v1",
+        "repository": "ergondev/agent-toolset",
+        "version": "0.3.1",
+        "nextVersion": "0.4.0",
+        "contracts": {
+            "message-delivery-v1": {
+                "schemaVersion": "agent-foundry.message-delivery.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/message-delivery-v1.schema.json",
+                "specPath": null
+            },
+            "stop-hook-v1": {
+                "schemaVersion": "agent-foundry.stop-hook.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/stop-hook-v1.schema.json",
+                "specPath": null
+            },
+            "agent-dots-v1": {
+                "schemaVersion": "agent-foundry.agent-dots.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/agent-dots-v1.schema.json",
+                "specPath": null
+            },
+            "session-launch-v1": {
+                "schemaVersion": "agent-foundry.session-launch.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/session-launch-v1.schema.json",
+                "specPath": null
+            },
+            "compatibility-v1": {
+                "schemaVersion": "agent-foundry.compatibility.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/compatibility-v1.schema.json",
+                "specPath": null
+            }
+        },
+        "peers": {
+            "agent-toolset": { "repository": "ergondev/agent-toolset", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-guard": { "repository": "ergondev/agent-guard", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-gateway": { "repository": "ergondev/agent-gateway", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-resource": { "repository": "ergondev/agent-resource", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-compaction": { "repository": "ergondev/agent-compaction", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-depot": { "repository": "ergondev/agent-depot", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-dots": { "repository": "ergondev/agent-dots", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-surfaces": { "repository": "ergondev/agent-surfaces", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] }
+        }
+    }"#;
+    let parsed: foundry_validator::CompatibilityManifestV1 =
+        serde_json::from_str(sibling_manifest).expect("sibling manifest must parse");
+    foundry_validator::validate_compatibility(&parsed, None)
+        .expect("sibling repo slug ergondev/agent-toolset must be valid");
+    assert!(!foundry_validator::is_valid_repository_slug(
+        "ergondev/../escape"
+    ));
+    assert!(!foundry_validator::is_valid_repository_slug("not-a-slug"));
+    assert!(foundry_validator::is_valid_repository_slug(
+        "ergondev/agent-toolset"
+    ));
 }
 
 #[test]

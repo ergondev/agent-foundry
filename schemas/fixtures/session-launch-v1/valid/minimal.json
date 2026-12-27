@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "agent-foundry.session-launch.v1",
+  "sessionId": "sess-min-001",
+  "threadId": "thr-004",
+  "runId": "run-004",
+  "role": "worker",
+  "delegated": true,
+  "backend": {
+    "kind": "custom"
+  },
+  "resources": {
+    "timeoutSeconds": 60
+  },
+  "gateway": {
+    "provider": "custom",
+    "model": "model-v1",
+    "authRef": "secret://store/key"
+  }
+}

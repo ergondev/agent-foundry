@@ -35,12 +35,25 @@ AGENT_DOTS_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "agent-dots-v1"
 AGENT_DOTS_VALID_DIR = AGENT_DOTS_FIXTURES_DIR / "valid"
 AGENT_DOTS_INVALID_DIR = AGENT_DOTS_FIXTURES_DIR / "invalid"
 
+SESSION_LAUNCH_SCHEMA_PATH = ROOT / "schemas" / "session-launch-v1.schema.json"
+SESSION_LAUNCH_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "session-launch-v1"
+SESSION_LAUNCH_VALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "valid"
+SESSION_LAUNCH_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "invalid"
+SESSION_LAUNCH_CROSSFIELD_INVALID_DIR = SESSION_LAUNCH_FIXTURES_DIR / "invalid-crossfield"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
+SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
-COMPAT_REPOSITORY = "ergondev/agent-foundry"
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
-    {"message-delivery-v1", "stop-hook-v1", "agent-dots-v1", "compatibility-v1"}
+    {
+        "message-delivery-v1",
+        "stop-hook-v1",
+        "agent-dots-v1",
+        "session-launch-v1",
+        "compatibility-v1",
+    }
 )
 EXPECTED_COMPAT_PEERS = frozenset(
     {
@@ -499,6 +512,140 @@ def validate_stop_hook_decision_stdlib(data: object) -> list[str]:
     return errors
 
 
+SESSION_BACKEND_KINDS = frozenset(
+    {"kubernetes_pod", "container", "host_process", "sandbox_vm", "custom"}
+)
+SESSION_REQUIRED_FIELDS = frozenset(
+    {
+        "schemaVersion",
+        "sessionId",
+        "threadId",
+        "runId",
+        "role",
+        "delegated",
+        "backend",
+        "resources",
+        "gateway",
+    }
+)
+SESSION_OPTIONAL_FIELDS = frozenset(
+    {
+        "toolset",
+        "guard",
+        "compaction",
+        "stopHook",
+        "delivery",
+        "dots",
+        "pinnedSkills",
+        "secretRefs",
+        "createdAt",
+    }
+)
+
+
+def is_safe_rel_path(value: object) -> bool:
+    if not isinstance(value, str) or not is_non_empty_str(value) or len(value) > 512:
+        return False
+    if value.startswith("/") or "\\" in value or "\x00" in value:
+        return False
+    return not any(seg in ("", ".", "..") for seg in value.split("/"))
+
+
+def validate_session_launch_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing SessionLaunchSpecV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["session launch spec must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = SESSION_REQUIRED_FIELDS - keys
+    extra = keys - (SESSION_REQUIRED_FIELDS | SESSION_OPTIONAL_FIELDS)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != SESSION_LAUNCH_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {SESSION_LAUNCH_SCHEMA_VERSION!r}")
+    for field, max_len in (("sessionId", 256), ("threadId", 256), ("runId", 256), ("role", 128)):
+        val = data[field]
+        if not is_non_empty_str(val) or len(val) > max_len:
+            errors.append(f"{field} must be a non-empty string <= {max_len} chars")
+    if not isinstance(data["delegated"], bool):
+        errors.append("delegated must be a boolean")
+
+    backend = data["backend"]
+    if not isinstance(backend, dict):
+        errors.append("backend must be an object")
+    else:
+        bkeys = set(backend.keys())
+        if "kind" not in bkeys:
+            errors.append("backend.kind is required")
+        bextra = bkeys - {"kind", "targetRef", "imageRef", "workspaceRelPath", "annotations"}
+        if bextra:
+            errors.append(f"backend has unexpected fields: {sorted(bextra)}")
+        if not isinstance(backend.get("kind"), str) or backend.get("kind") not in SESSION_BACKEND_KINDS:
+            errors.append(f"backend.kind invalid: {backend.get('kind')!r}")
+        if "workspaceRelPath" in backend and not is_safe_rel_path(backend["workspaceRelPath"]):
+            errors.append("backend.workspaceRelPath must be a safe relative path")
+
+    res = data["resources"]
+    if not isinstance(res, dict):
+        errors.append("resources must be an object")
+    else:
+        rallowed = {
+            "cpuMillicoresRequest",
+            "cpuMillicoresLimit",
+            "memoryBytesRequest",
+            "memoryBytesLimit",
+            "diskBytesRequest",
+            "diskBytesLimit",
+            "timeoutSeconds",
+            "maxProcesses",
+        }
+        rextra = set(res.keys()) - rallowed
+        if rextra:
+            errors.append(f"resources has unexpected fields: {sorted(rextra)}")
+        timeout = res.get("timeoutSeconds")
+        if not (is_strict_int(timeout) and 1 <= timeout <= 604800):
+            errors.append("resources.timeoutSeconds must be an integer between 1 and 604800")
+        for req_k, lim_k in (
+            ("cpuMillicoresRequest", "cpuMillicoresLimit"),
+            ("memoryBytesRequest", "memoryBytesLimit"),
+            ("diskBytesRequest", "diskBytesLimit"),
+        ):
+            req_v = res.get(req_k)
+            lim_v = res.get(lim_k)
+            if req_v is not None and not (is_strict_int(req_v) and req_v >= 1):
+                errors.append(f"resources.{req_k} must be >= 1")
+            if lim_v is not None and not (is_strict_int(lim_v) and lim_v >= 1):
+                errors.append(f"resources.{lim_k} must be >= 1")
+            if is_strict_int(req_v) and is_strict_int(lim_v) and lim_v < req_v:
+                errors.append(f"resources.{lim_k} must be >= {req_k}")
+
+    gw = data["gateway"]
+    if not isinstance(gw, dict):
+        errors.append("gateway must be an object")
+    else:
+        gkeys = set(gw.keys())
+        gmissing = {"provider", "model", "authRef"} - gkeys
+        gextra = gkeys - {"provider", "model", "authRef", "endpointRef"}
+        if gmissing:
+            errors.append(f"gateway missing required fields: {sorted(gmissing)}")
+        if gextra:
+            errors.append(f"gateway has unexpected fields: {sorted(gextra)}")
+        auth_ref = gw.get("authRef")
+        if not isinstance(auth_ref, str) or not AGENT_DOTS_SECRET_URI_RE.match(auth_ref):
+            errors.append("gateway.authRef must be a valid secret://<store>/<key> URI")
+
+    if "createdAt" in data and not is_rfc3339(data["createdAt"]):
+        errors.append("createdAt must be a valid RFC 3339 date-time string")
+
+    return errors
+
+
 def validate_compatibility_stdlib(data: object) -> list[str]:
     """Strict stdlib validator enforcing CompatibilityManifestV1 invariants."""
     errors: list[str] = []
@@ -518,8 +665,9 @@ def validate_compatibility_stdlib(data: object) -> list[str]:
 
     if data["schemaVersion"] != COMPAT_SCHEMA_VERSION:
         errors.append(f"schemaVersion must equal {COMPAT_SCHEMA_VERSION!r}")
-    if data["repository"] != COMPAT_REPOSITORY:
-        errors.append(f"repository must equal {COMPAT_REPOSITORY!r}")
+    repo = data["repository"]
+    if not isinstance(repo, str) or not REPO_SLUG_RE.match(repo) or ".." in repo.split("/")[1]:
+        errors.append("repository must be a valid 'owner/repo' slug without '..'")
     for ver_field in ("version", "nextVersion"):
         val = data[ver_field]
         if not isinstance(val, str) or not SEMVER_RE.match(val):
@@ -814,6 +962,9 @@ def main() -> int:
     if not AGENT_DOTS_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {AGENT_DOTS_SCHEMA_PATH}")
         return 1
+    if not SESSION_LAUNCH_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {SESSION_LAUNCH_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -847,12 +998,26 @@ def main() -> int:
         if required_def not in agent_dots_defs:
             failures.append(f"agent-dots schema missing $defs.{required_def}")
 
+    session_launch_schema = json.loads(SESSION_LAUNCH_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if session_launch_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"session-launch schema $schema must be {DRAFT_2020_12}")
+    session_defs = session_launch_schema.get("$defs", {})
+    for required_def in (
+        "SessionLifecycleState",
+        "RuntimeBackendKind",
+        "SessionLaunchSpecV1",
+        "SessionStatusV1",
+    ):
+        if required_def not in session_defs:
+            failures.append(f"session-launch schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
     stop_dec_validator = None
     compat_validator = None
     agent_dots_validator = None
+    session_launch_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -860,6 +1025,7 @@ def main() -> int:
         Draft202012Validator.check_schema(stop_schema)
         Draft202012Validator.check_schema(compat_schema)
         Draft202012Validator.check_schema(agent_dots_schema)
+        Draft202012Validator.check_schema(session_launch_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -881,6 +1047,9 @@ def main() -> int:
 
         compat_validator = Draft202012Validator(compat_schema, format_checker=format_checker)
         agent_dots_validator = Draft202012Validator(agent_dots_schema, format_checker=format_checker)
+        session_launch_validator = Draft202012Validator(
+            session_launch_schema, format_checker=format_checker
+        )
 
         js_version = importlib.metadata.version("jsonschema")
         print(f"jsonschema {js_version} Draft 2020-12 check: OK")
@@ -935,6 +1104,27 @@ def main() -> int:
         min_invalid=5,
         failures=failures,
     )
+    sl_valid, sl_invalid = run_fixture_suite(
+        label="session-launch",
+        valid_dir=SESSION_LAUNCH_VALID_DIR,
+        invalid_dir=SESSION_LAUNCH_INVALID_DIR,
+        stdlib_fn=validate_session_launch_stdlib,
+        js_validator=session_launch_validator,
+        min_invalid=6,
+        failures=failures,
+    )
+
+    sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not sl_crossfield_files:
+        failures.append("session-launch-crossfield: no fixtures found")
+    for path in sl_crossfield_files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_session_launch_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID session-launch-crossfield passed stdlib check ({path.name})")
+            print(f"  [session-launch:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [session-launch:crossfield-invalid] {path.name}: rejected as expected")
 
     crossfield_files = sorted(STOP_REQ_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not crossfield_files:
@@ -985,6 +1175,7 @@ def main() -> int:
         f"{stop_req_valid} valid / {stop_req_invalid} invalid stop requests, "
         f"{stop_dec_valid} valid / {stop_dec_invalid} invalid stop decisions, "
         f"{ad_valid} valid / {ad_invalid} invalid agent-dots manifests, "
+        f"{sl_valid} valid / {sl_invalid} invalid session-launch specs, "
         f"compatibility.json OK)."
     )
     return 0
