@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "agent-foundry.artifact-reference.v1",
+  "artifactId": "release-dashboard",
+  "revision": "1.2.0",
+  "title": "Release Readiness Dashboard",
+  "summary": "Interactive dashboard bundle requiring host storage and telemetry capabilities.",
+  "bundleDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "entry": "dist/index.html",
+  "deliveryMode": "multi-file",
+  "thumbnailAsset": "assets/preview.png",
+  "sandboxProfile": "opaque-origin",
+  "launchUrl": "https://example.org/artifacts/release-dashboard/1.2.0/dist/index.html",
+  "requiredHostCapabilities": [
+    "runtime:storage-kv",
+    "runtime:telemetry-api"
+  ],
+  "createdAt": "2026-12-28T07:00:00Z"
+}

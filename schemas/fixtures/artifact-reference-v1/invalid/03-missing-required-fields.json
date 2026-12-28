@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.artifact-reference.v1",
+  "artifactId": "missing-fields",
+  "title": "Missing Required Fields",
+  "entry": "index.html",
+  "deliveryMode": "singlefile"
+}

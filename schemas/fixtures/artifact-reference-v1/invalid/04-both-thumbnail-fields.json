@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.artifact-reference.v1",
+  "artifactId": "both-thumbnails",
+  "revision": "1",
+  "title": "Conflicting Thumbnail Fields",
+  "bundleDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "entry": "index.html",
+  "deliveryMode": "singlefile",
+  "thumbnailUrl": "https://example.org/thumb.png",
+  "thumbnailAsset": "assets/thumb.png",
+  "sandboxProfile": "opaque-origin"
+}

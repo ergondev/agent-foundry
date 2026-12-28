@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "case-collision",
+  "title": "Case Collision Test",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "deliveryMode": "multi-file",
+  "assets": [
+    {
+      "path": "index.html",
+      "mediaType": "text/html",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sizeBytes": 256
+    },
+    {
+      "path": "assets/Logo.png",
+      "mediaType": "image/png",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sizeBytes": 512
+    },
+    {
+      "path": "assets/logo.png",
+      "mediaType": "image/png",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sizeBytes": 512
+    }
+  ],
+  "csp": {
+    "scriptHashes": [],
+    "styleHashes": []
+  }
+}

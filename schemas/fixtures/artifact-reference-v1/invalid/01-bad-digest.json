@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "agent-foundry.artifact-reference.v1",
+  "artifactId": "bad-digest",
+  "revision": "1",
+  "title": "Bad Digest Reference",
+  "bundleDigest": "sha512:not-a-valid-sha256-digest",
+  "entry": "index.html",
+  "deliveryMode": "singlefile",
+  "sandboxProfile": "opaque-origin"
+}

@@ -9,6 +9,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -54,10 +55,22 @@ APPROVAL_CONTRACT_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "approval-contr
 APPROVAL_CONTRACT_VALID_DIR = APPROVAL_CONTRACT_FIXTURES_DIR / "valid"
 APPROVAL_CONTRACT_INVALID_DIR = APPROVAL_CONTRACT_FIXTURES_DIR / "invalid"
 
+ARTIFACT_MANIFEST_SCHEMA_PATH = ROOT / "schemas" / "artifact-manifest-v1.schema.json"
+ARTIFACT_MANIFEST_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "artifact-manifest-v1"
+ARTIFACT_MANIFEST_VALID_DIR = ARTIFACT_MANIFEST_FIXTURES_DIR / "valid"
+ARTIFACT_MANIFEST_INVALID_DIR = ARTIFACT_MANIFEST_FIXTURES_DIR / "invalid"
+
+ARTIFACT_REFERENCE_SCHEMA_PATH = ROOT / "schemas" / "artifact-reference-v1.schema.json"
+ARTIFACT_REFERENCE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "artifact-reference-v1"
+ARTIFACT_REFERENCE_VALID_DIR = ARTIFACT_REFERENCE_FIXTURES_DIR / "valid"
+ARTIFACT_REFERENCE_INVALID_DIR = ARTIFACT_REFERENCE_FIXTURES_DIR / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
 ENCRYPTED_SYNC_SCHEMA_VERSION = "agent-foundry.encrypted-sync.v1"
+ARTIFACT_MANIFEST_SCHEMA_VERSION = "agent-foundry.artifact-manifest.v1"
+ARTIFACT_REFERENCE_SCHEMA_VERSION = "agent-foundry.artifact-reference.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
@@ -68,6 +81,8 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "session-launch-v1",
         "encrypted-sync-v1",
         "approval-contract-v1",
+        "artifact-manifest-v1",
+        "artifact-reference-v1",
         "compatibility-v1",
     }
 )
@@ -81,6 +96,7 @@ EXPECTED_COMPAT_PEERS = frozenset(
         "agent-depot",
         "agent-dots",
         "agent-surfaces",
+        "agent-artifacts",
     }
 )
 SEMVER_RE = re.compile(
@@ -1509,6 +1525,288 @@ def validate_agent_dots_stdlib(data: object) -> list[str]:
     return errors
 
 
+ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ARTIFACT_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+ARTIFACT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+ARTIFACT_CSP_HASH_RE = re.compile(r"^sha256-[A-Za-z0-9+/]+={0,2}\Z")
+ARTIFACT_MEDIA_TYPE_RE = re.compile(
+    r"^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:;\s*[a-zA-Z0-9._-]+=[a-zA-Z0-9._+-]+)*\Z"
+)
+ARTIFACT_CAPABILITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+ARTIFACT_HTTP_URL_RE = re.compile(r"^https?://\S+\Z")
+ARTIFACT_DELIVERY_MODES = frozenset({"singlefile", "multi-file"})
+ARTIFACT_CAPABILITY_KINDS = frozenset({"library", "sdk", "api", "tool"})
+ARTIFACT_MANIFEST_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "artifactId",
+        "title",
+        "version",
+        "entry",
+        "deliveryMode",
+        "assets",
+        "csp",
+    }
+)
+ARTIFACT_MANIFEST_OPTIONAL = frozenset({"summary", "thumbnail", "hostCapabilities"})
+ARTIFACT_REFERENCE_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "artifactId",
+        "revision",
+        "title",
+        "bundleDigest",
+        "entry",
+        "deliveryMode",
+        "sandboxProfile",
+    }
+)
+ARTIFACT_REFERENCE_OPTIONAL = frozenset(
+    {
+        "summary",
+        "thumbnailUrl",
+        "thumbnailAsset",
+        "launchUrl",
+        "requiredHostCapabilities",
+        "createdAt",
+    }
+)
+
+
+def is_safe_nfc_asset_path(value: object) -> bool:
+    if not is_safe_rel_path(value):
+        return False
+    assert isinstance(value, str)
+    return unicodedata.is_normalized("NFC", value)
+
+
+def _is_semver_range_syntax(value: str) -> bool:
+    """Validate simple comma-separated SemVer requirement clauses."""
+    if not is_non_empty_str(value) or len(value) > 128:
+        return False
+    clause_re = re.compile(r"^(?:>=|<=|>|<|=|\^|~)?\s*(\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|\*)\Z")
+    parts = [p.strip() for p in value.split(",")]
+    return bool(parts) and all(bool(clause_re.match(p)) for p in parts)
+
+
+def validate_artifact_manifest_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing ArtifactManifestV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["artifact manifest must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ARTIFACT_MANIFEST_REQUIRED - keys
+    extra = keys - (ARTIFACT_MANIFEST_REQUIRED | ARTIFACT_MANIFEST_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ARTIFACT_MANIFEST_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ARTIFACT_MANIFEST_SCHEMA_VERSION!r}")
+    if not isinstance(data["artifactId"], str) or not ARTIFACT_ID_RE.match(data["artifactId"]):
+        errors.append("artifactId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    _check_non_empty_len(errors, "title", data["title"], 256)
+    if "summary" in data:
+        if data["summary"] is None:
+            errors.append("summary must be omitted rather than null")
+        else:
+            _check_non_empty_len(errors, "summary", data["summary"], 2048)
+
+    version = data["version"]
+    if not isinstance(version, str) or len(version) > 128 or not SEMVER_RE.match(version):
+        errors.append("version must be a valid SemVer string <= 128 chars")
+
+    entry = data["entry"]
+    if not is_safe_nfc_asset_path(entry):
+        errors.append("entry must be a safe NFC-normalized relative POSIX path")
+
+    if not isinstance(data["deliveryMode"], str) or data["deliveryMode"] not in ARTIFACT_DELIVERY_MODES:
+        errors.append(f"invalid deliveryMode: {data['deliveryMode']!r}")
+
+    thumbnail = data.get("thumbnail")
+    if "thumbnail" in data:
+        if thumbnail is None or not is_safe_nfc_asset_path(thumbnail):
+            errors.append("thumbnail must be a safe NFC-normalized relative POSIX path (never null)")
+
+    assets = data["assets"]
+    exact_paths: set[str] = set()
+    folded_paths: set[str] = set()
+    if not isinstance(assets, list) or not (1 <= len(assets) <= 4096):
+        errors.append("assets must be an array with 1..=4096 items")
+    else:
+        for idx, asset in enumerate(assets):
+            if not isinstance(asset, dict):
+                errors.append(f"assets[{idx}] must be an object")
+                continue
+            akeys = set(asset.keys())
+            req = {"path", "mediaType", "sha256", "sizeBytes"}
+            if akeys != req:
+                errors.append(f"assets[{idx}] has invalid keys: {sorted(akeys)}")
+                continue
+            apath = asset["path"]
+            if not is_safe_nfc_asset_path(apath):
+                errors.append(f"assets[{idx}].path must be a safe NFC-normalized relative POSIX path")
+            else:
+                folded = apath.casefold()
+                if folded in folded_paths:
+                    errors.append(f"assets[{idx}].path collides under case-folding: {apath!r}")
+                folded_paths.add(folded)
+                exact_paths.add(apath)
+            mt = asset["mediaType"]
+            if not isinstance(mt, str) or not (3 <= len(mt) <= 128) or not ARTIFACT_MEDIA_TYPE_RE.match(mt):
+                errors.append(f"assets[{idx}].mediaType must be a valid MIME type")
+            digest = asset["sha256"]
+            if not isinstance(digest, str) or not ARTIFACT_SHA256_RE.match(digest):
+                errors.append(f"assets[{idx}].sha256 must be 64 lowercase hex chars")
+            size = asset["sizeBytes"]
+            if not is_strict_int(size) or not (0 <= size <= UINT64_MAX):
+                errors.append(f"assets[{idx}].sizeBytes must be a non-negative uint64 integer")
+
+    if isinstance(entry, str) and exact_paths and entry not in exact_paths:
+        errors.append(f"entry path {entry!r} does not exist in assets")
+    if isinstance(thumbnail, str) and exact_paths and thumbnail not in exact_paths:
+        errors.append(f"thumbnail path {thumbnail!r} does not exist in assets")
+
+    csp = data["csp"]
+    if not isinstance(csp, dict) or set(csp.keys()) != {"scriptHashes", "styleHashes"}:
+        errors.append("csp must be an object with exact keys scriptHashes and styleHashes")
+    else:
+        for hfield in ("scriptHashes", "styleHashes"):
+            hashes = csp[hfield]
+            if not isinstance(hashes, list) or len(hashes) > 256:
+                errors.append(f"csp.{hfield} must be an array with at most 256 items")
+                continue
+            seen: set[str] = set()
+            for idx, h in enumerate(hashes):
+                if not isinstance(h, str) or not (8 <= len(h) <= 128) or not ARTIFACT_CSP_HASH_RE.match(h):
+                    errors.append(f"csp.{hfield}[{idx}] must match ^sha256-[A-Za-z0-9+/]+={{0,2}}$")
+                elif h in seen:
+                    errors.append(f"csp.{hfield}[{idx}] duplicate hash {h!r}")
+                else:
+                    seen.add(h)
+
+    if "hostCapabilities" in data:
+        hc = data["hostCapabilities"]
+        if not isinstance(hc, dict):
+            errors.append("hostCapabilities must be an object (never null)")
+        else:
+            hc_extra = set(hc.keys()) - {"required", "optional"}
+            if hc_extra:
+                errors.append(f"hostCapabilities unexpected fields: {sorted(hc_extra)}")
+            seen_ids: set[str] = set()
+            for bucket in ("required", "optional"):
+                if bucket not in hc:
+                    continue
+                entries = hc[bucket]
+                if not isinstance(entries, list) or len(entries) > 128:
+                    errors.append(f"hostCapabilities.{bucket} must be an array with at most 128 items (never null)")
+                    continue
+                for idx, item in enumerate(entries):
+                    if not isinstance(item, dict):
+                        errors.append(f"hostCapabilities.{bucket}[{idx}] must be an object")
+                        continue
+                    ikeys = set(item.keys())
+                    if not {"id", "kind"}.issubset(ikeys) or (ikeys - {"id", "kind", "versionRange", "purpose"}):
+                        errors.append(f"hostCapabilities.{bucket}[{idx}] has invalid keys: {sorted(ikeys)}")
+                        continue
+                    cid = item["id"]
+                    if not isinstance(cid, str) or not ARTIFACT_CAPABILITY_ID_RE.match(cid):
+                        errors.append(f"hostCapabilities.{bucket}[{idx}].id invalid")
+                    elif cid in seen_ids:
+                        errors.append(f"hostCapabilities.{bucket}[{idx}].id duplicates {cid!r}")
+                    else:
+                        seen_ids.add(cid)
+                    kind = item["kind"]
+                    if not isinstance(kind, str) or kind not in ARTIFACT_CAPABILITY_KINDS:
+                        errors.append(f"hostCapabilities.{bucket}[{idx}].kind invalid: {kind!r}")
+                    if "versionRange" in item:
+                        vr = item["versionRange"]
+                        if not isinstance(vr, str) or not _is_semver_range_syntax(vr):
+                            errors.append(f"hostCapabilities.{bucket}[{idx}].versionRange must be a valid SemVer range")
+                    if "purpose" in item:
+                        if item["purpose"] is None:
+                            errors.append(f"hostCapabilities.{bucket}[{idx}].purpose must not be null")
+                        else:
+                            _check_non_empty_len(errors, f"hostCapabilities.{bucket}[{idx}].purpose", item["purpose"], 512)
+
+    return errors
+
+
+def validate_artifact_reference_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing ArtifactReferenceV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["artifact reference must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ARTIFACT_REFERENCE_REQUIRED - keys
+    extra = keys - (ARTIFACT_REFERENCE_REQUIRED | ARTIFACT_REFERENCE_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ARTIFACT_REFERENCE_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ARTIFACT_REFERENCE_SCHEMA_VERSION!r}")
+    if not isinstance(data["artifactId"], str) or not ARTIFACT_ID_RE.match(data["artifactId"]):
+        errors.append("artifactId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    _check_non_empty_len(errors, "revision", data["revision"], 128)
+    _check_non_empty_len(errors, "title", data["title"], 256)
+    if "summary" in data:
+        if data["summary"] is None:
+            errors.append("summary must be omitted rather than null")
+        else:
+            _check_non_empty_len(errors, "summary", data["summary"], 2048)
+
+    if not isinstance(data["bundleDigest"], str) or not ARTIFACT_DIGEST_RE.match(data["bundleDigest"]):
+        errors.append("bundleDigest must match ^sha256:[0-9a-f]{64}$")
+    if not is_safe_nfc_asset_path(data["entry"]):
+        errors.append("entry must be a safe NFC-normalized relative POSIX path")
+    if not isinstance(data["deliveryMode"], str) or data["deliveryMode"] not in ARTIFACT_DELIVERY_MODES:
+        errors.append(f"invalid deliveryMode: {data['deliveryMode']!r}")
+    if data["sandboxProfile"] != "opaque-origin":
+        errors.append("sandboxProfile must equal 'opaque-origin'")
+
+    if "thumbnailUrl" in data and "thumbnailAsset" in data:
+        errors.append("thumbnailUrl and thumbnailAsset are mutually exclusive")
+    if "thumbnailUrl" in data:
+        url = data["thumbnailUrl"]
+        if not isinstance(url, str) or not (8 <= len(url) <= 2048) or not ARTIFACT_HTTP_URL_RE.match(url):
+            errors.append("thumbnailUrl must be an HTTP(S) URI <= 2048 chars")
+    if "thumbnailAsset" in data:
+        if not is_safe_nfc_asset_path(data["thumbnailAsset"]):
+            errors.append("thumbnailAsset must be a safe NFC-normalized relative POSIX path")
+    if "launchUrl" in data:
+        url = data["launchUrl"]
+        if not isinstance(url, str) or not (8 <= len(url) <= 2048) or not ARTIFACT_HTTP_URL_RE.match(url):
+            errors.append("launchUrl must be an HTTP(S) URI <= 2048 chars")
+
+    if "requiredHostCapabilities" in data:
+        caps = data["requiredHostCapabilities"]
+        if not isinstance(caps, list) or len(caps) > 128:
+            errors.append("requiredHostCapabilities must be an array with at most 128 items")
+        else:
+            seen: set[str] = set()
+            for idx, cid in enumerate(caps):
+                if not isinstance(cid, str) or not ARTIFACT_CAPABILITY_ID_RE.match(cid):
+                    errors.append(f"requiredHostCapabilities[{idx}] invalid capability id")
+                elif cid in seen:
+                    errors.append(f"requiredHostCapabilities[{idx}] duplicate capability id {cid!r}")
+                else:
+                    seen.add(cid)
+
+    if "createdAt" in data and not is_rfc3339(data["createdAt"]):
+        errors.append("createdAt must be a valid RFC 3339 date-time string")
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -1650,6 +1948,12 @@ def main() -> int:
     if not APPROVAL_CONTRACT_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {APPROVAL_CONTRACT_SCHEMA_PATH}")
         return 1
+    if not ARTIFACT_MANIFEST_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {ARTIFACT_MANIFEST_SCHEMA_PATH}")
+        return 1
+    if not ARTIFACT_REFERENCE_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {ARTIFACT_REFERENCE_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -1719,6 +2023,28 @@ def main() -> int:
         if required_def not in ac_defs:
             failures.append(f"approval-contract schema missing $defs.{required_def}")
 
+    artifact_manifest_schema = json.loads(ARTIFACT_MANIFEST_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if artifact_manifest_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"artifact-manifest schema $schema must be {DRAFT_2020_12}")
+    am_defs = artifact_manifest_schema.get("$defs", {})
+    for required_def in (
+        "ArtifactManifestV1",
+        "ArtifactAssetV1",
+        "ArtifactCspV1",
+        "HostCapabilitiesV1",
+        "HostCapabilityEntryV1",
+    ):
+        if required_def not in am_defs:
+            failures.append(f"artifact-manifest schema missing $defs.{required_def}")
+
+    artifact_reference_schema = json.loads(ARTIFACT_REFERENCE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if artifact_reference_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"artifact-reference schema $schema must be {DRAFT_2020_12}")
+    ar_defs = artifact_reference_schema.get("$defs", {})
+    for required_def in ("ArtifactReferenceV1", "BundleDigest", "SandboxProfile"):
+        if required_def not in ar_defs:
+            failures.append(f"artifact-reference schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -1729,6 +2055,8 @@ def main() -> int:
     session_status_validator = None
     encrypted_sync_validator = None
     approval_contract_validator = None
+    artifact_manifest_validator = None
+    artifact_reference_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -1739,6 +2067,8 @@ def main() -> int:
         Draft202012Validator.check_schema(session_launch_schema)
         Draft202012Validator.check_schema(encrypted_sync_schema)
         Draft202012Validator.check_schema(approval_contract_schema)
+        Draft202012Validator.check_schema(artifact_manifest_schema)
+        Draft202012Validator.check_schema(artifact_reference_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -1777,6 +2107,12 @@ def main() -> int:
         )
         approval_contract_validator = Draft202012Validator(
             approval_contract_schema, format_checker=format_checker
+        )
+        artifact_manifest_validator = Draft202012Validator(
+            artifact_manifest_schema, format_checker=format_checker
+        )
+        artifact_reference_validator = Draft202012Validator(
+            artifact_reference_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -1868,6 +2204,24 @@ def main() -> int:
         min_invalid=6,
         failures=failures,
     )
+    am_valid, am_invalid = run_fixture_suite(
+        label="artifact-manifest",
+        valid_dir=ARTIFACT_MANIFEST_VALID_DIR,
+        invalid_dir=ARTIFACT_MANIFEST_INVALID_DIR,
+        stdlib_fn=validate_artifact_manifest_stdlib,
+        js_validator=artifact_manifest_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+    ar_valid, ar_invalid = run_fixture_suite(
+        label="artifact-reference",
+        valid_dir=ARTIFACT_REFERENCE_VALID_DIR,
+        invalid_dir=ARTIFACT_REFERENCE_INVALID_DIR,
+        stdlib_fn=validate_artifact_reference_stdlib,
+        js_validator=artifact_reference_validator,
+        min_invalid=3,
+        failures=failures,
+    )
 
     sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not sl_crossfield_files:
@@ -1934,6 +2288,8 @@ def main() -> int:
         f"{ss_valid} valid / {ss_invalid} invalid session statuses, "
         f"{es_valid} valid / {es_invalid} invalid encrypted sync envelopes, "
         f"{ac_valid} valid / {ac_invalid} invalid approval contracts, "
+        f"{am_valid} valid / {am_invalid} invalid artifact manifests, "
+        f"{ar_valid} valid / {ar_invalid} invalid artifact references, "
         f"compatibility.json OK)."
     )
     return 0
