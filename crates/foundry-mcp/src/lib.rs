@@ -19,7 +19,8 @@ use foundry_stop_hook::{
 };
 use foundry_validator::{
     CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility,
-    validate_approval_contract_value, validate_compatibility,
+    validate_approval_contract_value, validate_artifact_manifest_value,
+    validate_artifact_reference_value, validate_compatibility,
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -443,6 +444,8 @@ impl FoundryMcpServer {
             "foundry_validate_session_launch" => call_validate_session_launch(&mut args),
             "foundry_validate_encrypted_sync" => call_validate_encrypted_sync(&mut args),
             "foundry_validate_approval_contract" => call_validate_approval_contract(&mut args),
+            "foundry_validate_artifact_manifest" => call_validate_artifact_manifest(&mut args),
+            "foundry_validate_artifact_reference" => call_validate_artifact_reference(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
             other => {
                 return json_rpc_error(
@@ -696,12 +699,34 @@ fn call_validate_encrypted_sync(args: &mut Map<String, Value>) -> Result<(bool, 
 }
 
 fn call_validate_approval_contract(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    call_value_validator(args, "approval-contract", validate_approval_contract_value)
+}
+
+fn call_validate_artifact_manifest(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    call_value_validator(args, "artifact-manifest", validate_artifact_manifest_value)
+}
+
+fn call_validate_artifact_reference(
+    args: &mut Map<String, Value>,
+) -> Result<(bool, Value), String> {
+    call_value_validator(
+        args,
+        "artifact-reference",
+        validate_artifact_reference_value,
+    )
+}
+
+fn call_value_validator(
+    args: &mut Map<String, Value>,
+    kind: &str,
+    validator: fn(&Value) -> Result<(), Vec<String>>,
+) -> Result<(bool, Value), String> {
     const MAX_MCP_ERRORS: usize = 32;
     let payload = args
         .remove("payload")
         .ok_or_else(|| "missing required argument 'payload'".to_string())?;
-    match validate_approval_contract_value(&payload) {
-        Ok(()) => Ok((false, json!({ "valid": true, "kind": "approval-contract" }))),
+    match validator(&payload) {
+        Ok(()) => Ok((false, json!({ "valid": true, "kind": kind }))),
         Err(errors) => {
             let truncated = errors.len() > MAX_MCP_ERRORS;
             let mut capped: Vec<String> = errors
@@ -714,7 +739,7 @@ fn call_validate_approval_contract(args: &mut Map<String, Value>) -> Result<(boo
             }
             Ok((
                 true,
-                json!({ "valid": false, "kind": "approval-contract", "errors": capped }),
+                json!({ "valid": false, "kind": kind, "errors": capped }),
             ))
         }
     }
@@ -796,6 +821,32 @@ fn tool_definitions() -> Value {
         {
             "name": "foundry_validate_approval_contract",
             "description": "Validate a StructuredApprovalRequest or StructuredApprovalDecision JSON payload against agent-resource.approval-contract.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_artifact_manifest",
+            "description": "Validate an ArtifactManifestV1 JSON payload against agent-foundry.artifact-manifest.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_artifact_reference",
+            "description": "Validate an ArtifactReferenceV1 JSON payload against agent-foundry.artifact-reference.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
             "inputSchema": {
                 "type": "object",
                 "required": ["payload"],

@@ -20,6 +20,10 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_encrypted_sync_envelopes >= 7);
     assert!(summary.valid_approval_contracts >= 3);
     assert!(summary.invalid_approval_contracts >= 6);
+    assert!(summary.valid_artifact_manifests >= 2);
+    assert!(summary.invalid_artifact_manifests >= 4);
+    assert!(summary.valid_artifact_references >= 2);
+    assert!(summary.invalid_artifact_references >= 3);
     assert!(summary.compatibility_ok);
 }
 
@@ -67,6 +71,18 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaPath": "schemas/approval-contract-v1.schema.json",
                 "specPath": null
             },
+            "artifact-manifest-v1": {
+                "schemaVersion": "agent-foundry.artifact-manifest.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/artifact-manifest-v1.schema.json",
+                "specPath": null
+            },
+            "artifact-reference-v1": {
+                "schemaVersion": "agent-foundry.artifact-reference.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/artifact-reference-v1.schema.json",
+                "specPath": null
+            },
             "compatibility-v1": {
                 "schemaVersion": "agent-foundry.compatibility.v1",
                 "version": "1.0.0",
@@ -82,7 +98,8 @@ fn compatibility_accepts_sibling_repo_manifest() {
             "agent-compaction": { "repository": "ergondev/agent-compaction", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
             "agent-depot": { "repository": "ergondev/agent-depot", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
             "agent-dots": { "repository": "ergondev/agent-dots", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
-            "agent-surfaces": { "repository": "ergondev/agent-surfaces", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] }
+            "agent-surfaces": { "repository": "ergondev/agent-surfaces", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
+            "agent-artifacts": { "repository": "ergondev/agent-artifacts", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["artifact-manifest-v1", "artifact-reference-v1", "compatibility-v1"] }
         }
     }"#;
     let parsed: foundry_validator::CompatibilityManifestV1 =

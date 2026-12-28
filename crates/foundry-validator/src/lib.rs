@@ -2,8 +2,10 @@
 //! `compatibility.json`.
 
 pub mod approval_contract;
+pub mod artifact_contracts;
 
 pub use approval_contract::validate_approval_contract_value;
+pub use artifact_contracts::{validate_artifact_manifest_value, validate_artifact_reference_value};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,6 +57,8 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "session-launch-v1",
     "encrypted-sync-v1",
     "approval-contract-v1",
+    "artifact-manifest-v1",
+    "artifact-reference-v1",
     "compatibility-v1",
 ];
 
@@ -68,6 +72,7 @@ pub const REQUIRED_PEERS: &[&str] = &[
     "agent-depot",
     "agent-dots",
     "agent-surfaces",
+    "agent-artifacts",
 ];
 
 /// Supported contract kinds accepted by `foundry-validate validate <kind> <path|->`.
@@ -81,6 +86,8 @@ pub enum ContractKind {
     SessionStatus,
     EncryptedSyncEnvelope,
     ApprovalContract,
+    ArtifactManifest,
+    ArtifactReference,
     Compatibility,
 }
 
@@ -97,9 +104,11 @@ impl std::str::FromStr for ContractKind {
             "session-status" => Ok(Self::SessionStatus),
             "encrypted-sync" | "encrypted-sync-envelope" => Ok(Self::EncryptedSyncEnvelope),
             "approval-contract" | "approval-contract-v1" => Ok(Self::ApprovalContract),
+            "artifact-manifest" | "artifact-manifest-v1" => Ok(Self::ArtifactManifest),
+            "artifact-reference" | "artifact-reference-v1" => Ok(Self::ArtifactReference),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|compatibility)"
             )),
         }
     }
@@ -424,6 +433,10 @@ pub struct RepoCheckSummary {
     pub invalid_encrypted_sync_envelopes: usize,
     pub valid_approval_contracts: usize,
     pub invalid_approval_contracts: usize,
+    pub valid_artifact_manifests: usize,
+    pub invalid_artifact_manifests: usize,
+    pub valid_artifact_references: usize,
+    pub invalid_artifact_references: usize,
     pub compatibility_ok: bool,
 }
 
@@ -784,6 +797,14 @@ pub fn validate_bytes(
             let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
             validate_approval_contract_value(&parsed.0).map_err(ValidatorError::Invalid)
         }
+        ContractKind::ArtifactManifest => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_artifact_manifest_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
+        ContractKind::ArtifactReference => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_artifact_reference_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -940,6 +961,24 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         &mut failures,
     )?;
 
+    let am_root = root.join("schemas/fixtures/artifact-manifest-v1");
+    let (valid_artifact_manifests, invalid_artifact_manifests) = check_suite(
+        "artifact-manifest",
+        &am_root.join("valid"),
+        &am_root.join("invalid"),
+        ContractKind::ArtifactManifest,
+        &mut failures,
+    )?;
+
+    let ar_root = root.join("schemas/fixtures/artifact-reference-v1");
+    let (valid_artifact_references, invalid_artifact_references) = check_suite(
+        "artifact-reference",
+        &ar_root.join("valid"),
+        &ar_root.join("invalid"),
+        ContractKind::ArtifactReference,
+        &mut failures,
+    )?;
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -970,6 +1009,10 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_encrypted_sync_envelopes,
         valid_approval_contracts,
         invalid_approval_contracts,
+        valid_artifact_manifests,
+        invalid_artifact_manifests,
+        valid_artifact_references,
+        invalid_artifact_references,
         compatibility_ok,
     })
 }

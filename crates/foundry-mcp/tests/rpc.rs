@@ -35,6 +35,8 @@ fn initialize_and_tools_list() {
             "foundry_validate_session_launch",
             "foundry_validate_encrypted_sync",
             "foundry_validate_approval_contract",
+            "foundry_validate_artifact_manifest",
+            "foundry_validate_artifact_reference",
             "foundry_compatibility",
         ]
     );
