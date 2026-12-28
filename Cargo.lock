@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-delivery"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-encrypted-sync"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "age",
  "base64 0.22.1",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-mcp"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "foundry-delivery",
  "foundry-encrypted-sync",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-session"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-stop-hook"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "foundry-validator"
-version = "0.2.0"
+version = "0.5.0"
 dependencies = [
  "foundry-delivery",
  "foundry-encrypted-sync",
