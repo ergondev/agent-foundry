@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "unicode-case-collision",
+  "title": "Unicode Case Collision Test",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "deliveryMode": "multi-file",
+  "assets": [
+    {
+      "path": "index.html",
+      "mediaType": "text/html",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sizeBytes": 256
+    },
+    {
+      "path": "straße.js",
+      "mediaType": "application/javascript",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sizeBytes": 512
+    },
+    {
+      "path": "STRASSE.js",
+      "mediaType": "application/javascript",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sizeBytes": 512
+    }
+  ],
+  "csp": {
+    "scriptHashes": [],
+    "styleHashes": []
+  }
+}

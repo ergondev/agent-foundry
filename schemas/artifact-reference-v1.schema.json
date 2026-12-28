@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ergondev/agent-foundry/schemas/artifact-reference-v1.schema.json",
   "title": "Agent Foundry Artifact Reference (v1)",
-  "description": "Canonical JSON Schema Draft 2020-12 contract for ArtifactReferenceV1 (agent-foundry.artifact-reference.v1). Transcript card and viewer launch payload consumed by UI kits and host runtimes.",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for ArtifactReferenceV1 (agent-foundry.artifact-reference.v1). Transcript card and viewer launch payload consumed by UI kits and host runtimes. Consumers MUST also run the semantic/cross-field validator for NFC path checks, strict URL checks, and exact RFC 3339 validation.",
   "$ref": "#/$defs/ArtifactReferenceV1",
   "$defs": {
     "ArtifactId": {
@@ -17,11 +17,11 @@
       "maxLength": 128,
       "pattern": "\\S"
     },
-    "NonEmptyString256": {
+    "TitleString256": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "\\S"
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$"
     },
     "NonEmptyString2048": {
       "type": "string",
@@ -39,7 +39,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^(?!/)(?!.*\\\\)(?!.*\\u0000)(?!.*//)(?!\\./)(?!\\.\\./)(?!.*(?:/\\.|/\\.\\.)(?:/|$))(?!\\.$)(?!\\.\\.$)\\S.*$"
+      "pattern": "^(?!\\s)(?!.*\\s$)(?!/)(?!.*/$)(?!.*[:\\\\\\u0000-\\u001F\\u007F-\\u009F\\u202A-\\u202E\\u2066-\\u2069])(?!.*//)(?!\\./)(?!\\.\\./)(?!.*(?:/\\.|/\\.\\.)(?:/|$))(?!\\.$)(?!\\.\\.$)(?!.*(?:^\\s|\\s/|/\\s)).+$"
     },
     "DeliveryMode": {
       "type": "string",
@@ -52,12 +52,12 @@
       "type": "string",
       "const": "opaque-origin"
     },
-    "HttpUrl": {
+    "HttpsUrl": {
       "type": "string",
       "format": "uri",
-      "minLength": 8,
+      "minLength": 9,
       "maxLength": 2048,
-      "pattern": "^https?://\\S+$"
+      "pattern": "^https://[^/@?#\\s<>\"'`\\\\\\u0000-\\u001F\\u007F-\\u009F\\u00A0\\u2028\\u2029:]+(?::[0-9]{1,5})?(?:[/?#][^\\s<>\"'`\\\\\\u0000-\\u001F\\u007F-\\u009F\\u00A0\\u2028\\u2029]*)?$"
     },
     "HostCapabilityId": {
       "type": "string",
@@ -90,7 +90,7 @@
           "$ref": "#/$defs/NonEmptyString128"
         },
         "title": {
-          "$ref": "#/$defs/NonEmptyString256"
+          "$ref": "#/$defs/TitleString256"
         },
         "summary": {
           "$ref": "#/$defs/NonEmptyString2048"
@@ -105,7 +105,7 @@
           "$ref": "#/$defs/DeliveryMode"
         },
         "thumbnailUrl": {
-          "$ref": "#/$defs/HttpUrl"
+          "$ref": "#/$defs/HttpsUrl"
         },
         "thumbnailAsset": {
           "$ref": "#/$defs/RelativeAssetPath"
@@ -114,7 +114,7 @@
           "$ref": "#/$defs/SandboxProfile"
         },
         "launchUrl": {
-          "$ref": "#/$defs/HttpUrl"
+          "$ref": "#/$defs/HttpsUrl"
         },
         "requiredHostCapabilities": {
           "type": "array",

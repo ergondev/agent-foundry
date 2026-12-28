@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.artifact-reference.v1",
+  "artifactId": "insecure-url-userinfo",
+  "revision": "1",
+  "title": "Insecure URL With Userinfo",
+  "bundleDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "entry": "index.html",
+  "deliveryMode": "singlefile",
+  "sandboxProfile": "opaque-origin",
+  "launchUrl": "http://user:pass@example.org/index.html"
+}

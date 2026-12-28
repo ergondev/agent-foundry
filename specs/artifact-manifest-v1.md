@@ -17,17 +17,19 @@ This contract intentionally contains **no** user management, authentication, mul
 
 All JSON objects MUST reject unknown fields (`additionalProperties: false`) and duplicate keys. Optional fields MUST be omitted rather than set to `null`.
 
+> **Important:** JSON Schema validation alone is **insufficient**. Consumers MUST run the semantic/cross-field validator (`validate_artifact_manifest_stdlib` or `foundry_validator::validate_artifact_manifest_value`) to enforce Unicode NFC normalization, full Unicode case-folding uniqueness across `assets[].path`, `entry`/`thumbnail` membership in `assets`, cross-bucket capability ID uniqueness, strict `sizeBytes` integer typing (rejecting floats such as `1.0`), and `u64` SemVer bounds.
+
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `schemaVersion` | string | Yes | MUST equal `"agent-foundry.artifact-manifest.v1"`. |
 | `artifactId` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (`1..=128` chars). |
-| `title` | string | Yes | Non-empty, non-whitespace (`\S`), `1..=256` chars. |
+| `title` | string | Yes | Non-empty, non-whitespace (`\S`), `1..=256` chars, no ASCII/C1 control characters (`U+0000..=U+001F`, `U+007F..=U+009F`). |
 | `summary` | string | No | Non-empty, non-whitespace (`\S`), `1..=2048` chars. Never `null`. |
-| `version` | string | Yes | Valid SemVer 2.0.0 string (`5..=128` chars). |
+| `version` | string | Yes | Valid SemVer 2.0.0 string with ASCII digits only (`5..=128` chars). |
 | `entry` | string | Yes | Safe NFC-normalized relative POSIX path (`1..=512` chars). MUST match an entry in `assets`. |
 | `deliveryMode` | string | Yes | Exact enum: `"singlefile"` or `"multi-file"`. |
 | `thumbnail` | string | No | Safe NFC-normalized relative POSIX path (`1..=512` chars). When present, MUST match an entry in `assets`. Never `null`. |
-| `assets` | object[] | Yes | `1..=4096` `ArtifactAssetV1` entries with unique case-folded paths. |
+| `assets` | object[] | Yes | `1..=4096` `ArtifactAssetV1` entries with unique full-Unicode case-folded paths. |
 | `csp` | object | Yes | `ArtifactCspV1` containing `scriptHashes` and `styleHashes`. |
 | `hostCapabilities` | object | No | `HostCapabilitiesV1` declaring `required` and/or `optional` host-registered entries. Never `null`. |
 
@@ -36,27 +38,28 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `path` | string | Yes | Safe NFC-normalized relative POSIX path (`1..=512` chars). |
-| `mediaType` | string | Yes | Valid MIME media type (`3..=128` chars), e.g. `text/html; charset=utf-8`. |
+| `mediaType` | string | Yes | Valid MIME media type (`3..=128` chars), e.g. `text/html; charset=utf-8`. Only spaces and tabs (`[ \t]*`) allowed after `;` (no CR/LF). |
 | `sha256` | string | Yes | 64-character lowercase hexadecimal SHA-256 digest of the asset bytes. |
-| `sizeBytes` | integer | Yes | Non-negative `uint64` byte length (`0..=18446744073709551615`). Booleans rejected. |
+| `sizeBytes` | integer | Yes | Non-negative `uint64` byte length (`0..=18446744073709551615`). Booleans, floats (e.g. `1.0`), and `-0` rejected. |
 
 ### 2.2 `ArtifactCspV1`
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
-| `scriptHashes` | string[] | Yes | Up to `256` unique strings matching `^sha256-[A-Za-z0-9+/]+={0,2}$`. |
-| `styleHashes` | string[] | Yes | Up to `256` unique strings matching `^sha256-[A-Za-z0-9+/]+={0,2}$`. |
+| `scriptHashes` | string[] | Yes | Up to `256` unique exact SHA-256 CSP hashes matching `^sha256-[A-Za-z0-9+/]{43}=$` (`51` chars). |
+| `styleHashes` | string[] | Yes | Up to `256` unique exact SHA-256 CSP hashes matching `^sha256-[A-Za-z0-9+/]{43}=$` (`51` chars). |
 
 ## 3. Path Normalization and Collision Rules
 
 Every path field (`entry`, `thumbnail`, and `assets[].path`) MUST satisfy:
 
-1. Length `1..=512` Unicode scalar values, containing at least one non-whitespace character.
-2. Relative POSIX form: no leading `/`, no backslashes (`\`), no NUL bytes (`\0`), no empty segments (`//`), and no `.` or `..` segments.
-3. Unicode **NFC** normalized. Non-NFC paths (for example NFD combining sequences that differ from their NFC form) are rejected to avoid cross-platform mismatches.
-4. Unique under Unicode case-folding across `assets`. Two entries such as `assets/Logo.png` and `assets/logo.png` are rejected to avoid collisions on case-insensitive filesystems.
-5. `entry` MUST exist in `assets` by exact path match.
-6. If `thumbnail` is present, it MUST exist in `assets` by exact path match.
+1. Length `1..=512` Unicode scalar values, containing at least one non-whitespace character, with no leading or trailing whitespace on the path or any segment.
+2. Relative POSIX form: no leading `/`, no trailing `/`, no backslashes (`\`), no colons (`:`, blocking Windows drive letters and alternate data streams), no empty segments (`//`), and no `.` or `..` segments.
+3. No ASCII/C1 control characters (`U+0000..=U+001F`, `U+007F..=U+009F`) and no Unicode bidirectional override/isolate characters (`U+202A..=U+202E`, `U+2066..=U+2069`).
+4. Unicode **NFC** normalized (verified via full UAX #15 NFC check, rejecting decomposed sequences such as Cyrillic `и` + U+0306, U+212B, and U+2126 while accepting valid NFC sequences such as `x` + U+0301).
+5. Unique under full Unicode case-folding (C+F, matching Python `str.casefold()`) across `assets`. Collisions such as `assets/Logo.png`/`assets/logo.png`, `ſ`/`s`, `ﬀ`/`ff`, `ς`/`σ`, `µ`/`μ`, and `straße.js`/`STRASSE.js` are rejected.
+6. `entry` MUST exist in `assets` by exact path match.
+7. If `thumbnail` is present, it MUST exist in `assets` by exact path match.
 
 ## 4. Host-Registered Capability Catalogue (`hostCapabilities`)
 
@@ -91,7 +94,7 @@ Artifacts often need embedded libraries, SDKs, APIs, or tools supplied by the ho
 | --- | --- | --- | --- |
 | `id` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (`1..=128` chars). |
 | `kind` | string | Yes | Exact enum: `"library"`, `"sdk"`, `"api"`, or `"tool"`. |
-| `versionRange` | string | No | Valid SemVer version requirement (`1..=128` chars). Never `null`. |
+| `versionRange` | string | No | Valid SemVer comparator range (`*` alone, or `1..=32` comma-separated strict `MAJOR.MINOR.PATCH` comparators with optional `>=`, `<=`, `>`, `<`, `=`, `^`, `~` prefix, ASCII digits, no leading zeros, `u64` component bounds). Never `null`. |
 | `purpose` | string | No | Human-readable rationale (`1..=512` chars). Never `null`. |
 
 ### 4.2 Discovery and Pre-Launch Verification

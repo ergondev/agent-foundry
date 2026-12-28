@@ -962,13 +962,27 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     )?;
 
     let am_root = root.join("schemas/fixtures/artifact-manifest-v1");
-    let (valid_artifact_manifests, invalid_artifact_manifests) = check_suite(
+    let (valid_artifact_manifests, mut invalid_artifact_manifests) = check_suite(
         "artifact-manifest",
         &am_root.join("valid"),
         &am_root.join("invalid"),
         ContractKind::ArtifactManifest,
         &mut failures,
     )?;
+    let am_crossfield_files = json_files(&am_root.join("crossfield-invalid"))?;
+    if am_crossfield_files.is_empty() {
+        failures.push("artifact-manifest-crossfield: no fixtures found".to_string());
+    }
+    for path in &am_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::ArtifactManifest, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID artifact-manifest-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_artifact_manifests += am_crossfield_files.len();
 
     let ar_root = root.join("schemas/fixtures/artifact-reference-v1");
     let (valid_artifact_references, invalid_artifact_references) = check_suite(

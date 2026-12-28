@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "crlf-media-type",
+  "title": "CRLF Media Type Test",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "deliveryMode": "singlefile",
+  "assets": [
+    {
+      "path": "index.html",
+      "mediaType": "text/html;\r\n\r\na=b",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sizeBytes": 128
+    }
+  ],
+  "csp": {
+    "scriptHashes": [],
+    "styleHashes": []
+  }
+}

@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 
 use semver::{Version, VersionReq};
 use serde_json::{Map, Value};
+use unicase::UniCase;
+use unicode_normalization::is_nfc;
 
 use crate::approval_contract::is_valid_rfc3339;
-use crate::is_safe_relative_path;
 
 const MAX_VALIDATION_ERRORS: usize = 32;
 const MAX_ECHOED_CHARS: usize = 64;
@@ -120,11 +121,30 @@ fn check_keys(
     errors.len() >= MAX_VALIDATION_ERRORS
 }
 
+fn has_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c as u32) <= 0x1F || (0x7F..=0x9F).contains(&(c as u32)))
+}
+
+fn has_bidi_override(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        (0x202A..=0x202E).contains(&u) || (0x2066..=0x2069).contains(&u)
+    })
+}
+
 fn is_non_empty_len(val: &Value, max_chars: usize) -> bool {
     let Some(s) = val.as_str() else {
         return false;
     };
     !s.is_empty() && s.chars().count() <= max_chars && s.chars().any(|c| !c.is_whitespace())
+}
+
+fn is_valid_title(val: &Value) -> bool {
+    let Some(s) = val.as_str() else {
+        return false;
+    };
+    is_non_empty_len(val, 256) && !has_control_chars(s)
 }
 
 fn is_valid_artifact_id(s: &str) -> bool {
@@ -165,21 +185,17 @@ fn is_valid_bundle_digest(s: &str) -> bool {
 }
 
 fn is_valid_csp_hash(s: &str) -> bool {
-    if !(8..=128).contains(&s.len()) {
+    if s.len() != 51 {
         return false;
     }
     let Some(rest) = s.strip_prefix("sha256-") else {
         return false;
     };
-    let trimmed = if let Some(t) = rest.strip_suffix("==") {
-        t
-    } else if let Some(t) = rest.strip_suffix('=') {
-        t
-    } else {
-        rest
+    let Some(payload) = rest.strip_suffix('=') else {
+        return false;
     };
-    !trimmed.is_empty()
-        && trimmed
+    payload.len() == 43
+        && payload
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
@@ -213,7 +229,7 @@ fn is_valid_media_type(s: &str) -> bool {
         return false;
     }
     for param in parts {
-        let trimmed = param.trim_start();
+        let trimmed = param.trim_start_matches([' ', '\t']);
         let Some((k, v)) = trimmed.split_once('=') else {
             return false;
         };
@@ -232,47 +248,112 @@ fn is_valid_media_type(s: &str) -> bool {
     true
 }
 
-fn is_valid_http_url(s: &str) -> bool {
-    (8..=2048).contains(&s.len())
-        && (s.starts_with("http://") || s.starts_with("https://"))
-        && s.bytes().all(|b| !b.is_ascii_whitespace())
+fn is_disallowed_url_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\')
+        || (c as u32) <= 0x1F
+        || (0x7F..=0x9F).contains(&(c as u32))
+        || matches!(c, '\u{00A0}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Checks whether a string is likely NFC-normalized without external crates.
-/// ASCII strings are always NFC; non-ASCII strings reject combining diacritical
-/// marks in the canonical Latin combining block (`U+0300..=U+036F`) following
-/// non-combining base characters when the base is ASCII Latin (common NFD form).
-fn is_safe_nfc_asset_path(s: &str) -> bool {
-    if !is_safe_relative_path(s) || s.chars().count() > 512 {
+fn is_valid_https_url(s: &str) -> bool {
+    let char_len = s.chars().count();
+    if !(9..=2048).contains(&char_len) {
         return false;
     }
-    if s.is_ascii() {
-        return true;
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    if s.chars().any(is_disallowed_url_char) {
+        return false;
     }
-    let mut prev: Option<char> = None;
-    for ch in s.chars() {
-        if ('\u{0300}'..='\u{036F}').contains(&ch) && prev.is_some_and(|p| p.is_ascii_alphabetic())
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !authority.is_empty(),
+    }
+}
+
+fn is_safe_nfc_asset_path(s: &str) -> bool {
+    let char_len = s.chars().count();
+    if char_len == 0 || char_len > 512 {
+        return false;
+    }
+    if s.chars().next().is_some_and(char::is_whitespace)
+        || s.chars().next_back().is_some_and(char::is_whitespace)
+    {
+        return false;
+    }
+    if s.starts_with('/') || s.ends_with('/') || s.contains('\\') || s.contains(':') {
+        return false;
+    }
+    if has_control_chars(s) || has_bidi_override(s) {
+        return false;
+    }
+    for seg in s.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.chars().next().is_some_and(char::is_whitespace)
+            || seg.chars().next_back().is_some_and(char::is_whitespace)
         {
             return false;
         }
-        prev = Some(ch);
     }
-    true
+    is_nfc(s)
 }
 
-fn casefold_key(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            'ß' | 'ẞ' => out.push_str("ss"),
-            other => {
-                for lc in other.to_lowercase() {
-                    out.push(lc);
-                }
-            }
+fn is_strict_semver_version(s: &str) -> bool {
+    (5..=128).contains(&s.len()) && s.is_ascii() && Version::parse(s).is_ok()
+}
+
+fn is_strict_semver_clause(clause: &str) -> bool {
+    let rest = if let Some(r) = clause
+        .strip_prefix(">=")
+        .or_else(|| clause.strip_prefix("<="))
+    {
+        r
+    } else if let Some(r) = clause
+        .strip_prefix('>')
+        .or_else(|| clause.strip_prefix('<'))
+        .or_else(|| clause.strip_prefix('='))
+        .or_else(|| clause.strip_prefix('^'))
+        .or_else(|| clause.strip_prefix('~'))
+    {
+        r
+    } else {
+        clause
+    };
+    !rest.is_empty() && rest.is_ascii() && Version::parse(rest).is_ok()
+}
+
+fn is_strict_semver_range(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 128 || !s.is_ascii() {
+        return false;
+    }
+    if s == "*" {
+        return true;
+    }
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.is_empty() || parts.len() > 32 {
+        return false;
+    }
+    for part in parts {
+        let trimmed = part.trim_start_matches([' ', '\t']);
+        if !is_strict_semver_clause(trimmed) {
+            return false;
         }
     }
-    out
+    VersionReq::parse(s).is_ok()
 }
 
 /// Validates a parsed JSON value against `agent-foundry.artifact-manifest.v1`.
@@ -299,10 +380,10 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
             "artifactId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$".to_string(),
         );
     }
-    if !truncated && !is_non_empty_len(&obj["title"], 256) {
+    if !truncated && !is_valid_title(&obj["title"]) {
         truncated |= !push_error(
             &mut errors,
-            "title must be a non-empty string <= 256 chars".to_string(),
+            "title must be a non-empty string <= 256 chars without control characters".to_string(),
         );
     }
     if !truncated
@@ -317,11 +398,11 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
     if !truncated
         && !obj["version"]
             .as_str()
-            .is_some_and(|v| v.len() <= 128 && Version::parse(v).is_ok())
+            .is_some_and(is_strict_semver_version)
     {
         truncated |= !push_error(
             &mut errors,
-            "version must be a valid SemVer string <= 128 chars".to_string(),
+            "version must be a valid ASCII SemVer string <= 128 chars".to_string(),
         );
     }
 
@@ -352,7 +433,7 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
     }
 
     let mut exact_paths = BTreeSet::new();
-    let mut folded_paths = BTreeSet::new();
+    let mut folded_paths: BTreeSet<UniCase<&str>> = BTreeSet::new();
     if !truncated {
         match obj["assets"].as_array() {
             Some(arr) if !arr.is_empty() && arr.len() <= 4096 => {
@@ -385,12 +466,11 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
                                 ),
                             );
                         } else {
-                            let folded = casefold_key(p);
-                            if !folded_paths.insert(folded) {
+                            if !folded_paths.insert(UniCase::unicode(p)) {
                                 truncated |= !push_error(
                                     &mut errors,
                                     format!(
-                                        "assets[{idx}].path collides under case-folding: {:?}",
+                                        "assets[{idx}].path collides under Unicode case-folding: {:?}",
                                         sanitize_label(p)
                                     ),
                                 );
@@ -493,7 +573,7 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
                                         truncated |= !push_error(
                                             &mut errors,
                                             format!(
-                                                "csp.{hfield}[{idx}] must match ^sha256-[A-Za-z0-9+/]+={{0,2}}$"
+                                                "csp.{hfield}[{idx}] must match ^sha256-[A-Za-z0-9+/]{{43}}=$"
                                             ),
                                         );
                                     } else if !seen.insert(h.to_string()) {
@@ -607,14 +687,12 @@ pub fn validate_artifact_manifest_value(value: &Value) -> Result<(), Vec<String>
                                 );
                             }
                             if let Some(vr) = eobj.get("versionRange")
-                                && !vr
-                                    .as_str()
-                                    .is_some_and(|s| s.len() <= 128 && VersionReq::parse(s).is_ok())
+                                && !vr.as_str().is_some_and(is_strict_semver_range)
                             {
                                 truncated |= !push_error(
                                     &mut errors,
                                     format!(
-                                        "hostCapabilities.{bucket}[{idx}].versionRange must be a valid SemVer range"
+                                        "hostCapabilities.{bucket}[{idx}].versionRange must be a strict SemVer range"
                                     ),
                                 );
                             }
@@ -676,10 +754,10 @@ pub fn validate_artifact_reference_value(value: &Value) -> Result<(), Vec<String
             "revision must be a non-empty string <= 128 chars".to_string(),
         );
     }
-    if !truncated && !is_non_empty_len(&obj["title"], 256) {
+    if !truncated && !is_valid_title(&obj["title"]) {
         truncated |= !push_error(
             &mut errors,
-            "title must be a non-empty string <= 256 chars".to_string(),
+            "title must be a non-empty string <= 256 chars without control characters".to_string(),
         );
     }
     if !truncated
@@ -728,11 +806,11 @@ pub fn validate_artifact_reference_value(value: &Value) -> Result<(), Vec<String
     }
     if !truncated
         && let Some(url) = obj.get("thumbnailUrl")
-        && !url.as_str().is_some_and(is_valid_http_url)
+        && !url.as_str().is_some_and(is_valid_https_url)
     {
         truncated |= !push_error(
             &mut errors,
-            "thumbnailUrl must be an HTTP(S) URI <= 2048 chars".to_string(),
+            "thumbnailUrl must be a strict HTTPS URI <= 2048 chars".to_string(),
         );
     }
     if !truncated
@@ -746,11 +824,11 @@ pub fn validate_artifact_reference_value(value: &Value) -> Result<(), Vec<String
     }
     if !truncated
         && let Some(url) = obj.get("launchUrl")
-        && !url.as_str().is_some_and(is_valid_http_url)
+        && !url.as_str().is_some_and(is_valid_https_url)
     {
         truncated |= !push_error(
             &mut errors,
-            "launchUrl must be an HTTP(S) URI <= 2048 chars".to_string(),
+            "launchUrl must be a strict HTTPS URI <= 2048 chars".to_string(),
         );
     }
     if !truncated && let Some(caps) = obj.get("requiredHostCapabilities") {
@@ -804,75 +882,163 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn manifest_rejects_nfd_and_case_collision_and_duplicate_capability_ids() {
-        // NFD path: "e\u{0301}" instead of NFC "\u{00e9}"
-        let nfd = json!({
+    fn minimal_manifest(entry: &str, assets: Value) -> Value {
+        json!({
             "schemaVersion": ARTIFACT_MANIFEST_SCHEMA_VERSION,
-            "artifactId": "nfd-test",
-            "title": "NFD Test",
+            "artifactId": "test-bundle",
+            "title": "Test Bundle",
             "version": "1.0.0",
-            "entry": "cafe\u{0301}.html",
-            "deliveryMode": "singlefile",
-            "assets": [{
-                "path": "cafe\u{0301}.html",
-                "mediaType": "text/html",
-                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                "sizeBytes": 10
-            }],
+            "entry": entry,
+            "deliveryMode": "multi-file",
+            "assets": assets,
             "csp": { "scriptHashes": [], "styleHashes": [] }
-        });
-        assert!(validate_artifact_manifest_value(&nfd).is_err());
-
-        // Duplicate capability id across required and optional
-        let dup_cap = json!({
-            "schemaVersion": ARTIFACT_MANIFEST_SCHEMA_VERSION,
-            "artifactId": "dup-cap-test",
-            "title": "Dup Cap",
-            "version": "1.0.0",
-            "entry": "index.html",
-            "deliveryMode": "singlefile",
-            "assets": [{
-                "path": "index.html",
-                "mediaType": "text/html",
-                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                "sizeBytes": 10
-            }],
-            "csp": { "scriptHashes": [], "styleHashes": [] },
-            "hostCapabilities": {
-                "required": [{ "id": "runtime:kv", "kind": "sdk" }],
-                "optional": [{ "id": "runtime:kv", "kind": "sdk" }]
-            }
-        });
-        assert!(validate_artifact_manifest_value(&dup_cap).is_err());
+        })
     }
 
     #[test]
-    fn reference_rejects_javascript_launch_url_and_bad_created_at() {
-        let js_url = json!({
-            "schemaVersion": ARTIFACT_REFERENCE_SCHEMA_VERSION,
-            "artifactId": "js-url",
-            "revision": "1",
-            "title": "JS URL",
-            "bundleDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "entry": "index.html",
-            "deliveryMode": "singlefile",
-            "sandboxProfile": "opaque-origin",
-            "launchUrl": "javascript:alert(1)"
-        });
-        assert!(validate_artifact_reference_value(&js_url).is_err());
+    fn manifest_enforces_real_unicode_nfc() {
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        // Must reject: decomposed Cyrillic и + U+0306, U+212B (Angstrom), U+2126 (Ohm)
+        for bad in ["\u{0438}\u{0306}.html", "\u{212B}.html", "\u{2126}.html"] {
+            let m = minimal_manifest(
+                bad,
+                json!([{ "path": bad, "mediaType": "text/html", "sha256": sha, "sizeBytes": 10 }]),
+            );
+            assert!(
+                validate_artifact_manifest_value(&m).is_err(),
+                "expected non-NFC path {bad:?} to be rejected"
+            );
+        }
+        // Must accept: valid NFC x + U+0301
+        let good = "x\u{0301}.html";
+        let m = minimal_manifest(
+            good,
+            json!([{ "path": good, "mediaType": "text/html", "sha256": sha, "sizeBytes": 10 }]),
+        );
+        assert!(
+            validate_artifact_manifest_value(&m).is_ok(),
+            "expected valid NFC path {good:?} to be accepted"
+        );
+    }
 
-        let bad_ts = json!({
-            "schemaVersion": ARTIFACT_REFERENCE_SCHEMA_VERSION,
-            "artifactId": "bad-ts",
-            "revision": "1",
-            "title": "Bad TS",
-            "bundleDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "entry": "index.html",
-            "deliveryMode": "singlefile",
-            "sandboxProfile": "opaque-origin",
-            "createdAt": "not-a-timestamp"
-        });
-        assert!(validate_artifact_reference_value(&bad_ts).is_err());
+    #[test]
+    fn manifest_enforces_full_unicode_case_folding_collisions() {
+        let sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sha3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        for (a, b) in [
+            ("ſ.js", "s.js"),
+            ("ﬀ.js", "ff.js"),
+            ("ς.js", "σ.js"),
+            ("µ.js", "μ.js"),
+            ("straße.js", "STRASSE.js"),
+        ] {
+            let m = minimal_manifest(
+                "index.html",
+                json!([
+                    { "path": "index.html", "mediaType": "text/html", "sha256": sha1, "sizeBytes": 1 },
+                    { "path": a, "mediaType": "application/javascript", "sha256": sha2, "sizeBytes": 2 },
+                    { "path": b, "mediaType": "application/javascript", "sha256": sha3, "sizeBytes": 3 }
+                ]),
+            );
+            assert!(
+                validate_artifact_manifest_value(&m).is_err(),
+                "expected case-fold collision between {a:?} and {b:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_crlf_media_type_bad_paths_csp_semver_and_float_size() {
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        // CR/LF in mediaType
+        let crlf = minimal_manifest(
+            "index.html",
+            json!([{ "path": "index.html", "mediaType": "text/html;\r\n\r\na=b", "sha256": sha, "sizeBytes": 1 }]),
+        );
+        assert!(validate_artifact_manifest_value(&crlf).is_err());
+
+        // Windows drive, colon, trailing slash, bidi override, leading whitespace
+        for bad_path in [
+            "C:/index.html",
+            "a:b.html",
+            "dir/index.html/",
+            "dir/\u{202E}evil.html",
+            " leading.html",
+        ] {
+            let m = minimal_manifest(
+                bad_path,
+                json!([{ "path": bad_path, "mediaType": "text/html", "sha256": sha, "sizeBytes": 1 }]),
+            );
+            assert!(
+                validate_artifact_manifest_value(&m).is_err(),
+                "expected bad path {bad_path:?} to be rejected"
+            );
+        }
+
+        // Float sizeBytes
+        let float_sz = minimal_manifest(
+            "index.html",
+            json!([{ "path": "index.html", "mediaType": "text/html", "sha256": sha, "sizeBytes": 1.0 }]),
+        );
+        assert!(validate_artifact_manifest_value(&float_sz).is_err());
+
+        // Bad CSP hash length
+        let mut bad_csp = minimal_manifest(
+            "index.html",
+            json!([{ "path": "index.html", "mediaType": "text/html", "sha256": sha, "sizeBytes": 1 }]),
+        );
+        bad_csp["csp"]["scriptHashes"] = json!(["sha256-AAAA"]);
+        assert!(validate_artifact_manifest_value(&bad_csp).is_err());
+
+        // Bad versionRange forms
+        for bad_vr in ["garbage", ">=01.2.3", ">=*", "1.2.3,"] {
+            assert!(
+                !is_strict_semver_range(bad_vr),
+                "expected versionRange {bad_vr:?} to be rejected"
+            );
+        }
+        assert!(is_strict_semver_range("*"));
+        assert!(is_strict_semver_range(">=1.0.0, <2.0.0"));
+        assert!(is_strict_semver_range("^5.0.0"));
+
+        // Control char in title
+        let mut bad_title = minimal_manifest(
+            "index.html",
+            json!([{ "path": "index.html", "mediaType": "text/html", "sha256": sha, "sizeBytes": 1 }]),
+        );
+        bad_title["title"] = json!("bad\u{001C}title");
+        assert!(validate_artifact_manifest_value(&bad_title).is_err());
+    }
+
+    #[test]
+    fn reference_enforces_strict_https_urls_and_char_length() {
+        let base = |url: &str| {
+            json!({
+                "schemaVersion": ARTIFACT_REFERENCE_SCHEMA_VERSION,
+                "artifactId": "ref-test",
+                "revision": "1",
+                "title": "Ref Test",
+                "bundleDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "entry": "index.html",
+                "deliveryMode": "singlefile",
+                "sandboxProfile": "opaque-origin",
+                "launchUrl": url
+            })
+        };
+        for bad in [
+            "http://example.org/a",
+            "https://user:pass@example.org/a",
+            "https://example.org/a<script>",
+            "https://example.org/a\u{00A0}b",
+            "https://example.org/a\u{2028}b",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_artifact_reference_value(&base(bad)).is_err(),
+                "expected bad URL {bad:?} to be rejected"
+            );
+        }
+        assert!(validate_artifact_reference_value(&base("https://example.org/index.html")).is_ok());
     }
 }

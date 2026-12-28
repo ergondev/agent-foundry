@@ -20,10 +20,10 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_encrypted_sync_envelopes >= 7);
     assert!(summary.valid_approval_contracts >= 3);
     assert!(summary.invalid_approval_contracts >= 6);
-    assert!(summary.valid_artifact_manifests >= 2);
-    assert!(summary.invalid_artifact_manifests >= 4);
+    assert!(summary.valid_artifact_manifests >= 3);
+    assert!(summary.invalid_artifact_manifests >= 10);
     assert!(summary.valid_artifact_references >= 2);
-    assert!(summary.invalid_artifact_references >= 3);
+    assert!(summary.invalid_artifact_references >= 5);
     assert!(summary.compatibility_ok);
 }
 

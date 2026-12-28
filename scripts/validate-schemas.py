@@ -59,6 +59,7 @@ ARTIFACT_MANIFEST_SCHEMA_PATH = ROOT / "schemas" / "artifact-manifest-v1.schema.
 ARTIFACT_MANIFEST_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "artifact-manifest-v1"
 ARTIFACT_MANIFEST_VALID_DIR = ARTIFACT_MANIFEST_FIXTURES_DIR / "valid"
 ARTIFACT_MANIFEST_INVALID_DIR = ARTIFACT_MANIFEST_FIXTURES_DIR / "invalid"
+ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR = ARTIFACT_MANIFEST_FIXTURES_DIR / "crossfield-invalid"
 
 ARTIFACT_REFERENCE_SCHEMA_PATH = ROOT / "schemas" / "artifact-reference-v1.schema.json"
 ARTIFACT_REFERENCE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "artifact-reference-v1"
@@ -1528,12 +1529,28 @@ def validate_agent_dots_stdlib(data: object) -> list[str]:
 ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ARTIFACT_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 ARTIFACT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
-ARTIFACT_CSP_HASH_RE = re.compile(r"^sha256-[A-Za-z0-9+/]+={0,2}\Z")
+ARTIFACT_CSP_HASH_RE = re.compile(r"^sha256-[A-Za-z0-9+/]{43}=\Z")
 ARTIFACT_MEDIA_TYPE_RE = re.compile(
-    r"^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:;\s*[a-zA-Z0-9._-]+=[a-zA-Z0-9._+-]+)*\Z"
+    r"^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:;[ \t]*[a-zA-Z0-9._-]+=[a-zA-Z0-9._+-]+)*\Z"
 )
 ARTIFACT_CAPABILITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
-ARTIFACT_HTTP_URL_RE = re.compile(r"^https?://\S+\Z")
+ARTIFACT_SEMVER_ASCII_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z",
+    re.ASCII,
+)
+ARTIFACT_SEMVER_CLAUSE_RE = re.compile(
+    r"^(?:>=|<=|>|<|=|\^|~)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z",
+    re.ASCII,
+)
+ARTIFACT_HTTPS_URL_RE = re.compile(
+    r"^https://[^/@?#\s<>\"'`\\\x00-\x1f\x7f-\x9f\u00a0\u2028\u2029:]+"
+    r"(?::[0-9]{1,5})?"
+    r"(?:[/?#][^\s<>\"'`\\\x00-\x1f\x7f-\x9f\u00a0\u2028\u2029]*)?\Z"
+)
 ARTIFACT_DELIVERY_MODES = frozenset({"singlefile", "multi-file"})
 ARTIFACT_CAPABILITY_KINDS = frozenset({"library", "sdk", "api", "tool"})
 ARTIFACT_MANIFEST_REQUIRED = frozenset(
@@ -1573,20 +1590,71 @@ ARTIFACT_REFERENCE_OPTIONAL = frozenset(
 )
 
 
-def is_safe_nfc_asset_path(value: object) -> bool:
-    if not is_safe_rel_path(value):
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _has_bidi_override(value: str) -> bool:
+    return any(0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069 for ch in value)
+
+
+def _is_valid_title(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and is_non_empty_str(value)
+        and len(value) <= 256
+        and not _has_control_chars(value)
+    )
+
+
+def _is_valid_artifact_https_url(value: object) -> bool:
+    if not isinstance(value, str) or not (9 <= len(value) <= 2048):
         return False
-    assert isinstance(value, str)
+    if any(ch.isspace() for ch in value):
+        return False
+    return bool(ARTIFACT_HTTPS_URL_RE.match(value))
+
+
+def is_safe_nfc_asset_path(value: object) -> bool:
+    if not isinstance(value, str) or not is_non_empty_str(value) or len(value) > 512:
+        return False
+    if value[0].isspace() or value[-1].isspace():
+        return False
+    if value.startswith("/") or value.endswith("/") or "\\" in value or ":" in value:
+        return False
+    if _has_control_chars(value) or _has_bidi_override(value):
+        return False
+    for seg in value.split("/"):
+        if seg in ("", ".", "..") or seg[0].isspace() or seg[-1].isspace():
+            return False
     return unicodedata.is_normalized("NFC", value)
 
 
+def _is_strict_semver_version(value: object) -> bool:
+    if not isinstance(value, str) or not (5 <= len(value) <= 128):
+        return False
+    m = ARTIFACT_SEMVER_ASCII_RE.match(value)
+    if not m:
+        return False
+    return all(int(m.group(i)) <= UINT64_MAX for i in (1, 2, 3))
+
+
 def _is_semver_range_syntax(value: str) -> bool:
-    """Validate simple comma-separated SemVer requirement clauses."""
+    """Validate strict comma-separated SemVer comparator clauses (1..=32) or lone '*'."""
     if not is_non_empty_str(value) or len(value) > 128:
         return False
-    clause_re = re.compile(r"^(?:>=|<=|>|<|=|\^|~)?\s*(\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|\*)\Z")
-    parts = [p.strip() for p in value.split(",")]
-    return bool(parts) and all(bool(clause_re.match(p)) for p in parts)
+    if value == "*":
+        return True
+    parts = [p.lstrip(" \t") for p in value.split(",")]
+    if not (1 <= len(parts) <= 32):
+        return False
+    for part in parts:
+        m = ARTIFACT_SEMVER_CLAUSE_RE.match(part)
+        if not m:
+            return False
+        if not all(int(m.group(i)) <= UINT64_MAX for i in (1, 2, 3)):
+            return False
+    return True
 
 
 def validate_artifact_manifest_stdlib(data: object) -> list[str]:
@@ -1609,16 +1677,16 @@ def validate_artifact_manifest_stdlib(data: object) -> list[str]:
         errors.append(f"schemaVersion must equal {ARTIFACT_MANIFEST_SCHEMA_VERSION!r}")
     if not isinstance(data["artifactId"], str) or not ARTIFACT_ID_RE.match(data["artifactId"]):
         errors.append("artifactId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-    _check_non_empty_len(errors, "title", data["title"], 256)
+    if not _is_valid_title(data["title"]):
+        errors.append("title must be a non-empty string <= 256 chars without control characters")
     if "summary" in data:
         if data["summary"] is None:
             errors.append("summary must be omitted rather than null")
         else:
             _check_non_empty_len(errors, "summary", data["summary"], 2048)
 
-    version = data["version"]
-    if not isinstance(version, str) or len(version) > 128 or not SEMVER_RE.match(version):
-        errors.append("version must be a valid SemVer string <= 128 chars")
+    if not _is_strict_semver_version(data["version"]):
+        errors.append("version must be a valid ASCII SemVer string <= 128 chars")
 
     entry = data["entry"]
     if not is_safe_nfc_asset_path(entry):
@@ -1682,8 +1750,8 @@ def validate_artifact_manifest_stdlib(data: object) -> list[str]:
                 continue
             seen: set[str] = set()
             for idx, h in enumerate(hashes):
-                if not isinstance(h, str) or not (8 <= len(h) <= 128) or not ARTIFACT_CSP_HASH_RE.match(h):
-                    errors.append(f"csp.{hfield}[{idx}] must match ^sha256-[A-Za-z0-9+/]+={{0,2}}$")
+                if not isinstance(h, str) or len(h) != 51 or not ARTIFACT_CSP_HASH_RE.match(h):
+                    errors.append(f"csp.{hfield}[{idx}] must match ^sha256-[A-Za-z0-9+/]{{43}}=$")
                 elif h in seen:
                     errors.append(f"csp.{hfield}[{idx}] duplicate hash {h!r}")
                 else:
@@ -1757,7 +1825,8 @@ def validate_artifact_reference_stdlib(data: object) -> list[str]:
     if not isinstance(data["artifactId"], str) or not ARTIFACT_ID_RE.match(data["artifactId"]):
         errors.append("artifactId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     _check_non_empty_len(errors, "revision", data["revision"], 128)
-    _check_non_empty_len(errors, "title", data["title"], 256)
+    if not _is_valid_title(data["title"]):
+        errors.append("title must be a non-empty string <= 256 chars without control characters")
     if "summary" in data:
         if data["summary"] is None:
             errors.append("summary must be omitted rather than null")
@@ -1776,16 +1845,14 @@ def validate_artifact_reference_stdlib(data: object) -> list[str]:
     if "thumbnailUrl" in data and "thumbnailAsset" in data:
         errors.append("thumbnailUrl and thumbnailAsset are mutually exclusive")
     if "thumbnailUrl" in data:
-        url = data["thumbnailUrl"]
-        if not isinstance(url, str) or not (8 <= len(url) <= 2048) or not ARTIFACT_HTTP_URL_RE.match(url):
-            errors.append("thumbnailUrl must be an HTTP(S) URI <= 2048 chars")
+        if not _is_valid_artifact_https_url(data["thumbnailUrl"]):
+            errors.append("thumbnailUrl must be a strict HTTPS URI <= 2048 chars")
     if "thumbnailAsset" in data:
         if not is_safe_nfc_asset_path(data["thumbnailAsset"]):
             errors.append("thumbnailAsset must be a safe NFC-normalized relative POSIX path")
     if "launchUrl" in data:
-        url = data["launchUrl"]
-        if not isinstance(url, str) or not (8 <= len(url) <= 2048) or not ARTIFACT_HTTP_URL_RE.match(url):
-            errors.append("launchUrl must be an HTTP(S) URI <= 2048 chars")
+        if not _is_valid_artifact_https_url(data["launchUrl"]):
+            errors.append("launchUrl must be a strict HTTPS URI <= 2048 chars")
 
     if "requiredHostCapabilities" in data:
         caps = data["requiredHostCapabilities"]
@@ -2210,7 +2277,7 @@ def main() -> int:
         invalid_dir=ARTIFACT_MANIFEST_INVALID_DIR,
         stdlib_fn=validate_artifact_manifest_stdlib,
         js_validator=artifact_manifest_validator,
-        min_invalid=4,
+        min_invalid=6,
         failures=failures,
     )
     ar_valid, ar_invalid = run_fixture_suite(
@@ -2219,9 +2286,21 @@ def main() -> int:
         invalid_dir=ARTIFACT_REFERENCE_INVALID_DIR,
         stdlib_fn=validate_artifact_reference_stdlib,
         js_validator=artifact_reference_validator,
-        min_invalid=3,
+        min_invalid=4,
         failures=failures,
     )
+
+    am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not am_crossfield_files:
+        failures.append("artifact-manifest-crossfield: no fixtures found")
+    for path in am_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_artifact_manifest_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID artifact-manifest-crossfield passed stdlib check ({path.name})")
+            print(f"  [artifact-manifest:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [artifact-manifest:crossfield-invalid] {path.name}: rejected as expected")
 
     sl_crossfield_files = sorted(SESSION_LAUNCH_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not sl_crossfield_files:

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "bad-version-range",
+  "title": "Bad Version Range",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "deliveryMode": "singlefile",
+  "assets": [
+    {
+      "path": "index.html",
+      "mediaType": "text/html",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sizeBytes": 128
+    }
+  ],
+  "csp": {
+    "scriptHashes": [],
+    "styleHashes": []
+  },
+  "hostCapabilities": {
+    "required": [
+      {
+        "id": "runtime:kv",
+        "kind": "sdk",
+        "versionRange": ">=01.2.3"
+      }
+    ]
+  }
+}
