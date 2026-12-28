@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "valid-nfc-combining",
+  "title": "Valid NFC Combining Sequence",
+  "version": "1.0.0",
+  "entry": "x\u0301.html",
+  "deliveryMode": "singlefile",
+  "assets": [
+    {
+      "path": "x\u0301.html",
+      "mediaType": "text/html; charset=utf-8",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sizeBytes": 256
+    }
+  ],
+  "csp": {
+    "scriptHashes": [
+      "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    ],
+    "styleHashes": []
+  }
+}

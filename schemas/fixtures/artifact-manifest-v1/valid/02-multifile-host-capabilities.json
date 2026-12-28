@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "agent-foundry.artifact-manifest.v1",
+  "artifactId": "release-dashboard",
+  "title": "Release Readiness Dashboard",
+  "summary": "Interactive multi-file static dashboard with host-registered SDK and API declarations.",
+  "version": "1.2.0",
+  "entry": "dist/index.html",
+  "deliveryMode": "multi-file",
+  "thumbnail": "assets/preview.png",
+  "assets": [
+    {
+      "path": "dist/index.html",
+      "mediaType": "text/html; charset=utf-8",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sizeBytes": 2048
+    },
+    {
+      "path": "dist/app.js",
+      "mediaType": "application/javascript",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sizeBytes": 16384
+    },
+    {
+      "path": "assets/preview.png",
+      "mediaType": "image/png",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sizeBytes": 8192
+    }
+  ],
+  "csp": {
+    "scriptHashes": [
+      "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    ],
+    "styleHashes": [
+      "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    ]
+  },
+  "hostCapabilities": {
+    "required": [
+      {
+        "id": "runtime:storage-kv",
+        "kind": "sdk",
+        "versionRange": ">=1.0.0, <2.0.0",
+        "purpose": "Read and write user-approved dashboard filter presets."
+      },
+      {
+        "id": "runtime:telemetry-api",
+        "kind": "api",
+        "versionRange": "^2.1.0",
+        "purpose": "Fetch release health snapshots through host policy hooks."
+      }
+    ],
+    "optional": [
+      {
+        "id": "charts:vega-lite",
+        "kind": "library",
+        "versionRange": "^5.0.0",
+        "purpose": "Render interactive chart specifications when provided by the host."
+      },
+      {
+        "id": "export:pdf-snapshot",
+        "kind": "tool",
+        "purpose": "Enable one-click static snapshot export when available."
+      }
+    ]
+  }
+}

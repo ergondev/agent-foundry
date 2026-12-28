@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/artifact-manifest-v1.schema.json",
+  "title": "Agent Foundry Artifact Manifest (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for ArtifactManifestV1 (agent-foundry.artifact-manifest.v1). Static-only bundle manifest with integrity hashes, CSP hashes, and optional host-registered capability catalogue declarations. Consumers MUST also run the semantic/cross-field validator for NFC, full Unicode case-folding, entry/thumbnail membership, capability ID uniqueness, and u64 bounds.",
+  "$ref": "#/$defs/ArtifactManifestV1",
+  "$defs": {
+    "ArtifactId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "TitleString256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "NonEmptyString512": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "\\S"
+    },
+    "NonEmptyString2048": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "\\S"
+    },
+    "SemVer": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 128,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "SemVerRange": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?:\\*|(?:(?:>=|<=|>|<|=|\\^|~)?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)(?:,[ \\t]*(?:>=|<=|>|<|=|\\^|~)?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?){0,31})$"
+    },
+    "RelativeAssetPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!\\s)(?!.*\\s$)(?!/)(?!.*/$)(?!.*[:\\\\\\u0000-\\u001F\\u007F-\\u009F\\u202A-\\u202E\\u2066-\\u2069])(?!.*//)(?!\\./)(?!\\.\\./)(?!.*(?:/\\.|/\\.\\.)(?:/|$))(?!\\.$)(?!\\.\\.$)(?!.*(?:^\\s|\\s/|/\\s)).+$"
+    },
+    "DeliveryMode": {
+      "type": "string",
+      "enum": [
+        "singlefile",
+        "multi-file"
+      ]
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "CspHash": {
+      "type": "string",
+      "minLength": 51,
+      "maxLength": 51,
+      "pattern": "^sha256-[A-Za-z0-9+/]{43}=$"
+    },
+    "MediaType": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:;[ \\t]*[a-zA-Z0-9._-]+=[a-zA-Z0-9._+-]+)*$"
+    },
+    "HostCapabilityKind": {
+      "type": "string",
+      "enum": [
+        "library",
+        "sdk",
+        "api",
+        "tool"
+      ]
+    },
+    "HostCapabilityId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "HostCapabilityEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/HostCapabilityId"
+        },
+        "kind": {
+          "$ref": "#/$defs/HostCapabilityKind"
+        },
+        "versionRange": {
+          "$ref": "#/$defs/SemVerRange"
+        },
+        "purpose": {
+          "$ref": "#/$defs/NonEmptyString512"
+        }
+      }
+    },
+    "HostCapabilitiesV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/HostCapabilityEntryV1"
+          }
+        },
+        "optional": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/HostCapabilityEntryV1"
+          }
+        }
+      }
+    },
+    "ArtifactAssetV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "mediaType",
+        "sha256",
+        "sizeBytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/RelativeAssetPath"
+        },
+        "mediaType": {
+          "$ref": "#/$defs/MediaType"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "ArtifactCspV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scriptHashes",
+        "styleHashes"
+      ],
+      "properties": {
+        "scriptHashes": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/CspHash"
+          }
+        },
+        "styleHashes": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/CspHash"
+          }
+        }
+      }
+    },
+    "ArtifactManifestV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "artifactId",
+        "title",
+        "version",
+        "entry",
+        "deliveryMode",
+        "assets",
+        "csp"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.artifact-manifest.v1"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "title": {
+          "$ref": "#/$defs/TitleString256"
+        },
+        "summary": {
+          "$ref": "#/$defs/NonEmptyString2048"
+        },
+        "version": {
+          "$ref": "#/$defs/SemVer"
+        },
+        "entry": {
+          "$ref": "#/$defs/RelativeAssetPath"
+        },
+        "deliveryMode": {
+          "$ref": "#/$defs/DeliveryMode"
+        },
+        "thumbnail": {
+          "$ref": "#/$defs/RelativeAssetPath"
+        },
+        "assets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4096,
+          "items": {
+            "$ref": "#/$defs/ArtifactAssetV1"
+          }
+        },
+        "csp": {
+          "$ref": "#/$defs/ArtifactCspV1"
+        },
+        "hostCapabilities": {
+          "$ref": "#/$defs/HostCapabilitiesV1"
+        }
+      }
+    }
+  }
+}

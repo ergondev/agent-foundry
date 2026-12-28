@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/artifact-reference-v1.schema.json",
+  "title": "Agent Foundry Artifact Reference (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for ArtifactReferenceV1 (agent-foundry.artifact-reference.v1). Transcript card and viewer launch payload consumed by UI kits and host runtimes. Consumers MUST also run the semantic/cross-field validator for NFC path checks, strict URL checks, and exact RFC 3339 validation.",
+  "$ref": "#/$defs/ArtifactReferenceV1",
+  "$defs": {
+    "ArtifactId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "NonEmptyString128": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "TitleString256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "NonEmptyString2048": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "\\S"
+    },
+    "BundleDigest": {
+      "type": "string",
+      "minLength": 71,
+      "maxLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "RelativeAssetPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!\\s)(?!.*\\s$)(?!/)(?!.*/$)(?!.*[:\\\\\\u0000-\\u001F\\u007F-\\u009F\\u202A-\\u202E\\u2066-\\u2069])(?!.*//)(?!\\./)(?!\\.\\./)(?!.*(?:/\\.|/\\.\\.)(?:/|$))(?!\\.$)(?!\\.\\.$)(?!.*(?:^\\s|\\s/|/\\s)).+$"
+    },
+    "DeliveryMode": {
+      "type": "string",
+      "enum": [
+        "singlefile",
+        "multi-file"
+      ]
+    },
+    "SandboxProfile": {
+      "type": "string",
+      "const": "opaque-origin"
+    },
+    "HttpsUrl": {
+      "type": "string",
+      "format": "uri",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[^/@?#\\s<>\"'`\\\\\\u0000-\\u001F\\u007F-\\u009F\\u00A0\\u2028\\u2029:]+(?::[0-9]{1,5})?(?:[/?#][^\\s<>\"'`\\\\\\u0000-\\u001F\\u007F-\\u009F\\u00A0\\u2028\\u2029]*)?$"
+    },
+    "HostCapabilityId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "ArtifactReferenceV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "artifactId",
+        "revision",
+        "title",
+        "bundleDigest",
+        "entry",
+        "deliveryMode",
+        "sandboxProfile"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.artifact-reference.v1"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/ArtifactId"
+        },
+        "revision": {
+          "$ref": "#/$defs/NonEmptyString128"
+        },
+        "title": {
+          "$ref": "#/$defs/TitleString256"
+        },
+        "summary": {
+          "$ref": "#/$defs/NonEmptyString2048"
+        },
+        "bundleDigest": {
+          "$ref": "#/$defs/BundleDigest"
+        },
+        "entry": {
+          "$ref": "#/$defs/RelativeAssetPath"
+        },
+        "deliveryMode": {
+          "$ref": "#/$defs/DeliveryMode"
+        },
+        "thumbnailUrl": {
+          "$ref": "#/$defs/HttpsUrl"
+        },
+        "thumbnailAsset": {
+          "$ref": "#/$defs/RelativeAssetPath"
+        },
+        "sandboxProfile": {
+          "$ref": "#/$defs/SandboxProfile"
+        },
+        "launchUrl": {
+          "$ref": "#/$defs/HttpsUrl"
+        },
+        "requiredHostCapabilities": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/HostCapabilityId"
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "not": {
+        "required": [
+          "thumbnailUrl",
+          "thumbnailAsset"
+        ]
+      }
+    }
+  }
+}
