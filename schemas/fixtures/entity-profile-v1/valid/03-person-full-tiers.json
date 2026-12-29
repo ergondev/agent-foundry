@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "person:alex-morgan",
+  "kind": "person",
+  "displayName": "Alex Morgan",
+  "aliases": [
+    "Alex"
+  ],
+  "relationships": [
+    {
+      "type": "member_of",
+      "targetEntityId": "org:acme-example"
+    },
+    {
+      "type": "works_in",
+      "targetEntityId": "ws:platform-core"
+    }
+  ],
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-28T09:15:45Z",
+    "sources": [
+      "profile:manual",
+      "directory:import"
+    ]
+  },
+  "fields": {
+    "role": {
+      "tier": "public",
+      "value": "Staff Engineer"
+    },
+    "personal_phone": {
+      "tier": "gated_pii",
+      "ttlSeconds": 600,
+      "value": "+44 20 7946 0018",
+      "description": "Stored in encrypted vault form only"
+    },
+    "ssh_signing_key": {
+      "tier": "secret_ref",
+      "secretRef": "keychain://users/alex-morgan/ssh-signing"
+    },
+    "webhook_hmac": {
+      "tier": "secret_ref",
+      "secretRef": "env://EXAMPLE_WEBHOOK_HMAC"
+    }
+  }
+}

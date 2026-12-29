@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "org:acme-example",
+  "kind": "organization",
+  "displayName": "Acme Example Ltd",
+  "unexpectedField": true,
+  "fields": {}
+}

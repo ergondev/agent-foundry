@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "person:alex-morgan",
+  "kind": "person",
+  "displayName": "Alex Morgan",
+  "fields": {
+    "email": {
+      "tier": "gated_pii",
+      "ttlSeconds": 30,
+      "redacted": true
+    }
+  }
+}

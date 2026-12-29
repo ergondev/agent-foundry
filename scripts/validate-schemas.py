@@ -66,12 +66,18 @@ ARTIFACT_REFERENCE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "artifact-refe
 ARTIFACT_REFERENCE_VALID_DIR = ARTIFACT_REFERENCE_FIXTURES_DIR / "valid"
 ARTIFACT_REFERENCE_INVALID_DIR = ARTIFACT_REFERENCE_FIXTURES_DIR / "invalid"
 
+ENTITY_PROFILE_SCHEMA_PATH = ROOT / "schemas" / "entity-profile-v1.schema.json"
+ENTITY_PROFILE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "entity-profile-v1"
+ENTITY_PROFILE_VALID_DIR = ENTITY_PROFILE_FIXTURES_DIR / "valid"
+ENTITY_PROFILE_INVALID_DIR = ENTITY_PROFILE_FIXTURES_DIR / "invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
 ENCRYPTED_SYNC_SCHEMA_VERSION = "agent-foundry.encrypted-sync.v1"
 ARTIFACT_MANIFEST_SCHEMA_VERSION = "agent-foundry.artifact-manifest.v1"
 ARTIFACT_REFERENCE_SCHEMA_VERSION = "agent-foundry.artifact-reference.v1"
+ENTITY_PROFILE_SCHEMA_VERSION = "agent-foundry.entity-profile.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
@@ -84,6 +90,7 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "approval-contract-v1",
         "artifact-manifest-v1",
         "artifact-reference-v1",
+        "entity-profile-v1",
         "compatibility-v1",
     }
 )
@@ -98,6 +105,7 @@ EXPECTED_COMPAT_PEERS = frozenset(
         "agent-dots",
         "agent-surfaces",
         "agent-artifacts",
+        "agent-broker",
     }
 )
 SEMVER_RE = re.compile(
@@ -882,6 +890,228 @@ def validate_session_launch_stdlib(data: object) -> list[str]:
 
     if "createdAt" in data and not is_rfc3339(data["createdAt"]):
         errors.append("createdAt must be a valid RFC 3339 date-time string")
+
+    return errors
+
+
+ENTITY_PROFILE_KINDS = frozenset({"organization", "customer", "person", "brand", "workspace"})
+ENTITY_PROFILE_REQUIRED = frozenset({"schemaVersion", "entityId", "kind", "displayName", "fields"})
+ENTITY_PROFILE_OPTIONAL = frozenset({"aliases", "relationships", "metadata"})
+ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+ENTITY_FIELD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ENTITY_REL_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ENTITY_LOCALE_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\Z")
+ENTITY_SECRET_REF_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f-\x9f]+\Z")
+ENTITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _is_nfc(s: str) -> bool:
+    return unicodedata.is_normalized("NFC", s)
+
+
+def _is_valid_entity_display_string(val: object, max_chars: int) -> bool:
+    return (
+        isinstance(val, str)
+        and 1 <= len(val) <= max_chars
+        and any(not ch.isspace() for ch in val)
+        and ENTITY_CTRL_RE.search(val) is None
+        and _is_nfc(val)
+    )
+
+
+def _is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_entity_scalar_value(val: object, prefix: str, errors: list[str]) -> None:
+    if isinstance(val, str):
+        if len(val) > 1024:
+            errors.append(f"{prefix} string exceeds 1024 characters")
+    elif isinstance(val, bool):
+        return
+    elif isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            errors.append(f"{prefix} number must be finite")
+    else:
+        errors.append(f"{prefix} must be a string, number, or boolean")
+
+
+def _validate_entity_public_value(val: object, prefix: str, errors: list[str]) -> None:
+    if isinstance(val, str):
+        if len(val) > 4096:
+            errors.append(f"{prefix} string exceeds 4096 characters")
+    elif isinstance(val, bool):
+        return
+    elif isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            errors.append(f"{prefix} number must be finite")
+    elif isinstance(val, list):
+        if len(val) > 128:
+            errors.append(f"{prefix} array exceeds 128 items")
+            return
+        for idx, item in enumerate(val):
+            if not isinstance(item, str) or len(item) > 512:
+                errors.append(f"{prefix}[{idx}] must be a string <= 512 characters")
+    elif isinstance(val, dict):
+        if len(val) > 64:
+            errors.append(f"{prefix} object exceeds 64 properties")
+            return
+        for k, v in val.items():
+            if not isinstance(k, str) or not ENTITY_FIELD_KEY_RE.match(k) or not _is_nfc(k):
+                errors.append(f"{prefix}.{k!r} invalid flat object key")
+                continue
+            _validate_entity_scalar_value(v, f"{prefix}.{k}", errors)
+    else:
+        errors.append(f"{prefix} must be a string, number, boolean, string array, or flat object")
+
+
+def validate_entity_profile_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing EntityProfileV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["entity profile must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ENTITY_PROFILE_REQUIRED - keys
+    extra = keys - (ENTITY_PROFILE_REQUIRED | ENTITY_PROFILE_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ENTITY_PROFILE_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ENTITY_PROFILE_SCHEMA_VERSION!r}")
+    if (
+        not isinstance(data["entityId"], str)
+        or not ENTITY_ID_RE.match(data["entityId"])
+        or not _is_nfc(data["entityId"])
+    ):
+        errors.append("entityId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    if not isinstance(data["kind"], str) or data["kind"] not in ENTITY_PROFILE_KINDS:
+        errors.append(f"invalid kind: {data['kind']!r}")
+    if not _is_valid_entity_display_string(data["displayName"], 256):
+        errors.append("displayName must be a non-empty NFC string <= 256 chars without control chars")
+
+    if "aliases" in data:
+        aliases = data["aliases"]
+        if not isinstance(aliases, list) or len(aliases) > 64:
+            errors.append("aliases must be an array with at most 64 items")
+        else:
+            seen: set[str] = set()
+            for idx, item in enumerate(aliases):
+                if not _is_valid_entity_display_string(item, 256):
+                    errors.append(f"aliases[{idx}] must be a non-empty NFC string <= 256 chars")
+                elif item in seen:
+                    errors.append(f"aliases[{idx}] duplicates {item!r}")
+                else:
+                    seen.add(item)
+
+    if "relationships" in data:
+        rels = data["relationships"]
+        if not isinstance(rels, list) or len(rels) > 256:
+            errors.append("relationships must be an array with at most 256 items")
+        else:
+            for idx, item in enumerate(rels):
+                if not isinstance(item, dict) or set(item.keys()) != {"type", "targetEntityId"}:
+                    errors.append(f"relationships[{idx}] must contain only 'type' and 'targetEntityId'")
+                    continue
+                rtype = item["type"]
+                target = item["targetEntityId"]
+                if not isinstance(rtype, str) or not ENTITY_REL_TYPE_RE.match(rtype) or not _is_nfc(rtype):
+                    errors.append(f"relationships[{idx}].type invalid")
+                if not isinstance(target, str) or not ENTITY_ID_RE.match(target) or not _is_nfc(target):
+                    errors.append(f"relationships[{idx}].targetEntityId invalid")
+
+    if "metadata" in data:
+        meta = data["metadata"]
+        if not isinstance(meta, dict):
+            errors.append("metadata must be an object")
+        else:
+            mextra = set(meta.keys()) - {"locale", "updatedAt", "sources"}
+            if mextra:
+                errors.append(f"metadata unexpected fields: {sorted(mextra)}")
+            if "locale" in meta:
+                loc = meta["locale"]
+                if not isinstance(loc, str) or len(loc) > 64 or not ENTITY_LOCALE_RE.match(loc):
+                    errors.append("metadata.locale must be a valid BCP 47 tag")
+            if "updatedAt" in meta and not is_rfc3339(meta["updatedAt"]):
+                errors.append("metadata.updatedAt must be a valid RFC 3339 date-time string")
+            if "sources" in meta:
+                sources = meta["sources"]
+                if not isinstance(sources, list) or len(sources) > 64:
+                    errors.append("metadata.sources must be an array with at most 64 items")
+                else:
+                    seen_src: set[str] = set()
+                    for idx, item in enumerate(sources):
+                        if not _is_valid_entity_display_string(item, 256):
+                            errors.append(f"metadata.sources[{idx}] must be a non-empty NFC string <= 256 chars")
+                        elif item in seen_src:
+                            errors.append(f"metadata.sources[{idx}] duplicates {item!r}")
+                        else:
+                            seen_src.add(item)
+
+    fields = data["fields"]
+    if not isinstance(fields, dict) or len(fields) > 256:
+        errors.append("fields must be a JSON object with at most 256 entries")
+        return errors
+
+    for key, fval in fields.items():
+        prefix = f"fields.{key}."
+        if not isinstance(key, str) or not ENTITY_FIELD_KEY_RE.match(key) or not _is_nfc(key):
+            errors.append(f"fields.{key!r}: invalid field key")
+            continue
+        if not isinstance(fval, dict):
+            errors.append(f"fields.{key} must be an object")
+            continue
+        fkeys = set(fval.keys())
+        tier = fval.get("tier")
+        if tier == "public":
+            if not {"tier", "value"}.issubset(fkeys) or (fkeys - {"tier", "value", "description"}):
+                errors.append(f"{prefix}invalid keys for public tier")
+                continue
+            _validate_entity_public_value(fval["value"], f"{prefix}value", errors)
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        elif tier == "gated_pii":
+            if not {"tier", "ttlSeconds"}.issubset(fkeys) or (
+                fkeys - {"tier", "ttlSeconds", "value", "redacted", "description"}
+            ):
+                errors.append(f"{prefix}invalid keys for gated_pii tier")
+                continue
+            ttl = fval["ttlSeconds"]
+            if not _is_strict_int(ttl) or not (60 <= ttl <= 86400):
+                errors.append(f"{prefix}ttlSeconds must be an integer in 60..=86400")
+            has_value = "value" in fval
+            has_redacted = "redacted" in fval
+            if has_value == has_redacted:
+                errors.append(f"{prefix}must set exactly one of 'value' or 'redacted: true'")
+            if has_value:
+                _validate_entity_public_value(fval["value"], f"{prefix}value", errors)
+            if has_redacted and fval["redacted"] is not True:
+                errors.append(f"{prefix}redacted must equal true")
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        elif tier == "secret_ref":
+            if "value" in fval:
+                errors.append(f"{prefix}secret_ref field must not carry plaintext 'value'")
+                continue
+            if not {"tier", "secretRef"}.issubset(fkeys) or (fkeys - {"tier", "secretRef", "description"}):
+                errors.append(f"{prefix}invalid keys for secret_ref tier")
+                continue
+            sref = fval["secretRef"]
+            if (
+                not isinstance(sref, str)
+                or not (3 <= len(sref) <= 512)
+                or not ENTITY_SECRET_REF_RE.match(sref)
+                or not _is_nfc(sref)
+            ):
+                errors.append(f"{prefix}secretRef invalid")
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        else:
+            errors.append(f"{prefix}invalid tier: {tier!r}")
 
     return errors
 
@@ -1874,6 +2104,228 @@ def validate_artifact_reference_stdlib(data: object) -> list[str]:
     return errors
 
 
+ENTITY_PROFILE_KINDS = frozenset({"organization", "customer", "person", "brand", "workspace"})
+ENTITY_PROFILE_REQUIRED = frozenset({"schemaVersion", "entityId", "kind", "displayName", "fields"})
+ENTITY_PROFILE_OPTIONAL = frozenset({"aliases", "relationships", "metadata"})
+ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+ENTITY_FIELD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ENTITY_REL_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ENTITY_LOCALE_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\Z")
+ENTITY_SECRET_REF_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f-\x9f]+\Z")
+ENTITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _is_nfc(s: str) -> bool:
+    return unicodedata.is_normalized("NFC", s)
+
+
+def _is_valid_entity_display_string(val: object, max_chars: int) -> bool:
+    return (
+        isinstance(val, str)
+        and 1 <= len(val) <= max_chars
+        and any(not ch.isspace() for ch in val)
+        and ENTITY_CTRL_RE.search(val) is None
+        and _is_nfc(val)
+    )
+
+
+def _is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_entity_scalar_value(val: object, prefix: str, errors: list[str]) -> None:
+    if isinstance(val, str):
+        if len(val) > 1024:
+            errors.append(f"{prefix} string exceeds 1024 characters")
+    elif isinstance(val, bool):
+        return
+    elif isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            errors.append(f"{prefix} number must be finite")
+    else:
+        errors.append(f"{prefix} must be a string, number, or boolean")
+
+
+def _validate_entity_public_value(val: object, prefix: str, errors: list[str]) -> None:
+    if isinstance(val, str):
+        if len(val) > 4096:
+            errors.append(f"{prefix} string exceeds 4096 characters")
+    elif isinstance(val, bool):
+        return
+    elif isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            errors.append(f"{prefix} number must be finite")
+    elif isinstance(val, list):
+        if len(val) > 128:
+            errors.append(f"{prefix} array exceeds 128 items")
+            return
+        for idx, item in enumerate(val):
+            if not isinstance(item, str) or len(item) > 512:
+                errors.append(f"{prefix}[{idx}] must be a string <= 512 characters")
+    elif isinstance(val, dict):
+        if len(val) > 64:
+            errors.append(f"{prefix} object exceeds 64 properties")
+            return
+        for k, v in val.items():
+            if not isinstance(k, str) or not ENTITY_FIELD_KEY_RE.match(k) or not _is_nfc(k):
+                errors.append(f"{prefix}.{k!r} invalid flat object key")
+                continue
+            _validate_entity_scalar_value(v, f"{prefix}.{k}", errors)
+    else:
+        errors.append(f"{prefix} must be a string, number, boolean, string array, or flat object")
+
+
+def validate_entity_profile_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing EntityProfileV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["entity profile must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ENTITY_PROFILE_REQUIRED - keys
+    extra = keys - (ENTITY_PROFILE_REQUIRED | ENTITY_PROFILE_OPTIONAL)
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ENTITY_PROFILE_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ENTITY_PROFILE_SCHEMA_VERSION!r}")
+    if (
+        not isinstance(data["entityId"], str)
+        or not ENTITY_ID_RE.match(data["entityId"])
+        or not _is_nfc(data["entityId"])
+    ):
+        errors.append("entityId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    if not isinstance(data["kind"], str) or data["kind"] not in ENTITY_PROFILE_KINDS:
+        errors.append(f"invalid kind: {data['kind']!r}")
+    if not _is_valid_entity_display_string(data["displayName"], 256):
+        errors.append("displayName must be a non-empty NFC string <= 256 chars without control chars")
+
+    if "aliases" in data:
+        aliases = data["aliases"]
+        if not isinstance(aliases, list) or len(aliases) > 64:
+            errors.append("aliases must be an array with at most 64 items")
+        else:
+            seen: set[str] = set()
+            for idx, item in enumerate(aliases):
+                if not _is_valid_entity_display_string(item, 256):
+                    errors.append(f"aliases[{idx}] must be a non-empty NFC string <= 256 chars")
+                elif item in seen:
+                    errors.append(f"aliases[{idx}] duplicates {item!r}")
+                else:
+                    seen.add(item)
+
+    if "relationships" in data:
+        rels = data["relationships"]
+        if not isinstance(rels, list) or len(rels) > 256:
+            errors.append("relationships must be an array with at most 256 items")
+        else:
+            for idx, item in enumerate(rels):
+                if not isinstance(item, dict) or set(item.keys()) != {"type", "targetEntityId"}:
+                    errors.append(f"relationships[{idx}] must contain only 'type' and 'targetEntityId'")
+                    continue
+                rtype = item["type"]
+                target = item["targetEntityId"]
+                if not isinstance(rtype, str) or not ENTITY_REL_TYPE_RE.match(rtype) or not _is_nfc(rtype):
+                    errors.append(f"relationships[{idx}].type invalid")
+                if not isinstance(target, str) or not ENTITY_ID_RE.match(target) or not _is_nfc(target):
+                    errors.append(f"relationships[{idx}].targetEntityId invalid")
+
+    if "metadata" in data:
+        meta = data["metadata"]
+        if not isinstance(meta, dict):
+            errors.append("metadata must be an object")
+        else:
+            mextra = set(meta.keys()) - {"locale", "updatedAt", "sources"}
+            if mextra:
+                errors.append(f"metadata unexpected fields: {sorted(mextra)}")
+            if "locale" in meta:
+                loc = meta["locale"]
+                if not isinstance(loc, str) or len(loc) > 64 or not ENTITY_LOCALE_RE.match(loc):
+                    errors.append("metadata.locale must be a valid BCP 47 tag")
+            if "updatedAt" in meta and not is_rfc3339(meta["updatedAt"]):
+                errors.append("metadata.updatedAt must be a valid RFC 3339 date-time string")
+            if "sources" in meta:
+                sources = meta["sources"]
+                if not isinstance(sources, list) or len(sources) > 64:
+                    errors.append("metadata.sources must be an array with at most 64 items")
+                else:
+                    seen_src: set[str] = set()
+                    for idx, item in enumerate(sources):
+                        if not _is_valid_entity_display_string(item, 256):
+                            errors.append(f"metadata.sources[{idx}] must be a non-empty NFC string <= 256 chars")
+                        elif item in seen_src:
+                            errors.append(f"metadata.sources[{idx}] duplicates {item!r}")
+                        else:
+                            seen_src.add(item)
+
+    fields = data["fields"]
+    if not isinstance(fields, dict) or len(fields) > 256:
+        errors.append("fields must be a JSON object with at most 256 entries")
+        return errors
+
+    for key, fval in fields.items():
+        prefix = f"fields.{key}."
+        if not isinstance(key, str) or not ENTITY_FIELD_KEY_RE.match(key) or not _is_nfc(key):
+            errors.append(f"fields.{key!r}: invalid field key")
+            continue
+        if not isinstance(fval, dict):
+            errors.append(f"fields.{key} must be an object")
+            continue
+        fkeys = set(fval.keys())
+        tier = fval.get("tier")
+        if tier == "public":
+            if not {"tier", "value"}.issubset(fkeys) or (fkeys - {"tier", "value", "description"}):
+                errors.append(f"{prefix}invalid keys for public tier")
+                continue
+            _validate_entity_public_value(fval["value"], f"{prefix}value", errors)
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        elif tier == "gated_pii":
+            if not {"tier", "ttlSeconds"}.issubset(fkeys) or (
+                fkeys - {"tier", "ttlSeconds", "value", "redacted", "description"}
+            ):
+                errors.append(f"{prefix}invalid keys for gated_pii tier")
+                continue
+            ttl = fval["ttlSeconds"]
+            if not _is_strict_int(ttl) or not (60 <= ttl <= 86400):
+                errors.append(f"{prefix}ttlSeconds must be an integer in 60..=86400")
+            has_value = "value" in fval
+            has_redacted = "redacted" in fval
+            if has_value == has_redacted:
+                errors.append(f"{prefix}must set exactly one of 'value' or 'redacted: true'")
+            if has_value:
+                _validate_entity_public_value(fval["value"], f"{prefix}value", errors)
+            if has_redacted and fval["redacted"] is not True:
+                errors.append(f"{prefix}redacted must equal true")
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        elif tier == "secret_ref":
+            if "value" in fval:
+                errors.append(f"{prefix}secret_ref field must not carry plaintext 'value'")
+                continue
+            if not {"tier", "secretRef"}.issubset(fkeys) or (fkeys - {"tier", "secretRef", "description"}):
+                errors.append(f"{prefix}invalid keys for secret_ref tier")
+                continue
+            sref = fval["secretRef"]
+            if (
+                not isinstance(sref, str)
+                or not (3 <= len(sref) <= 512)
+                or not ENTITY_SECRET_REF_RE.match(sref)
+                or not _is_nfc(sref)
+            ):
+                errors.append(f"{prefix}secretRef invalid")
+            if "description" in fval and not _is_valid_entity_display_string(fval["description"], 512):
+                errors.append(f"{prefix}description invalid")
+        else:
+            errors.append(f"{prefix}invalid tier: {tier!r}")
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -2112,6 +2564,21 @@ def main() -> int:
         if required_def not in ar_defs:
             failures.append(f"artifact-reference schema missing $defs.{required_def}")
 
+    entity_profile_schema = json.loads(ENTITY_PROFILE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if entity_profile_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"entity-profile schema $schema must be {DRAFT_2020_12}")
+    ep_defs = entity_profile_schema.get("$defs", {})
+    for required_def in (
+        "EntityProfileV1",
+        "EntityKind",
+        "ClassifiedFieldV1",
+        "PublicFieldV1",
+        "GatedPiiFieldV1",
+        "SecretRefFieldV1",
+    ):
+        if required_def not in ep_defs:
+            failures.append(f"entity-profile schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -2124,6 +2591,7 @@ def main() -> int:
     approval_contract_validator = None
     artifact_manifest_validator = None
     artifact_reference_validator = None
+    entity_profile_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -2136,6 +2604,7 @@ def main() -> int:
         Draft202012Validator.check_schema(approval_contract_schema)
         Draft202012Validator.check_schema(artifact_manifest_schema)
         Draft202012Validator.check_schema(artifact_reference_schema)
+        Draft202012Validator.check_schema(entity_profile_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -2180,6 +2649,9 @@ def main() -> int:
         )
         artifact_reference_validator = Draft202012Validator(
             artifact_reference_schema, format_checker=format_checker
+        )
+        entity_profile_validator = Draft202012Validator(
+            entity_profile_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -2289,6 +2761,15 @@ def main() -> int:
         min_invalid=4,
         failures=failures,
     )
+    ep_valid, ep_invalid = run_fixture_suite(
+        label="entity-profile",
+        valid_dir=ENTITY_PROFILE_VALID_DIR,
+        invalid_dir=ENTITY_PROFILE_INVALID_DIR,
+        stdlib_fn=validate_entity_profile_stdlib,
+        js_validator=entity_profile_validator,
+        min_invalid=8,
+        failures=failures,
+    )
 
     am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not am_crossfield_files:
@@ -2369,6 +2850,7 @@ def main() -> int:
         f"{ac_valid} valid / {ac_invalid} invalid approval contracts, "
         f"{am_valid} valid / {am_invalid} invalid artifact manifests, "
         f"{ar_valid} valid / {ar_invalid} invalid artifact references, "
+        f"{ep_valid} valid / {ep_invalid} invalid entity profiles, "
         f"compatibility.json OK)."
     )
     return 0

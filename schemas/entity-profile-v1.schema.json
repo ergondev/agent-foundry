@@ -1,0 +1,303 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/entity-profile-v1.schema.json",
+  "title": "Agent Foundry Entity Profile (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for EntityProfileV1 (agent-foundry.entity-profile.v1) with field-level 3-tier classification (public, gated_pii, secret_ref). Consumers MUST also run the semantic validator for NFC normalization, duplicate-key rejection, strict integer typing, and RFC 3339 date-time checks.",
+  "$ref": "#/$defs/EntityProfileV1",
+  "$defs": {
+    "EntityKind": {
+      "type": "string",
+      "enum": [
+        "organization",
+        "customer",
+        "person",
+        "brand",
+        "workspace"
+      ]
+    },
+    "EntityId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "FieldKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "RelationshipType": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "DisplayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "Description512": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "LocaleTag": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$"
+    },
+    "SecretRefUri": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9+.-]*://[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "ScalarValue": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 1024
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "PublicFieldValue": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 4096
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {
+            "$ref": "#/$defs/FieldKey"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ScalarValue"
+          }
+        }
+      ]
+    },
+    "PublicFieldV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "value"
+      ],
+      "properties": {
+        "tier": {
+          "type": "string",
+          "const": "public"
+        },
+        "value": {
+          "$ref": "#/$defs/PublicFieldValue"
+        },
+        "description": {
+          "$ref": "#/$defs/Description512"
+        }
+      }
+    },
+    "GatedPiiFieldV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "ttlSeconds"
+      ],
+      "properties": {
+        "tier": {
+          "type": "string",
+          "const": "gated_pii"
+        },
+        "ttlSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 900
+        },
+        "value": {
+          "$ref": "#/$defs/PublicFieldValue"
+        },
+        "redacted": {
+          "type": "boolean",
+          "const": true
+        },
+        "description": {
+          "$ref": "#/$defs/Description512"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "value"
+          ],
+          "not": {
+            "required": [
+              "redacted"
+            ]
+          }
+        },
+        {
+          "required": [
+            "redacted"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        }
+      ]
+    },
+    "SecretRefFieldV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "secretRef"
+      ],
+      "properties": {
+        "tier": {
+          "type": "string",
+          "const": "secret_ref"
+        },
+        "secretRef": {
+          "$ref": "#/$defs/SecretRefUri"
+        },
+        "description": {
+          "$ref": "#/$defs/Description512"
+        }
+      }
+    },
+    "ClassifiedFieldV1": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/PublicFieldV1"
+        },
+        {
+          "$ref": "#/$defs/GatedPiiFieldV1"
+        },
+        {
+          "$ref": "#/$defs/SecretRefFieldV1"
+        }
+      ]
+    },
+    "EntityRelationshipV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "targetEntityId"
+      ],
+      "properties": {
+        "type": {
+          "$ref": "#/$defs/RelationshipType"
+        },
+        "targetEntityId": {
+          "$ref": "#/$defs/EntityId"
+        }
+      }
+    },
+    "EntityMetadataV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "locale": {
+          "$ref": "#/$defs/LocaleTag"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "sources": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DisplayName"
+          }
+        }
+      }
+    },
+    "EntityProfileV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "entityId",
+        "kind",
+        "displayName",
+        "fields"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.entity-profile.v1"
+        },
+        "entityId": {
+          "$ref": "#/$defs/EntityId"
+        },
+        "kind": {
+          "$ref": "#/$defs/EntityKind"
+        },
+        "displayName": {
+          "$ref": "#/$defs/DisplayName"
+        },
+        "aliases": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DisplayName"
+          }
+        },
+        "relationships": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/EntityRelationshipV1"
+          }
+        },
+        "metadata": {
+          "$ref": "#/$defs/EntityMetadataV1"
+        },
+        "fields": {
+          "type": "object",
+          "maxProperties": 256,
+          "propertyNames": {
+            "$ref": "#/$defs/FieldKey"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ClassifiedFieldV1"
+          }
+        }
+      }
+    }
+  }
+}

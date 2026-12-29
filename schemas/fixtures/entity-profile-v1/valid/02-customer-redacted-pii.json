@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "customer:northwind-01",
+  "kind": "customer",
+  "displayName": "Northwind Traders",
+  "metadata": {
+    "locale": "en-US",
+    "updatedAt": "2026-12-29T12:30:00+00:00",
+    "sources": [
+      "crm:sync"
+    ]
+  },
+  "fields": {
+    "account_tier": {
+      "tier": "public",
+      "value": "enterprise"
+    },
+    "billing_email": {
+      "tier": "gated_pii",
+      "ttlSeconds": 900,
+      "redacted": true,
+      "description": "Primary billing contact email (approval-gated)"
+    },
+    "api_token": {
+      "tier": "secret_ref",
+      "secretRef": "vault://customers/northwind/api-token",
+      "description": "External API token pointer"
+    }
+  }
+}

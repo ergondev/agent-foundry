@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "brand:acme-cloud",
+  "kind": "brand",
+  "displayName": "Acme Cloud",
+  "fields": {
+    "tagline": {
+      "tier": "public",
+      "value": "Predictable cloud tooling"
+    },
+    "contact_note": {
+      "tier": "gated_pii",
+      "ttlSeconds": 86400,
+      "redacted": true
+    }
+  }
+}

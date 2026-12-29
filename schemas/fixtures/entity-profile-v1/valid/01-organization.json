@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "org:acme-example",
+  "kind": "organization",
+  "displayName": "Acme Example Ltd",
+  "aliases": [
+    "Acme",
+    "Acme Corp"
+  ],
+  "relationships": [
+    {
+      "type": "owns_brand",
+      "targetEntityId": "brand:acme-cloud"
+    }
+  ],
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-30T00:00:00Z",
+    "sources": [
+      "registry:primary"
+    ]
+  },
+  "fields": {
+    "website": {
+      "tier": "public",
+      "value": "https://example.org",
+      "description": "Primary public website URL"
+    },
+    "tags": {
+      "tier": "public",
+      "value": [
+        "software",
+        "b2b"
+      ]
+    },
+    "headcount": {
+      "tier": "public",
+      "value": 42
+    },
+    "active": {
+      "tier": "public",
+      "value": true
+    },
+    "address_summary": {
+      "tier": "public",
+      "value": {
+        "country": "GB",
+        "city": "London",
+        "verified": true,
+        "offices": 2
+      }
+    }
+  }
+}
