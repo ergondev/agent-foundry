@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:pending-zero-fence",
+  "provider": "oauth2",
+  "displayName": "Pending Rotation With Zero Fence",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "pending_rotation",
+  "pendingRotationId": "rot-2026-0001",
+  "tokenGeneration": 1,
+  "fencingToken": 0
+}

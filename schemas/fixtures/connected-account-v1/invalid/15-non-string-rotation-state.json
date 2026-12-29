@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:bad-rotation-type",
+  "provider": "oauth2",
+  "displayName": "Non-string Rotation State",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": [],
+  "tokenGeneration": 1,
+  "fencingToken": 0
+}

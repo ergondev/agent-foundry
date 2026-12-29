@@ -20,7 +20,7 @@ It gives host runtimes and brokers a shared contract for:
 
 - **Encrypted storage at rest:** Secret payloads and rotating token material stored outside this contract reuse `agent-foundry.encrypted-sync.v1` or an external envelope-encrypted vault referenced by `encryption` and `credentialRef`.
 - **Approval authority:** Runtime authorization to invoke sensitive scopes or mint short-lived leases reuses `agent-resource.approval-contract.v1`.
-- **Entity correlation:** Optional `credentialRef` and `profileRef` URIs may reference an `entity-profile-v1` record or external broker entry by opaque URI pointer.
+- **Entity correlation:** Optional `credentialRef` URIs may reference an `entity-profile-v1` record or external broker entry by opaque URI pointer.
 
 ## 2. Top-Level Wire Format (`ConnectedAccountV1`)
 
@@ -41,11 +41,11 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | `custodyMode` | string | Yes | Exact enum: `"proxy_only"` (default) or `"short_lived_lease"`. Refresh tokens and long-lived secrets MUST NEVER be exposed to agent pods. |
 | `rotationState` | string | Yes | Exact enum: `"active"`, `"pending_rotation"`, `"recovery_needed"`, `"revoked"`, or `"expired"`. |
 | `tokenGeneration` | integer | Yes | Monotonic strict integer `>= 1` (`1..=9007199254740991`). Booleans and floats are rejected. |
-| `fencingToken` | integer | Yes | Monotonic strict integer `>= 0` (`0..=9007199254740991`). Booleans and floats are rejected. |
+| `fencingToken` | integer | Yes | Monotonic strict integer `>= 0` (`0..=9007199254740991`). MUST be `>= 1` when `rotationState == "pending_rotation"`. Booleans and floats are rejected. |
 | `pendingRotationId` | string | Conditional | Required when `rotationState == "pending_rotation"`. Forbidden when `rotationState` is `"active"`, `"revoked"`, or `"expired"`. Matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`. |
 | `leaseTtlSeconds` | integer | Conditional | Required when `custodyMode == "short_lived_lease"`. Strict integer in `30..=3600` (recommended default: `300`). Optional on `proxy_only`. |
-| `allowLocalDevEndpoints` | boolean | No | Defaults to `false`. When `true`, `http://127.0.0.1` and `http://localhost` (optional port) are permitted for endpoint URLs. Plain `http://` for any other host is ALWAYS rejected. |
-| `tokenEndpoint` | string | No | Strict URL (`<= 512` chars, NFC, no control chars, no userinfo `@`, no fragment `#`). Must use `https://` unless `allowLocalDevEndpoints` is `true` and host is `127.0.0.1` or `localhost`. |
+| `allowLocalDevEndpoints` | boolean | No | Defaults to `false`. When `true`, loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are permitted over `http://` or `https://`. Cloud metadata/link-local (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`), and numeric-only non-dotted IPv4 hostnames are ALWAYS rejected. |
+| `tokenEndpoint` | string | No | Strict URL (`<= 512` chars, NFC, no control chars, no userinfo `@`, no query `?`, no fragment `#`, no `\`, `%`, or non-ASCII in authority). Must use `https://` for remote hosts; loopback (`127.0.0.0/8`, `localhost`, `[::1]`) is rejected even over `https://` unless `allowLocalDevEndpoints` is `true`. Link-local/metadata and unspecified addresses are always rejected. Consumers MUST also enforce SSRF checks after DNS resolution. |
 | `issuerUrl` | string | No | Same URL rules as `tokenEndpoint`. |
 | `proxyUpstream` | string | No | Same URL rules as `tokenEndpoint`. |
 | `scopes` | string[] | No | Up to `64` unique non-empty NFC strings (`1..=128` chars, no control chars, no whitespace). Never `null`. |
@@ -109,10 +109,10 @@ Implementations that store single-use rotating refresh tokens (`authScheme: "oau
 
 ## 6. Security Invariants
 
-1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext passwords, tokens, API keys, private keys, or PEM blocks. Validators reject secret-like key names (`accessToken`, `refreshToken`, `clientSecret`, `password`, `apiKey`, `privateKey`, `cookie`, `authorization`) and secret-like string prefixes (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xoxs-`, `AKIA`, `ASIA`, `Bearer `, `Basic `, `eyJ`, `-----BEGIN `) in string fields.
+1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext passwords, tokens, API keys, private keys, or PEM blocks. Validators reject secret-like key names (`accessToken`, `refreshToken`, `clientSecret`, `password`, `apiKey`, `privateKey`, `cookie`, `authorization`) and secret-like string prefixes (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xoxs-`, `AKIA`, `ASIA`, `Bearer `, `Basic `, `eyJ`, `-----BEGIN `) across all string fields, including identifiers and every URI path segment.
 2. **Zero secret echo in errors:** Validator error messages MUST report only the field path and rule violated. They MUST NEVER echo raw field values, unknown property names, or invalid enum values that might accidentally contain a secret.
 3. **No control characters:** All identifiers, URLs, display strings, scopes, and tags reject ASCII/C1 control characters (`U+0000..=U+001F`, `U+007F..=U+009F`), NUL, CR, and LF.
-4. **Strict URL scheme:** `tokenEndpoint`, `issuerUrl`, and `proxyUpstream` MUST use `https://` for remote hosts. `http://127.0.0.1` and `http://localhost` are allowed ONLY when `allowLocalDevEndpoints` is explicitly `true`. Userinfo (`@`) and fragments (`#`) are always rejected.
+4. **Strict URL scheme and SSRF hygiene:** `tokenEndpoint`, `issuerUrl`, and `proxyUpstream` reject userinfo (`@`), query strings (`?`), fragments (`#`), backslashes (`\`), percent-encoding (`%`), and non-ASCII characters in the authority/host. Bracketed IPv6 hosts are parsed strictly with port bounds `1..=65535`. Remote hosts MUST use `https://`. Loopback hosts (`127.0.0.0/8`, `localhost`, `[::1]`) are rejected even over `https://` unless `allowLocalDevEndpoints` is explicitly `true`. Link-local/metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`), and numeric-only non-dotted IPv4 hostnames (e.g. `2130706433`) are ALWAYS rejected. Because static URL validation cannot prevent DNS rebinding or aliases, consumers MUST also enforce SSRF checks on the resolved IP addresses after DNS resolution.
 5. **Unicode NFC and strict JSON:** All string identifiers and display strings must be Unicode NFC. Duplicate JSON object keys are rejected at any nesting depth.
 
 ## 7. Validation in `agent-foundry`

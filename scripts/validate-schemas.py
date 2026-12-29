@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import ipaddress
 import json
 import math
 import re
@@ -2244,12 +2245,91 @@ def _ca_check_no_secret(val: object, path: str, errors: list[str]) -> None:
         errors.append(f"{path} must not contain a plaintext secret")
 
 
+def _ca_check_uri_no_secret(val: object, path: str, errors: list[str]) -> None:
+    if not isinstance(val, str):
+        return
+    if val.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+        errors.append(f"{path} must not contain a plaintext secret")
+        return
+    if "://" not in val:
+        return
+    rest = val.split("://", 1)[1]
+    for seg in re.split(r"[/?&=:]", rest):
+        if seg and seg.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+            errors.append(f"{path} must not contain a plaintext secret")
+            return
+
+
+def _ca_is_numeric_only_ipv4(host: str) -> bool:
+    if not host:
+        return False
+    if host.isascii() and host.isdigit():
+        return True
+    if host.startswith(("0x", "0X")) and len(host) > 2:
+        try:
+            int(host[2:], 16)
+            return True
+        except ValueError:
+            pass
+    parts = host.split(".")
+    if len(parts) == 4:
+        def _is_num_part(p: str) -> bool:
+            if not p:
+                return False
+            if p.isascii() and p.isdigit():
+                return True
+            if p.startswith(("0x", "0X")) and len(p) > 2:
+                try:
+                    int(p[2:], 16)
+                    return True
+                except ValueError:
+                    return False
+            return False
+
+        if all(_is_num_part(p) for p in parts) and any(
+            p.startswith(("0x", "0X")) or (len(p) > 1 and p.startswith("0"))
+            for p in parts
+        ):
+            return True
+    return False
+
+
+def _ca_is_always_blocked_host(host: str) -> bool:
+    lower = host.lower()
+    if _ca_is_numeric_only_ipv4(lower):
+        return True
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_link_local or addr.is_unspecified
+
+
+def _ca_is_loopback_host(host: str) -> bool:
+    lower = host.lower()
+    if lower == "localhost" or lower.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def _ca_is_valid_port(port: str) -> bool:
+    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
 def _ca_is_valid_endpoint_url(val: object, allow_local_dev: bool) -> bool:
     if not isinstance(val, str) or not (8 <= len(val) <= 512):
         return False
     if ENTITY_CTRL_RE.search(val) is not None or not _is_nfc(val):
         return False
-    if any(ch.isspace() or ch in "@#" for ch in val):
+    if any(ch.isspace() or ch in "@?#\\" for ch in val):
         return False
     if val.startswith("https://"):
         is_https = True
@@ -2259,20 +2339,38 @@ def _ca_is_valid_endpoint_url(val: object, allow_local_dev: bool) -> bool:
         rest = val[len("http://") :]
     else:
         return False
-    authority = rest.split("/", 1)[0].split("?", 1)[0]
-    if not authority:
+    authority = rest.split("/", 1)[0]
+    if not authority or not authority.isascii() or "%" in authority or "\\" in authority:
         return False
     if authority.startswith("["):
-        host = authority.split("]", 1)[0] if "]" in authority else authority
-    elif ":" in authority:
-        host, port = authority.split(":", 1)
-        if not port.isascii() or not port.isdigit() or not (0 <= int(port) <= 65535):
+        if "]" not in authority:
             return False
+        ipv6_str, tail = authority[1:].split("]", 1)
+        if not ipv6_str:
+            return False
+        try:
+            ipaddress.IPv6Address(ipv6_str)
+        except ValueError:
+            return False
+        if tail:
+            if not tail.startswith(":") or not _ca_is_valid_port(tail[1:]):
+                return False
+        host = ipv6_str
     else:
-        host = authority
-    if not host:
+        if "[" in authority or "]" in authority:
+            return False
+        if ":" in authority:
+            host, port = authority.split(":", 1)
+            if not _ca_is_valid_port(port):
+                return False
+        else:
+            host = authority
+    if not host or _ca_is_always_blocked_host(host):
         return False
-    if not is_https and (not allow_local_dev or host not in {"127.0.0.1", "localhost"}):
+    is_loopback = _ca_is_loopback_host(host)
+    if not is_https and (not allow_local_dev or not is_loopback):
+        return False
+    if is_loopback and not allow_local_dev:
         return False
     return True
 
@@ -2318,12 +2416,14 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
         or not _is_nfc(data["accountId"])
     ):
         errors.append("accountId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    _ca_check_no_secret(data["accountId"], "accountId", errors)
     if (
         not isinstance(data["provider"], str)
         or not CA_PROVIDER_RE.match(data["provider"])
         or not _is_nfc(data["provider"])
     ):
         errors.append("provider must match ^[a-z][a-z0-9._-]{0,63}$ and be NFC-normalized")
+    _ca_check_no_secret(data["provider"], "provider", errors)
 
     for field, max_len in (("displayName", 256), ("subject", 256), ("tenant", 128), ("issuer", 256)):
         if field in data:
@@ -2350,9 +2450,13 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
         pid = data["pendingRotationId"]
         if not isinstance(pid, str) or not CA_PENDING_ROTATION_RE.match(pid) or not _is_nfc(pid):
             errors.append("pendingRotationId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ and be NFC-normalized")
-    if rot == "pending_rotation" and not has_pending:
-        errors.append("pendingRotationId is required when rotationState is 'pending_rotation'")
-    if rot in {"active", "revoked", "expired"} and has_pending:
+        _ca_check_no_secret(pid, "pendingRotationId", errors)
+    if isinstance(rot, str) and rot == "pending_rotation":
+        if not has_pending:
+            errors.append("pendingRotationId is required when rotationState is 'pending_rotation'")
+        if _is_strict_int(data["fencingToken"]) and data["fencingToken"] == 0:
+            errors.append("fencingToken must be >= 1 when rotationState is 'pending_rotation'")
+    if isinstance(rot, str) and rot in {"active", "revoked", "expired"} and has_pending:
         errors.append("pendingRotationId must be omitted unless rotationState is 'pending_rotation' or 'recovery_needed'")
 
     if "leaseTtlSeconds" in data:
@@ -2372,8 +2476,10 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
     for field in ("tokenEndpoint", "issuerUrl", "proxyUpstream"):
         if field in data:
             if not _ca_is_valid_endpoint_url(data[field], allow_local):
-                errors.append(f"{field} must be a valid https:// URL without userinfo, fragment, or control chars")
-            _ca_check_no_secret(data[field], field, errors)
+                errors.append(
+                    f"{field} must be a valid https:// URL without userinfo, query, fragment, backslash, percent-encoding, or control chars"
+                )
+            _ca_check_uri_no_secret(data[field], field, errors)
 
     if "scopes" in data:
         _ca_check_unique_strings(
@@ -2421,12 +2527,14 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
                 or not _is_nfc(ap["policyId"])
             ):
                 errors.append("approvalPolicy.policyId invalid")
+            _ca_check_no_secret(ap["policyId"], "approvalPolicy.policyId", errors)
             if not isinstance(ap["requireApproval"], bool):
                 errors.append("approvalPolicy.requireApproval must be a boolean")
             if "defaultGrantScope" in ap:
                 gs = ap["defaultGrantScope"]
                 if not isinstance(gs, str) or not CA_GRANT_SCOPE_RE.match(gs) or not _is_nfc(gs):
                     errors.append("approvalPolicy.defaultGrantScope invalid")
+                _ca_check_no_secret(gs, "approvalPolicy.defaultGrantScope", errors)
 
     if "credentialRef" in data:
         cref = data["credentialRef"]
@@ -2437,7 +2545,7 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
             or not _is_nfc(cref)
         ):
             errors.append("credentialRef invalid")
-        _ca_check_no_secret(cref, "credentialRef", errors)
+        _ca_check_uri_no_secret(cref, "credentialRef", errors)
 
     if "encryption" in data:
         enc = data["encryption"]
@@ -2452,6 +2560,7 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
                 or not _is_nfc(enc["keyId"])
             ):
                 errors.append("encryption.keyId invalid")
+            _ca_check_no_secret(enc["keyId"], "encryption.keyId", errors)
             if not _is_strict_int(enc["aadVersion"]) or not (1 <= enc["aadVersion"] <= 65535):
                 errors.append("encryption.aadVersion must be an integer in 1..=65535")
 

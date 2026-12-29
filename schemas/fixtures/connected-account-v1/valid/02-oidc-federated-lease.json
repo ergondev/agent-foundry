@@ -3,7 +3,7 @@
   "accountId": "acct:oidc-workload-01",
   "provider": "workload_federation",
   "displayName": "Cloud Workload Identity",
-  "subject": "system:serviceaccount:agents:runner",
+  "subject": "system:serviceaccount:example-workloads:runner",
   "authScheme": "oidc_federated",
   "custodyMode": "short_lived_lease",
   "rotationState": "active",
@@ -14,7 +14,7 @@
   "tokenEndpoint": "https://sts.example.org/token",
   "federation": {
     "audience": "https://api.example.org",
-    "subjectPattern": "system:serviceaccount:agents:*",
+    "subjectPattern": "system:serviceaccount:example-workloads:*",
     "workloadIdentityProvider": "projects/example/locations/global/workloadIdentityPools/default"
   },
   "encryption": {

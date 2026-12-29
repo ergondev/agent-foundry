@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:bad-ipv6-host",
+  "provider": "oauth2",
+  "displayName": "Malformed Bracketed IPv6 Host",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "tokenEndpoint": "https://[::1]evil.example/token"
+}

@@ -6,6 +6,7 @@
 //! that might accidentally contain a secret.
 
 use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::{Map, Value};
 use unicode_normalization::is_nfc;
@@ -300,8 +301,77 @@ fn is_valid_credential_ref(s: &str) -> bool {
             .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#'))
 }
 
-fn is_local_dev_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "localhost"
+fn is_numeric_only_ipv4(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X"))
+        && !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    // Reject octal/hex dotted IPv4 forms (e.g. 0177.0.0.1, 0x7f.0.0.1).
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || p.strip_prefix("0x")
+                        .or_else(|| p.strip_prefix("0X"))
+                        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+        && parts.iter().any(|p| {
+            p.starts_with("0x")
+                || p.starts_with("0X")
+                || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn is_always_blocked_ip_or_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if is_numeric_only_ipv4(&lower) {
+        return true;
+    }
+    if let Ok(v4) = lower.parse::<Ipv4Addr>() {
+        // Cloud metadata / link-local (169.254.0.0/16) and unspecified (0.0.0.0).
+        return v4.is_link_local() || v4.is_unspecified();
+    }
+    if let Ok(v6) = lower.parse::<Ipv6Addr>() {
+        let seg0 = v6.segments()[0];
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            return mapped.is_link_local() || mapped.is_unspecified();
+        }
+        return is_link_local || v6.is_unspecified();
+    }
+    false
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(v4) = lower.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    if let Ok(v6) = lower.parse::<Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            return mapped.is_loopback();
+        }
+        return v6.is_loopback();
+    }
+    false
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=65535))
 }
 
 fn is_valid_endpoint_url(s: &str, allow_local_dev: bool) -> bool {
@@ -310,7 +380,7 @@ fn is_valid_endpoint_url(s: &str, allow_local_dev: bool) -> bool {
         return false;
     }
     if s.chars()
-        .any(|c| c.is_whitespace() || matches!(c, '@' | '#'))
+        .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\'))
     {
         return false;
     }
@@ -321,22 +391,37 @@ fn is_valid_endpoint_url(s: &str, allow_local_dev: bool) -> bool {
     } else {
         return false;
     };
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
-    if authority.is_empty() {
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority.contains('%')
+        || authority.contains('\\')
+    {
         return false;
     }
-    let host = if authority.starts_with('[') {
-        authority
-            .split_once(']')
-            .map(|(h, _)| h)
-            .unwrap_or(authority)
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6_str.is_empty() || ipv6_str.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if !is_valid_port(port) {
+                return false;
+            }
+        }
+        ipv6_str
     } else {
+        if authority.contains('[') || authority.contains(']') {
+            return false;
+        }
         match authority.split_once(':') {
             Some((h, port)) => {
-                if port.is_empty()
-                    || !port.bytes().all(|b| b.is_ascii_digit())
-                    || port.parse::<u16>().is_err()
-                {
+                if !is_valid_port(port) {
                     return false;
                 }
                 h
@@ -344,18 +429,46 @@ fn is_valid_endpoint_url(s: &str, allow_local_dev: bool) -> bool {
             None => authority,
         }
     };
-    if host.is_empty() {
+    if host.is_empty() || is_always_blocked_ip_or_host(host) {
         return false;
     }
-    if !is_https && (!allow_local_dev || !is_local_dev_host(host)) {
+    let is_loopback = is_loopback_host(host);
+    if !is_https && (!allow_local_dev || !is_loopback) {
+        return false;
+    }
+    if is_loopback && !allow_local_dev {
         return false;
     }
     true
 }
 
+fn uri_has_secret_segment(s: &str) -> bool {
+    if looks_like_plaintext_secret(s) {
+        return true;
+    }
+    let Some((_, rest)) = s.split_once("://") else {
+        return false;
+    };
+    rest.split(['/', '?', '&', '=', ':'])
+        .filter(|seg| !seg.is_empty())
+        .any(looks_like_plaintext_secret)
+}
+
 fn check_no_plaintext_secret(val: &Value, path: &str, errors: &mut Vec<String>) -> bool {
     if let Some(s) = val.as_str()
         && looks_like_plaintext_secret(s)
+    {
+        return !push_error(
+            errors,
+            format!("{path} must not contain a plaintext secret"),
+        );
+    }
+    false
+}
+
+fn check_uri_no_plaintext_secret(val: &Value, path: &str, errors: &mut Vec<String>) -> bool {
+    if let Some(s) = val.as_str()
+        && uri_has_secret_segment(s)
     {
         return !push_error(
             errors,
@@ -385,29 +498,33 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         return finalize_errors(errors, true);
     }
 
-    if !obj
-        .get("accountId")
-        .and_then(Value::as_str)
-        .is_some_and(is_valid_account_id)
-        && !push_error(
-            &mut errors,
-            "accountId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
-                .to_string(),
-        )
-    {
-        return finalize_errors(errors, true);
+    if let Some(aid) = obj.get("accountId") {
+        if !aid.as_str().is_some_and(is_valid_account_id)
+            && !push_error(
+                &mut errors,
+                "accountId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
+                    .to_string(),
+            )
+        {
+            return finalize_errors(errors, true);
+        }
+        if check_no_plaintext_secret(aid, "accountId", &mut errors) {
+            return finalize_errors(errors, true);
+        }
     }
 
-    if !obj
-        .get("provider")
-        .and_then(Value::as_str)
-        .is_some_and(is_valid_provider_id)
-        && !push_error(
-            &mut errors,
-            "provider must match ^[a-z][a-z0-9._-]{0,63}$ and be NFC-normalized".to_string(),
-        )
-    {
-        return finalize_errors(errors, true);
+    if let Some(prov) = obj.get("provider") {
+        if !prov.as_str().is_some_and(is_valid_provider_id)
+            && !push_error(
+                &mut errors,
+                "provider must match ^[a-z][a-z0-9._-]{0,63}$ and be NFC-normalized".to_string(),
+            )
+        {
+            return finalize_errors(errors, true);
+        }
+        if check_no_plaintext_secret(prov, "provider", &mut errors) {
+            return finalize_errors(errors, true);
+        }
     }
 
     if let Some(dn) = obj.get("displayName") {
@@ -488,7 +605,8 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         }
     }
 
-    match obj.get("fencingToken").and_then(Value::as_u64) {
+    let fencing_token = obj.get("fencingToken").and_then(Value::as_u64);
+    match fencing_token {
         Some(n) if n <= MAX_SAFE_INT => {}
         _ => {
             if !push_error(
@@ -501,24 +619,38 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
     }
 
     let has_pending_id = obj.contains_key("pendingRotationId");
-    if let Some(pid_val) = obj.get("pendingRotationId")
-        && !pid_val.as_str().is_some_and(is_valid_pending_rotation_id)
-        && !push_error(
-            &mut errors,
-            "pendingRotationId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ and be NFC-normalized"
-                .to_string(),
-        )
-    {
-        return finalize_errors(errors, true);
+    if let Some(pid_val) = obj.get("pendingRotationId") {
+        if !pid_val.as_str().is_some_and(is_valid_pending_rotation_id)
+            && !push_error(
+                &mut errors,
+                "pendingRotationId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ and be NFC-normalized"
+                    .to_string(),
+            )
+        {
+            return finalize_errors(errors, true);
+        }
+        if check_no_plaintext_secret(pid_val, "pendingRotationId", &mut errors) {
+            return finalize_errors(errors, true);
+        }
     }
-    if rotation_state == Some("pending_rotation")
-        && !has_pending_id
-        && !push_error(
-            &mut errors,
-            "pendingRotationId is required when rotationState is 'pending_rotation'".to_string(),
-        )
-    {
-        return finalize_errors(errors, true);
+    if rotation_state == Some("pending_rotation") {
+        if !has_pending_id
+            && !push_error(
+                &mut errors,
+                "pendingRotationId is required when rotationState is 'pending_rotation'"
+                    .to_string(),
+            )
+        {
+            return finalize_errors(errors, true);
+        }
+        if matches!(fencing_token, Some(0))
+            && !push_error(
+                &mut errors,
+                "fencingToken must be >= 1 when rotationState is 'pending_rotation'".to_string(),
+            )
+        {
+            return finalize_errors(errors, true);
+        }
     }
     if matches!(rotation_state, Some("active" | "revoked" | "expired")) && has_pending_id
         && !push_error(
@@ -575,13 +707,13 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
                 && !push_error(
                     &mut errors,
                     format!(
-                        "{field} must be a valid https:// URL without userinfo, fragment, or control characters (http://127.0.0.1 or http://localhost allowed only when allowLocalDevEndpoints is true)"
+                        "{field} must be a valid https:// URL without userinfo, query, fragment, backslash, percent-encoding, or control characters (loopback allowed only when allowLocalDevEndpoints is true; metadata/unspecified addresses always rejected)"
                     ),
                 )
             {
                 return finalize_errors(errors, true);
             }
-            if check_no_plaintext_secret(url_val, field, &mut errors) {
+            if check_uri_no_plaintext_secret(url_val, field, &mut errors) {
                 return finalize_errors(errors, true);
             }
         }
@@ -686,17 +818,19 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         {
             return finalize_errors(errors, true);
         }
-        if !aobj
-            .get("policyId")
-            .and_then(Value::as_str)
-            .is_some_and(is_valid_account_id)
-            && !push_error(
-                &mut errors,
-                "approvalPolicy.policyId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
-                    .to_string(),
-            )
-        {
-            return finalize_errors(errors, true);
+        if let Some(pid) = aobj.get("policyId") {
+            if !pid.as_str().is_some_and(is_valid_account_id)
+                && !push_error(
+                    &mut errors,
+                    "approvalPolicy.policyId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
+                        .to_string(),
+                )
+            {
+                return finalize_errors(errors, true);
+            }
+            if check_no_plaintext_secret(pid, "approvalPolicy.policyId", &mut errors) {
+                return finalize_errors(errors, true);
+            }
         }
         if !aobj.get("requireApproval").is_some_and(Value::is_boolean)
             && !push_error(
@@ -706,15 +840,20 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         {
             return finalize_errors(errors, true);
         }
-        if let Some(scope_val) = aobj.get("defaultGrantScope")
-            && !scope_val.as_str().is_some_and(is_valid_grant_scope_id)
-            && !push_error(
-                &mut errors,
-                "approvalPolicy.defaultGrantScope must match ^[a-z][a-z0-9_]{0,63}$ and be NFC-normalized"
-                    .to_string(),
-            )
-        {
-            return finalize_errors(errors, true);
+        if let Some(scope_val) = aobj.get("defaultGrantScope") {
+            if !scope_val.as_str().is_some_and(is_valid_grant_scope_id)
+                && !push_error(
+                    &mut errors,
+                    "approvalPolicy.defaultGrantScope must match ^[a-z][a-z0-9_]{0,63}$ and be NFC-normalized"
+                        .to_string(),
+                )
+            {
+                return finalize_errors(errors, true);
+            }
+            if check_no_plaintext_secret(scope_val, "approvalPolicy.defaultGrantScope", &mut errors)
+            {
+                return finalize_errors(errors, true);
+            }
         }
     }
 
@@ -728,7 +867,7 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         {
             return finalize_errors(errors, true);
         }
-        if check_no_plaintext_secret(cred_val, "credentialRef", &mut errors) {
+        if check_uri_no_plaintext_secret(cred_val, "credentialRef", &mut errors) {
             return finalize_errors(errors, true);
         }
     }
@@ -761,17 +900,19 @@ pub fn validate_connected_account_value(value: &Value) -> Result<(), Vec<String>
         {
             return finalize_errors(errors, true);
         }
-        if !eobj
-            .get("keyId")
-            .and_then(Value::as_str)
-            .is_some_and(is_valid_account_id)
-            && !push_error(
-                &mut errors,
-                "encryption.keyId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
-                    .to_string(),
-            )
-        {
-            return finalize_errors(errors, true);
+        if let Some(kid) = eobj.get("keyId") {
+            if !kid.as_str().is_some_and(is_valid_account_id)
+                && !push_error(
+                    &mut errors,
+                    "encryption.keyId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
+                        .to_string(),
+                )
+            {
+                return finalize_errors(errors, true);
+            }
+            if check_no_plaintext_secret(kid, "encryption.keyId", &mut errors) {
+                return finalize_errors(errors, true);
+            }
         }
         match eobj.get("aadVersion").and_then(Value::as_u64) {
             Some(v) if (1..=MAX_AAD_VERSION).contains(&v) => {}
@@ -916,10 +1057,14 @@ mod tests {
     fn enforces_pending_rotation_and_terminal_state_invariants() {
         let mut pending = base_account();
         pending["rotationState"] = json!("pending_rotation");
+        pending["fencingToken"] = json!(1);
         assert!(validate_connected_account_value(&pending).is_err());
 
         pending["pendingRotationId"] = json!("rot-2026-0001");
         assert!(validate_connected_account_value(&pending).is_ok());
+
+        pending["fencingToken"] = json!(0);
+        assert!(validate_connected_account_value(&pending).is_err());
 
         let mut active_with_pid = base_account();
         active_with_pid["pendingRotationId"] = json!("rot-stale");
@@ -930,6 +1075,95 @@ mod tests {
         assert!(validate_connected_account_value(&recovery).is_ok());
         recovery["pendingRotationId"] = json!("rot-in-doubt");
         assert!(validate_connected_account_value(&recovery).is_ok());
+    }
+
+    #[test]
+    fn rejects_secret_prefixes_across_identifiers_and_uris() {
+        let mut doc = base_account();
+        doc["accountId"] = json!("sk-secret-id");
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
+        doc["pendingRotationId"] = json!("ghp_secretrot");
+        doc["rotationState"] = json!("pending_rotation");
+        doc["fencingToken"] = json!(1);
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
+        doc["credentialRef"] = json!("vault://ghp_secretpath");
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
+        doc["encryption"] = json!({
+            "algorithm": "xchacha20poly1305",
+            "keyId": "AKIAEXAMPLEKEYID",
+            "aadVersion": 1
+        });
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
+        doc["approvalPolicy"] = json!({
+            "contractVersion": APPROVAL_CONTRACT_VERSION,
+            "policyId": "sk-policy-secret",
+            "requireApproval": true
+        });
+        assert!(validate_connected_account_value(&doc).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_hosts_and_ssrf_targets() {
+        for bad_url in [
+            "https://[::1]evil.example/token",
+            "https://[evil.example/token",
+            "https://[]/xx",
+            "https://[::1]:99999/token",
+            "https://[::1]:x/token",
+            "https://trusted.example\\.evil.example/token",
+            "https://oauth%40evil.example/token",
+            "https://oauth.example%00/token",
+            "https://oauth.\u{202E}example/token",
+            "https://oauth.example/token?access_token=ghp_abc",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0.0.0.0/token",
+            "https://[::]/token",
+            "https://[fe80::1]/token",
+            "https://2130706433/token",
+            "https://0177.0.0.1/token",
+            "https://0x7f.0.0.1/token",
+            "https://127.0.0.1/token",
+            "https://localhost/token",
+            "https://[::1]/token",
+        ] {
+            let mut doc = base_account();
+            doc["tokenEndpoint"] = json!(bad_url);
+            assert!(
+                validate_connected_account_value(&doc).is_err(),
+                "expected {bad_url} to be rejected without allowLocalDevEndpoints"
+            );
+        }
+
+        // Metadata and unspecified remain blocked even with allowLocalDevEndpoints: true.
+        for still_blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/token",
+            "https://2130706433/token",
+            "http://[::ffff:169.254.169.254]/token",
+        ] {
+            let mut doc = base_account();
+            doc["allowLocalDevEndpoints"] = json!(true);
+            doc["tokenEndpoint"] = json!(still_blocked);
+            assert!(
+                validate_connected_account_value(&doc).is_err(),
+                "expected {still_blocked} to remain rejected with allowLocalDevEndpoints"
+            );
+        }
+
+        // IPv6 loopback allowed when allowLocalDevEndpoints: true.
+        let mut doc = base_account();
+        doc["allowLocalDevEndpoints"] = json!(true);
+        doc["tokenEndpoint"] = json!("http://[::1]:8080/token");
+        assert!(validate_connected_account_value(&doc).is_ok());
     }
 
     #[test]
