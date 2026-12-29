@@ -38,6 +38,7 @@ fn initialize_and_tools_list() {
             "foundry_validate_artifact_manifest",
             "foundry_validate_artifact_reference",
             "foundry_validate_entity_profile",
+            "foundry_validate_connected_account",
             "foundry_compatibility",
         ]
     );
@@ -510,4 +511,47 @@ fn validate_entity_profile_tool() {
         }),
     );
     assert_eq!(bad["result"]["isError"], true);
+}
+
+#[test]
+fn validate_connected_account_tool_and_no_secret_echo() {
+    let server = FoundryMcpServer::new();
+    let valid_account: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/connected-account-v1/valid/01-oauth2-rotating-proxy.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_connected_account",
+                "arguments": { "payload": valid_account }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_account: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/connected-account-v1/invalid/01-plaintext-refresh-token.json"
+    ))
+    .unwrap();
+    let bad = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 81,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_connected_account",
+                "arguments": { "payload": invalid_account }
+            }
+        }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    let reply_text = bad["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!reply_text.contains("refreshToken"));
+    assert!(!reply_text.contains("dummy-secret-value"));
 }

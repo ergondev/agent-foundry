@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:bad-secret-key",
+  "provider": "oauth2",
+  "displayName": "Bad Secret Key",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "refreshToken": "dummy-secret-value"
+}

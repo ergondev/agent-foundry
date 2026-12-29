@@ -2,6 +2,12 @@
 
 All notable changes to `ergondev/agent-foundry` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `connected-account-v1` (`agent-foundry.connected-account.v1`) specification, JSON Schema Draft 2020-12 contract, conformance fixtures, Python/Rust parity validators with no-secret-echo error reporting, `foundry-validate` CLI kind, and `foundry_validate_connected_account` MCP tool.
+- Registered `connected-account-v1` in `compatibility.json` (including `agent-broker` peer contracts) and `README.md`.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:missing-pending-id",
+  "provider": "oauth2",
+  "displayName": "Missing Pending Rotation ID",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "pending_rotation",
+  "tokenGeneration": 2,
+  "fencingToken": 4
+}

@@ -13,6 +13,7 @@ Agent Foundry repository under `ergondev`.
 - [`specs/artifact-manifest-v1.md`](specs/artifact-manifest-v1.md): Static artifact bundle manifest contract (`agent-foundry.artifact-manifest.v1`) with asset SHA-256 hashes, CSP hashes, and optional host capability catalogue.
 - [`specs/artifact-reference-v1.md`](specs/artifact-reference-v1.md): Durable artifact pointer and integrity reference contract (`agent-foundry.artifact-reference.v1`).
 - [`specs/entity-profile-v1.md`](specs/entity-profile-v1.md): Entity profile contract (`agent-foundry.entity-profile.v1`) with field-level 3-tier classification (`public`, `gated_pii`, `secret_ref`).
+- [`specs/connected-account-v1.md`](specs/connected-account-v1.md): Connected account and federated identity contract (`agent-foundry.connected-account.v1`) with custody modes, single-use rotating refresh token state machine, and envelope encryption metadata.
 
 ## Schemas (`schemas/`)
 
@@ -34,11 +35,13 @@ Agent Foundry repository under `ergondev`.
 - [`schemas/fixtures/artifact-reference-v1/`](schemas/fixtures/artifact-reference-v1/): Valid and invalid test fixtures for artifact references.
 - [`schemas/entity-profile-v1.schema.json`](schemas/entity-profile-v1.schema.json): JSON Schema Draft 2020-12 contract for entity profiles (`EntityProfileV1`).
 - [`schemas/fixtures/entity-profile-v1/`](schemas/fixtures/entity-profile-v1/): Valid and invalid test fixtures for entity profiles and 3-tier classification rules.
+- [`schemas/connected-account-v1.schema.json`](schemas/connected-account-v1.schema.json): JSON Schema Draft 2020-12 contract for connected accounts (`ConnectedAccountV1`).
+- [`schemas/fixtures/connected-account-v1/`](schemas/fixtures/connected-account-v1/): Valid and invalid test fixtures for connected accounts, rotation state machine, custody modes, and secret-hygiene rules.
 - [`schemas/compatibility-v1.schema.json`](schemas/compatibility-v1.schema.json): JSON Schema Draft 2020-12 contract for the ecosystem peer compatibility manifest (`compatibility.json`).
 
 ## Compatibility Manifest (`compatibility.json`)
 
-[`compatibility.json`](compatibility.json) declares the `agent-foundry` version, contract versions (`message-delivery-v1`, `stop-hook-v1`, `agent-dots-v1`, `session-launch-v1`, `encrypted-sync-v1`, `approval-contract-v1`, `artifact-manifest-v1`, `artifact-reference-v1`, `entity-profile-v1`, `compatibility-v1`), and compatible SemVer ranges for sibling Agent Foundry repositories (`agent-toolset`, `agent-guard`, `agent-gateway`, `agent-resource`, `agent-compaction`, `agent-depot`, `agent-dots`, `agent-surfaces`, `agent-artifacts`, `agent-broker`).
+[`compatibility.json`](compatibility.json) declares the `agent-foundry` version, contract versions (`message-delivery-v1`, `stop-hook-v1`, `agent-dots-v1`, `session-launch-v1`, `encrypted-sync-v1`, `approval-contract-v1`, `artifact-manifest-v1`, `artifact-reference-v1`, `entity-profile-v1`, `connected-account-v1`, `compatibility-v1`), and compatible SemVer ranges for sibling Agent Foundry repositories (`agent-toolset`, `agent-guard`, `agent-gateway`, `agent-resource`, `agent-compaction`, `agent-depot`, `agent-dots`, `agent-surfaces`, `agent-artifacts`, `agent-broker`).
 
 ## Rust Workspace (`crates/`)
 
@@ -47,7 +50,7 @@ Agent Foundry repository under `ergondev`.
 - [`crates/foundry-session`](crates/foundry-session): Canonical `session-launch-v1` types with string-only enum deserializers and duplicate-key rejection, `validate_session_launch_spec`, host-agnostic `RuntimeBackend` trait, and deterministic in-memory `DryRunBackend`.
 - [`crates/foundry-stop-hook`](crates/foundry-stop-hook): Canonical `stop-hook-v1` types, validators, deterministic 2 MiB budget truncation (`truncate_request_to_budget`), and provider flavour mapping (`format_for_flavour`).
 - [`crates/foundry-validator`](crates/foundry-validator): Bounded-read (2 MiB max) validator library and `foundry-validate` CLI (`validate <kind> <path|->`, `check-repo <root>`).
-- [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, `foundry_validate_session_launch`, `foundry_validate_encrypted_sync`, `foundry_validate_approval_contract`, `foundry_validate_artifact_manifest`, `foundry_validate_artifact_reference`, `foundry_validate_entity_profile`, and `foundry_compatibility`.
+- [`crates/foundry-mcp`](crates/foundry-mcp): Zero-bloat stdio JSON-RPC 2.0 MCP server (`foundry-mcp`) exposing `foundry_validate_delivery`, `foundry_validate_stop_hook`, `foundry_validate_session_launch`, `foundry_validate_encrypted_sync`, `foundry_validate_approval_contract`, `foundry_validate_artifact_manifest`, `foundry_validate_artifact_reference`, `foundry_validate_entity_profile`, `foundry_validate_connected_account`, and `foundry_compatibility`.
 
 ## Icon Family (`assets/icons/`)
 

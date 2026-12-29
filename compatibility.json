@@ -58,6 +58,12 @@
       "schemaPath": "schemas/entity-profile-v1.schema.json",
       "specPath": "specs/entity-profile-v1.md"
     },
+    "connected-account-v1": {
+      "schemaVersion": "agent-foundry.connected-account.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/connected-account-v1.schema.json",
+      "specPath": "specs/connected-account-v1.md"
+    },
     "compatibility-v1": {
       "schemaVersion": "agent-foundry.compatibility.v1",
       "version": "1.0.0",
@@ -140,6 +146,7 @@
       "versionRange": ">=0.1.0, <1.0.0",
       "contracts": [
         "entity-profile-v1",
+        "connected-account-v1",
         "approval-contract-v1",
         "encrypted-sync-v1",
         "compatibility-v1"

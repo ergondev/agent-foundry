@@ -20,7 +20,8 @@ use foundry_stop_hook::{
 use foundry_validator::{
     CompatibilityManifestV1, MAX_INPUT_BYTES, check_peer_compatibility,
     validate_approval_contract_value, validate_artifact_manifest_value,
-    validate_artifact_reference_value, validate_compatibility, validate_entity_profile_value,
+    validate_artifact_reference_value, validate_compatibility, validate_connected_account_value,
+    validate_entity_profile_value,
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -447,6 +448,7 @@ impl FoundryMcpServer {
             "foundry_validate_artifact_manifest" => call_validate_artifact_manifest(&mut args),
             "foundry_validate_artifact_reference" => call_validate_artifact_reference(&mut args),
             "foundry_validate_entity_profile" => call_validate_entity_profile(&mut args),
+            "foundry_validate_connected_account" => call_validate_connected_account(&mut args),
             "foundry_compatibility" => self.call_compatibility(&args),
             other => {
                 return json_rpc_error(
@@ -721,6 +723,10 @@ fn call_validate_entity_profile(args: &mut Map<String, Value>) -> Result<(bool, 
     call_value_validator(args, "entity-profile", validate_entity_profile_value)
 }
 
+fn call_validate_connected_account(args: &mut Map<String, Value>) -> Result<(bool, Value), String> {
+    call_value_validator(args, "connected-account", validate_connected_account_value)
+}
+
 fn call_value_validator(
     args: &mut Map<String, Value>,
     kind: &str,
@@ -865,6 +871,19 @@ fn tool_definitions() -> Value {
         {
             "name": "foundry_validate_entity_profile",
             "description": "Validate an EntityProfileV1 JSON payload against agent-foundry.entity-profile.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object"
+                    }
+                }
+            }
+        },
+        {
+            "name": "foundry_validate_connected_account",
+            "description": "Validate a ConnectedAccountV1 JSON payload against agent-foundry.connected-account.v1 invariants (subject to the 2 MiB MCP JSON-RPC line limit).",
             "inputSchema": {
                 "type": "object",
                 "required": ["payload"],

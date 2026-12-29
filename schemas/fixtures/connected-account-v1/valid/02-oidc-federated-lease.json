@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:oidc-workload-01",
+  "provider": "workload_federation",
+  "displayName": "Cloud Workload Identity",
+  "subject": "system:serviceaccount:agents:runner",
+  "authScheme": "oidc_federated",
+  "custodyMode": "short_lived_lease",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "leaseTtlSeconds": 300,
+  "issuerUrl": "https://issuer.example.org",
+  "tokenEndpoint": "https://sts.example.org/token",
+  "federation": {
+    "audience": "https://api.example.org",
+    "subjectPattern": "system:serviceaccount:agents:*",
+    "workloadIdentityProvider": "projects/example/locations/global/workloadIdentityPools/default"
+  },
+  "encryption": {
+    "algorithm": "aes256gcm",
+    "keyId": "kms:workload-key-1",
+    "aadVersion": 2
+  }
+}

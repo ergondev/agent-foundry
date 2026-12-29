@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:legacy-api-key",
+  "provider": "api_key",
+  "displayName": "Readonly Analytics Key",
+  "authScheme": "api_key",
+  "custodyMode": "proxy_only",
+  "rotationState": "revoked",
+  "tokenGeneration": 1,
+  "fencingToken": 3,
+  "credentialRef": "keychain://analytics/readonly"
+}
