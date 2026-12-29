@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "bad id with spaces\n",
+  "kind": "organization",
+  "displayName": "Bad Entity ID",
+  "fields": {}
+}

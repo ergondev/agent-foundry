@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "person:alex-morgan",
+  "kind": "person",
+  "displayName": "Alex Morgan",
+  "fields": {
+    "note": {
+      "tier": "internal_unclassified",
+      "value": "invalid tier value"
+    }
+  }
+}

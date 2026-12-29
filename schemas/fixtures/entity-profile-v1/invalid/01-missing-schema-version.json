@@ -1,0 +1,11 @@
+{
+  "entityId": "org:acme-example",
+  "kind": "organization",
+  "displayName": "Acme Example Ltd",
+  "fields": {
+    "website": {
+      "tier": "public",
+      "value": "https://example.org"
+    }
+  }
+}

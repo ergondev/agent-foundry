@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "ws:platform-core",
+  "kind": "workspace",
+  "displayName": "Platform Core",
+  "fields": {}
+}

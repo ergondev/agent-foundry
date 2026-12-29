@@ -3,9 +3,11 @@
 
 pub mod approval_contract;
 pub mod artifact_contracts;
+pub mod entity_profile;
 
 pub use approval_contract::validate_approval_contract_value;
 pub use artifact_contracts::{validate_artifact_manifest_value, validate_artifact_reference_value};
+pub use entity_profile::validate_entity_profile_value;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -59,6 +61,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "approval-contract-v1",
     "artifact-manifest-v1",
     "artifact-reference-v1",
+    "entity-profile-v1",
     "compatibility-v1",
 ];
 
@@ -73,6 +76,7 @@ pub const REQUIRED_PEERS: &[&str] = &[
     "agent-dots",
     "agent-surfaces",
     "agent-artifacts",
+    "agent-broker",
 ];
 
 /// Supported contract kinds accepted by `foundry-validate validate <kind> <path|->`.
@@ -88,6 +92,7 @@ pub enum ContractKind {
     ApprovalContract,
     ArtifactManifest,
     ArtifactReference,
+    EntityProfile,
     Compatibility,
 }
 
@@ -106,9 +111,10 @@ impl std::str::FromStr for ContractKind {
             "approval-contract" | "approval-contract-v1" => Ok(Self::ApprovalContract),
             "artifact-manifest" | "artifact-manifest-v1" => Ok(Self::ArtifactManifest),
             "artifact-reference" | "artifact-reference-v1" => Ok(Self::ArtifactReference),
+            "entity-profile" | "entity-profile-v1" => Ok(Self::EntityProfile),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|compatibility)"
             )),
         }
     }
@@ -437,6 +443,8 @@ pub struct RepoCheckSummary {
     pub invalid_artifact_manifests: usize,
     pub valid_artifact_references: usize,
     pub invalid_artifact_references: usize,
+    pub valid_entity_profiles: usize,
+    pub invalid_entity_profiles: usize,
     pub compatibility_ok: bool,
 }
 
@@ -805,6 +813,10 @@ pub fn validate_bytes(
             let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
             validate_artifact_reference_value(&parsed.0).map_err(ValidatorError::Invalid)
         }
+        ContractKind::EntityProfile => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_entity_profile_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -993,6 +1005,15 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         &mut failures,
     )?;
 
+    let ep_root = root.join("schemas/fixtures/entity-profile-v1");
+    let (valid_entity_profiles, invalid_entity_profiles) = check_suite(
+        "entity-profile",
+        &ep_root.join("valid"),
+        &ep_root.join("invalid"),
+        ContractKind::EntityProfile,
+        &mut failures,
+    )?;
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -1027,6 +1048,8 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_artifact_manifests,
         valid_artifact_references,
         invalid_artifact_references,
+        valid_entity_profiles,
+        invalid_entity_profiles,
         compatibility_ok,
     })
 }
