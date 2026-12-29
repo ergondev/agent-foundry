@@ -2298,7 +2298,7 @@ def _ca_is_numeric_label(p: str) -> bool:
         return False
     if p.isascii() and p.isdigit():
         return True
-    if p.startswith(("0x", "0X")) and len(p) > 2:
+    if p.startswith(("0x", "0X")):
         hex_part = p[2:]
         return hex_part.isascii() and all(ch in "0123456789abcdefABCDEF" for ch in hex_part)
     return False

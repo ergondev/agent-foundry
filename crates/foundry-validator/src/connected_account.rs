@@ -369,7 +369,7 @@ fn is_numeric_label(p: &str) -> bool {
     }
     p.strip_prefix("0x")
         .or_else(|| p.strip_prefix("0X"))
-        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_numeric_only_ipv4(host: &str) -> bool {
@@ -1206,6 +1206,7 @@ mod tests {
             "https://0x7f.0.0.1/token",
             "https://127.0.0.1/token",
             "https://127.1/token",
+            "https://127.0x.0x.1/token",
             "https://0x7f.1/token",
             "https://169.254.43518/token",
             "https://169.254.169.254./latest/meta-data",
