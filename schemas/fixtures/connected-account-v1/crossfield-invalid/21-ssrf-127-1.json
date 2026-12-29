@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:ssrf-loopback-shorthand",
+  "provider": "oauth2",
+  "displayName": "Loopback Shorthand IPv4",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "tokenEndpoint": "https://127.1/token"
+}

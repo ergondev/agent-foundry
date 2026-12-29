@@ -1026,13 +1026,27 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     )?;
 
     let ca_root = root.join("schemas/fixtures/connected-account-v1");
-    let (valid_connected_accounts, invalid_connected_accounts) = check_suite(
+    let (valid_connected_accounts, mut invalid_connected_accounts) = check_suite(
         "connected-account",
         &ca_root.join("valid"),
         &ca_root.join("invalid"),
         ContractKind::ConnectedAccount,
         &mut failures,
     )?;
+    let ca_crossfield_files = json_files(&ca_root.join("crossfield-invalid"))?;
+    if ca_crossfield_files.is_empty() {
+        failures.push("connected-account-crossfield: no fixtures found".to_string());
+    }
+    for path in &ca_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::ConnectedAccount, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID connected-account-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_connected_accounts += ca_crossfield_files.len();
 
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;

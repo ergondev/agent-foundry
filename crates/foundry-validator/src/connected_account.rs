@@ -144,11 +144,70 @@ fn is_forbidden_secret_key(key: &str) -> bool {
     FORBIDDEN_SECRET_KEYS.contains(&norm.as_str())
 }
 
+fn percent_decode_ascii(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded.is_ascii() {
+                out.push(decoded as char);
+                i += 3;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().expect("valid UTF-8 char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn looks_like_plaintext_secret(s: &str) -> bool {
     let trimmed = s.trim_start();
-    SECRET_VALUE_PREFIXES
+    if SECRET_VALUE_PREFIXES
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    if s.contains('/') || s.contains('%') || s.contains(':') {
+        let decoded = percent_decode_ascii(s);
+        for candidate in [s, decoded.as_str()] {
+            if SECRET_VALUE_PREFIXES
+                .iter()
+                .any(|prefix| candidate.trim_start().starts_with(prefix))
+            {
+                return true;
+            }
+            if candidate
+                .split(['/', '?', '&', '=', ':'])
+                .filter(|seg| !seg.is_empty())
+                .any(|seg| {
+                    let t = seg.trim_start();
+                    SECRET_VALUE_PREFIXES
+                        .iter()
+                        .any(|prefix| t.starts_with(prefix))
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_keys(
@@ -301,39 +360,46 @@ fn is_valid_credential_ref(s: &str) -> bool {
             .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#'))
 }
 
+fn is_numeric_label(p: &str) -> bool {
+    if p.is_empty() {
+        return false;
+    }
+    if p.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    p.strip_prefix("0x")
+        .or_else(|| p.strip_prefix("0X"))
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn is_numeric_only_ipv4(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    if host.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X"))
-        && !hex.is_empty()
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return true;
-    }
-    // Reject octal/hex dotted IPv4 forms (e.g. 0177.0.0.1, 0x7f.0.0.1).
     let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && (p.bytes().all(|b| b.is_ascii_digit())
-                    || p.strip_prefix("0x")
-                        .or_else(|| p.strip_prefix("0X"))
-                        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
-        })
-        && parts.iter().any(|p| {
-            p.starts_with("0x")
-                || p.starts_with("0X")
-                || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
-        })
+    if !parts.iter().all(|p| is_numeric_label(p)) {
+        return false;
+    }
+    // Any numeric-only host with != 4 labels (e.g. 2130706433, 127.1, 169.254.43518, 0x7f.1)
+    // is a shorthand/non-canonical IPv4 literal and must be rejected.
+    if parts.len() != 4 {
+        return true;
+    }
+    // Reject octal/hex dotted 4-label IPv4 forms (e.g. 0177.0.0.1, 0x7f.0.0.1).
+    parts.iter().any(|p| {
+        p.starts_with("0x")
+            || p.starts_with("0X")
+            || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 fn is_always_blocked_ip_or_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if is_numeric_only_ipv4(&lower) {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('_') || is_numeric_only_ipv4(&lower) {
         return true;
     }
     if let Ok(v4) = lower.parse::<Ipv4Addr>() {
@@ -352,7 +418,7 @@ fn is_always_blocked_ip_or_host(host: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
@@ -1084,6 +1150,14 @@ mod tests {
         assert!(validate_connected_account_value(&doc).is_err());
 
         let mut doc = base_account();
+        doc["accountId"] = json!("acct/ghp_secretsegment");
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
+        doc["credentialRef"] = json!("vault://brokers/%67hp_secretencoded");
+        assert!(validate_connected_account_value(&doc).is_err());
+
+        let mut doc = base_account();
         doc["pendingRotationId"] = json!("ghp_secretrot");
         doc["rotationState"] = json!("pending_rotation");
         doc["fencingToken"] = json!(1);
@@ -1131,7 +1205,14 @@ mod tests {
             "https://0177.0.0.1/token",
             "https://0x7f.0.0.1/token",
             "https://127.0.0.1/token",
+            "https://127.1/token",
+            "https://0x7f.1/token",
+            "https://169.254.43518/token",
+            "https://169.254.169.254./latest/meta-data",
+            "https://0x1_0/token",
             "https://localhost/token",
+            "https://localhost./token",
+            "https://sub.localhost./token",
             "https://[::1]/token",
         ] {
             let mut doc = base_account();

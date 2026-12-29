@@ -76,6 +76,7 @@ CONNECTED_ACCOUNT_SCHEMA_PATH = ROOT / "schemas" / "connected-account-v1.schema.
 CONNECTED_ACCOUNT_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "connected-account-v1"
 CONNECTED_ACCOUNT_VALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "valid"
 CONNECTED_ACCOUNT_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "invalid"
+CONNECTED_ACCOUNT_CROSSFIELD_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "crossfield-invalid"
 
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
@@ -2240,63 +2241,91 @@ def _ca_check_keys(
     return failed
 
 
+def _ca_percent_decode_ascii(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "%" and i + 2 < n:
+            hi_lo = s[i + 1 : i + 3]
+            if hi_lo.isascii() and all(ch in "0123456789abcdefABCDEF" for ch in hi_lo):
+                val = int(hi_lo, 16)
+                if val < 0x80:
+                    out.append(chr(val))
+                    i += 3
+                    continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _ca_looks_like_secret(val: str) -> bool:
+    if val.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+        return True
+    if "/" in val or "%" in val or ":" in val:
+        decoded = _ca_percent_decode_ascii(val)
+        for candidate in (val, decoded):
+            if candidate.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+                return True
+            for seg in re.split(r"[/?&=:]", candidate):
+                if seg and seg.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+                    return True
+    return False
+
+
 def _ca_check_no_secret(val: object, path: str, errors: list[str]) -> None:
-    if isinstance(val, str) and val.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+    if isinstance(val, str) and _ca_looks_like_secret(val):
         errors.append(f"{path} must not contain a plaintext secret")
 
 
 def _ca_check_uri_no_secret(val: object, path: str, errors: list[str]) -> None:
     if not isinstance(val, str):
         return
-    if val.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+    if _ca_looks_like_secret(val):
         errors.append(f"{path} must not contain a plaintext secret")
         return
     if "://" not in val:
         return
-    rest = val.split("://", 1)[1]
+    rest = _ca_percent_decode_ascii(val.split("://", 1)[1])
     for seg in re.split(r"[/?&=:]", rest):
         if seg and seg.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
             errors.append(f"{path} must not contain a plaintext secret")
             return
 
 
-def _ca_is_numeric_only_ipv4(host: str) -> bool:
-    if not host:
+def _ca_is_numeric_label(p: str) -> bool:
+    if not p:
         return False
-    if host.isascii() and host.isdigit():
+    if p.isascii() and p.isdigit():
         return True
-    if host.startswith(("0x", "0X")) and len(host) > 2:
-        try:
-            int(host[2:], 16)
-            return True
-        except ValueError:
-            pass
-    parts = host.split(".")
-    if len(parts) == 4:
-        def _is_num_part(p: str) -> bool:
-            if not p:
-                return False
-            if p.isascii() and p.isdigit():
-                return True
-            if p.startswith(("0x", "0X")) and len(p) > 2:
-                try:
-                    int(p[2:], 16)
-                    return True
-                except ValueError:
-                    return False
-            return False
-
-        if all(_is_num_part(p) for p in parts) and any(
-            p.startswith(("0x", "0X")) or (len(p) > 1 and p.startswith("0"))
-            for p in parts
-        ):
-            return True
+    if p.startswith(("0x", "0X")) and len(p) > 2:
+        hex_part = p[2:]
+        return hex_part.isascii() and all(ch in "0123456789abcdefABCDEF" for ch in hex_part)
     return False
 
 
+def _ca_is_numeric_only_ipv4(host: str) -> bool:
+    if not host:
+        return False
+    parts = host.split(".")
+    if not all(_ca_is_numeric_label(p) for p in parts):
+        return False
+    # Any numeric-only host with != 4 labels (e.g. 2130706433, 127.1, 169.254.43518, 0x7f.1)
+    # is a shorthand/non-canonical IPv4 literal and must be rejected.
+    if len(parts) != 4:
+        return True
+    return any(
+        p.startswith(("0x", "0X")) or (len(p) > 1 and p.startswith("0"))
+        for p in parts
+    )
+
+
 def _ca_is_always_blocked_host(host: str) -> bool:
-    lower = host.lower()
-    if _ca_is_numeric_only_ipv4(lower):
+    trimmed = host.rstrip(".")
+    if not trimmed:
+        return True
+    lower = trimmed.lower()
+    if "_" in lower or _ca_is_numeric_only_ipv4(lower):
         return True
     try:
         addr = ipaddress.ip_address(lower)
@@ -2308,7 +2337,7 @@ def _ca_is_always_blocked_host(host: str) -> bool:
 
 
 def _ca_is_loopback_host(host: str) -> bool:
-    lower = host.lower()
+    lower = host.rstrip(".").lower()
     if lower == "localhost" or lower.endswith(".localhost"):
         return True
     try:
@@ -3076,6 +3105,18 @@ def main() -> int:
         min_invalid=8,
         failures=failures,
     )
+
+    ca_crossfield_files = sorted(CONNECTED_ACCOUNT_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not ca_crossfield_files:
+        failures.append("connected-account-crossfield: no fixtures found")
+    for path in ca_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_connected_account_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID connected-account-crossfield passed stdlib check ({path.name})")
+            print(f"  [connected-account:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [connected-account:crossfield-invalid] {path.name}: rejected as expected")
 
     am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not am_crossfield_files:
