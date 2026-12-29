@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:saas-pending-rot",
+  "provider": "oauth2",
+  "displayName": "CRM Rotating Account",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "pending_rotation",
+  "tokenGeneration": 7,
+  "fencingToken": 21,
+  "pendingRotationId": "rot-20261230-0007",
+  "tokenEndpoint": "https://auth.example.com/oauth/token",
+  "proxyUpstream": "https://api.example.com/v2"
+}

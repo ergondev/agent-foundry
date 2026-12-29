@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:lease-no-ttl",
+  "provider": "oidc",
+  "displayName": "Lease Missing TTL",
+  "authScheme": "oidc_federated",
+  "custodyMode": "short_lived_lease",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0
+}

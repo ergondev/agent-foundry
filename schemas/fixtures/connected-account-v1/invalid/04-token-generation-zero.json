@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:zero-gen",
+  "provider": "oauth2",
+  "displayName": "Zero Token Generation",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 0,
+  "fencingToken": 0
+}

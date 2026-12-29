@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:ssrf-metadata",
+  "provider": "oauth2",
+  "displayName": "Cloud Metadata SSRF Endpoint",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "allowLocalDevEndpoints": true,
+  "tokenEndpoint": "https://169.254.169.254/latest/meta-data"
+}

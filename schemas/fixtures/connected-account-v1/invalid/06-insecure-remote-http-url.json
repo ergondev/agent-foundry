@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:remote-http",
+  "provider": "oauth2",
+  "displayName": "Remote HTTP Endpoint",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "tokenEndpoint": "http://oauth.example.com/token"
+}

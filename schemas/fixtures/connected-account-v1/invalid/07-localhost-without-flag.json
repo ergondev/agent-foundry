@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:local-no-flag",
+  "provider": "oauth2",
+  "displayName": "Local HTTP Without Flag",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "tokenEndpoint": "http://127.0.0.1:8080/token"
+}

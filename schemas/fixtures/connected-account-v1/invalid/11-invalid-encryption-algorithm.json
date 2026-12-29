@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:bad-enc-alg",
+  "provider": "oauth2",
+  "displayName": "Weak Encryption Algorithm",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "encryption": {
+    "algorithm": "xor",
+    "keyId": "kms:weak-key",
+    "aadVersion": 1
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:github-prod",
+  "provider": "oauth2",
+  "displayName": "GitHub Production",
+  "subject": "octocat",
+  "tenant": "acme-org",
+  "issuer": "https://github.com",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 4,
+  "fencingToken": 12,
+  "tokenEndpoint": "https://github.com/login/oauth/access_token",
+  "issuerUrl": "https://github.com",
+  "proxyUpstream": "https://api.github.com",
+  "scopes": [
+    "repo",
+    "read:org"
+  ],
+  "approvalPolicy": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "policyId": "policy:github-write",
+    "requireApproval": true,
+    "defaultGrantScope": "one_shot"
+  },
+  "credentialRef": "vault://brokers/github/prod",
+  "encryption": {
+    "algorithm": "xchacha20poly1305",
+    "keyId": "kms:accounts-key-2026",
+    "aadVersion": 1
+  },
+  "metadata": {
+    "createdAt": "2026-12-01T08:00:00Z",
+    "updatedAt": "2026-12-30T01:00:00Z",
+    "lastRotatedAt": "2026-12-30T00:59:00Z",
+    "owner": "platform-security",
+    "tags": [
+      "production",
+      "vcs"
+    ]
+  }
+}

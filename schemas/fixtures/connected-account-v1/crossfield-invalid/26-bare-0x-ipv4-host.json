@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:ssrf-bare-0x-ipv4",
+  "provider": "oauth2",
+  "displayName": "Bare 0x IPv4 Host Label",
+  "authScheme": "oauth2_static",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0,
+  "tokenEndpoint": "https://127.0x.0x.1/token"
+}

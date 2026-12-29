@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:active-stale-pid",
+  "provider": "oauth2",
+  "displayName": "Active With Stale Pending ID",
+  "authScheme": "oauth2_rotating",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 2,
+  "fencingToken": 4,
+  "pendingRotationId": "rot-stale-001"
+}

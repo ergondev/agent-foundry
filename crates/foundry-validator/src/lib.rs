@@ -3,10 +3,12 @@
 
 pub mod approval_contract;
 pub mod artifact_contracts;
+pub mod connected_account;
 pub mod entity_profile;
 
 pub use approval_contract::validate_approval_contract_value;
 pub use artifact_contracts::{validate_artifact_manifest_value, validate_artifact_reference_value};
+pub use connected_account::validate_connected_account_value;
 pub use entity_profile::validate_entity_profile_value;
 
 use std::collections::BTreeMap;
@@ -62,6 +64,7 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "artifact-manifest-v1",
     "artifact-reference-v1",
     "entity-profile-v1",
+    "connected-account-v1",
     "compatibility-v1",
 ];
 
@@ -93,6 +96,7 @@ pub enum ContractKind {
     ArtifactManifest,
     ArtifactReference,
     EntityProfile,
+    ConnectedAccount,
     Compatibility,
 }
 
@@ -112,9 +116,10 @@ impl std::str::FromStr for ContractKind {
             "artifact-manifest" | "artifact-manifest-v1" => Ok(Self::ArtifactManifest),
             "artifact-reference" | "artifact-reference-v1" => Ok(Self::ArtifactReference),
             "entity-profile" | "entity-profile-v1" => Ok(Self::EntityProfile),
+            "connected-account" | "connected-account-v1" => Ok(Self::ConnectedAccount),
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|connected-account|compatibility)"
             )),
         }
     }
@@ -445,6 +450,8 @@ pub struct RepoCheckSummary {
     pub invalid_artifact_references: usize,
     pub valid_entity_profiles: usize,
     pub invalid_entity_profiles: usize,
+    pub valid_connected_accounts: usize,
+    pub invalid_connected_accounts: usize,
     pub compatibility_ok: bool,
 }
 
@@ -817,6 +824,10 @@ pub fn validate_bytes(
             let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
             validate_entity_profile_value(&parsed.0).map_err(ValidatorError::Invalid)
         }
+        ContractKind::ConnectedAccount => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_connected_account_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -1014,6 +1025,29 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         &mut failures,
     )?;
 
+    let ca_root = root.join("schemas/fixtures/connected-account-v1");
+    let (valid_connected_accounts, mut invalid_connected_accounts) = check_suite(
+        "connected-account",
+        &ca_root.join("valid"),
+        &ca_root.join("invalid"),
+        ContractKind::ConnectedAccount,
+        &mut failures,
+    )?;
+    let ca_crossfield_files = json_files(&ca_root.join("crossfield-invalid"))?;
+    if ca_crossfield_files.is_empty() {
+        failures.push("connected-account-crossfield: no fixtures found".to_string());
+    }
+    for path in &ca_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::ConnectedAccount, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID connected-account-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_connected_accounts += ca_crossfield_files.len();
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -1050,6 +1084,8 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_artifact_references,
         valid_entity_profiles,
         invalid_entity_profiles,
+        valid_connected_accounts,
+        invalid_connected_accounts,
         compatibility_ok,
     })
 }

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:bad-enum",
+  "provider": "oauth2",
+  "displayName": "Invalid Auth Scheme",
+  "authScheme": "plaintext_password",
+  "custodyMode": "proxy_only",
+  "rotationState": "active",
+  "tokenGeneration": 1,
+  "fencingToken": 0
+}

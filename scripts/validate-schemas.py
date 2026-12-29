@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import ipaddress
 import json
 import math
 import re
@@ -71,6 +72,12 @@ ENTITY_PROFILE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "entity-profile-v1
 ENTITY_PROFILE_VALID_DIR = ENTITY_PROFILE_FIXTURES_DIR / "valid"
 ENTITY_PROFILE_INVALID_DIR = ENTITY_PROFILE_FIXTURES_DIR / "invalid"
 
+CONNECTED_ACCOUNT_SCHEMA_PATH = ROOT / "schemas" / "connected-account-v1.schema.json"
+CONNECTED_ACCOUNT_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "connected-account-v1"
+CONNECTED_ACCOUNT_VALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "valid"
+CONNECTED_ACCOUNT_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "invalid"
+CONNECTED_ACCOUNT_CROSSFIELD_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "crossfield-invalid"
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
@@ -78,6 +85,8 @@ ENCRYPTED_SYNC_SCHEMA_VERSION = "agent-foundry.encrypted-sync.v1"
 ARTIFACT_MANIFEST_SCHEMA_VERSION = "agent-foundry.artifact-manifest.v1"
 ARTIFACT_REFERENCE_SCHEMA_VERSION = "agent-foundry.artifact-reference.v1"
 ENTITY_PROFILE_SCHEMA_VERSION = "agent-foundry.entity-profile.v1"
+CONNECTED_ACCOUNT_SCHEMA_VERSION = "agent-foundry.connected-account.v1"
+APPROVAL_CONTRACT_VERSION = "agent-resource.approval-contract.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
 EXPECTED_COMPAT_CONTRACTS = frozenset(
@@ -91,6 +100,7 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "artifact-manifest-v1",
         "artifact-reference-v1",
         "entity-profile-v1",
+        "connected-account-v1",
         "compatibility-v1",
     }
 )
@@ -2104,6 +2114,516 @@ def validate_entity_profile_stdlib(data: object) -> list[str]:
     return errors
 
 
+CONNECTED_ACCOUNT_TOP_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "accountId",
+        "provider",
+        "displayName",
+        "authScheme",
+        "custodyMode",
+        "rotationState",
+        "tokenGeneration",
+        "fencingToken",
+    }
+)
+CONNECTED_ACCOUNT_TOP_OPTIONAL = frozenset(
+    {
+        "subject",
+        "tenant",
+        "issuer",
+        "pendingRotationId",
+        "leaseTtlSeconds",
+        "allowLocalDevEndpoints",
+        "tokenEndpoint",
+        "issuerUrl",
+        "proxyUpstream",
+        "scopes",
+        "federation",
+        "approvalPolicy",
+        "credentialRef",
+        "encryption",
+        "metadata",
+    }
+)
+CONNECTED_ACCOUNT_AUTH_SCHEMES = frozenset(
+    {
+        "oauth2_rotating",
+        "oauth2_static",
+        "oidc_federated",
+        "saml_sso",
+        "cookie_csrf",
+        "api_key",
+        "mtls",
+        "broker_credentials",
+        "custom_plugin",
+    }
+)
+CONNECTED_ACCOUNT_CUSTODY_MODES = frozenset({"proxy_only", "short_lived_lease"})
+CONNECTED_ACCOUNT_ROTATION_STATES = frozenset(
+    {"active", "pending_rotation", "recovery_needed", "revoked", "expired"}
+)
+CONNECTED_ACCOUNT_ENC_ALGS = frozenset({"xchacha20poly1305", "aes256gcm"})
+CONNECTED_ACCOUNT_FORBIDDEN_SECRET_KEYS = frozenset(
+    {
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "clientsecret",
+        "secret",
+        "password",
+        "apikey",
+        "privatekey",
+        "cookie",
+        "authorization",
+        "bearertoken",
+        "sessiontoken",
+    }
+)
+CONNECTED_ACCOUNT_SECRET_PREFIXES = (
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxs-",
+    "AKIA",
+    "ASIA",
+    "Bearer ",
+    "Basic ",
+    "eyJ",
+    "-----BEGIN ",
+)
+CA_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}\Z")
+CA_PENDING_ROTATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+CA_GRANT_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+CA_SCOPE_RE = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f]{1,128}\Z")
+CA_MAX_SAFE_INT = 9007199254740991
+
+
+def _ca_check_keys(
+    obj: dict[str, object],
+    required: frozenset[str],
+    optional: frozenset[str],
+    prefix: str,
+    errors: list[str],
+) -> bool:
+    """Validate object keys without echoing unknown/secret key names."""
+    keys = set(obj.keys())
+    missing = required - keys
+    extra = keys - (required | optional)
+    failed = False
+    if missing:
+        errors.append(f"{prefix}missing required fields: {sorted(missing)}")
+        failed = True
+    has_secret_key = any(
+        "".join(ch.lower() for ch in k if ch.isalnum() and ch.isascii())
+        in CONNECTED_ACCOUNT_FORBIDDEN_SECRET_KEYS
+        for k in extra
+    )
+    unknown_count = len(extra) - (
+        sum(
+            1
+            for k in extra
+            if "".join(ch.lower() for ch in k if ch.isalnum() and ch.isascii())
+            in CONNECTED_ACCOUNT_FORBIDDEN_SECRET_KEYS
+        )
+    )
+    if has_secret_key:
+        errors.append(f"{prefix}contains forbidden plaintext secret field")
+        failed = True
+    if unknown_count > 0:
+        errors.append(f"{prefix}contains {unknown_count} unexpected field(s)")
+        failed = True
+    return failed
+
+
+def _ca_percent_decode_ascii(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "%" and i + 2 < n:
+            hi_lo = s[i + 1 : i + 3]
+            if hi_lo.isascii() and all(ch in "0123456789abcdefABCDEF" for ch in hi_lo):
+                val = int(hi_lo, 16)
+                if val < 0x80:
+                    out.append(chr(val))
+                    i += 3
+                    continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _ca_looks_like_secret(val: str) -> bool:
+    if val.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+        return True
+    if "/" in val or "%" in val or ":" in val:
+        decoded = _ca_percent_decode_ascii(val)
+        for candidate in (val, decoded):
+            if candidate.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+                return True
+            for seg in re.split(r"[/?&=:]", candidate):
+                if seg and seg.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+                    return True
+    return False
+
+
+def _ca_check_no_secret(val: object, path: str, errors: list[str]) -> None:
+    if isinstance(val, str) and _ca_looks_like_secret(val):
+        errors.append(f"{path} must not contain a plaintext secret")
+
+
+def _ca_check_uri_no_secret(val: object, path: str, errors: list[str]) -> None:
+    if not isinstance(val, str):
+        return
+    if _ca_looks_like_secret(val):
+        errors.append(f"{path} must not contain a plaintext secret")
+        return
+    if "://" not in val:
+        return
+    rest = _ca_percent_decode_ascii(val.split("://", 1)[1])
+    for seg in re.split(r"[/?&=:]", rest):
+        if seg and seg.lstrip().startswith(CONNECTED_ACCOUNT_SECRET_PREFIXES):
+            errors.append(f"{path} must not contain a plaintext secret")
+            return
+
+
+def _ca_is_numeric_label(p: str) -> bool:
+    if not p:
+        return False
+    if p.isascii() and p.isdigit():
+        return True
+    if p.startswith(("0x", "0X")):
+        hex_part = p[2:]
+        return hex_part.isascii() and all(ch in "0123456789abcdefABCDEF" for ch in hex_part)
+    return False
+
+
+def _ca_is_numeric_only_ipv4(host: str) -> bool:
+    if not host:
+        return False
+    parts = host.split(".")
+    if not all(_ca_is_numeric_label(p) for p in parts):
+        return False
+    # Any numeric-only host with != 4 labels (e.g. 2130706433, 127.1, 169.254.43518, 0x7f.1)
+    # is a shorthand/non-canonical IPv4 literal and must be rejected.
+    if len(parts) != 4:
+        return True
+    return any(
+        p.startswith(("0x", "0X")) or (len(p) > 1 and p.startswith("0"))
+        for p in parts
+    )
+
+
+def _ca_is_always_blocked_host(host: str) -> bool:
+    trimmed = host.rstrip(".")
+    if not trimmed:
+        return True
+    lower = trimmed.lower()
+    if "_" in lower or _ca_is_numeric_only_ipv4(lower):
+        return True
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_link_local or addr.is_unspecified
+
+
+def _ca_is_loopback_host(host: str) -> bool:
+    lower = host.rstrip(".").lower()
+    if lower == "localhost" or lower.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def _ca_is_valid_port(port: str) -> bool:
+    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
+def _ca_is_valid_endpoint_url(val: object, allow_local_dev: bool) -> bool:
+    if not isinstance(val, str) or not (8 <= len(val) <= 512):
+        return False
+    if ENTITY_CTRL_RE.search(val) is not None or not _is_nfc(val):
+        return False
+    if any(ch.isspace() or ch in "@?#\\" for ch in val):
+        return False
+    if val.startswith("https://"):
+        is_https = True
+        rest = val[len("https://") :]
+    elif val.startswith("http://"):
+        is_https = False
+        rest = val[len("http://") :]
+    else:
+        return False
+    authority = rest.split("/", 1)[0]
+    if not authority or not authority.isascii() or "%" in authority or "\\" in authority:
+        return False
+    if authority.startswith("["):
+        if "]" not in authority:
+            return False
+        ipv6_str, tail = authority[1:].split("]", 1)
+        if not ipv6_str:
+            return False
+        try:
+            ipaddress.IPv6Address(ipv6_str)
+        except ValueError:
+            return False
+        if tail:
+            if not tail.startswith(":") or not _ca_is_valid_port(tail[1:]):
+                return False
+        host = ipv6_str
+    else:
+        if "[" in authority or "]" in authority:
+            return False
+        if ":" in authority:
+            host, port = authority.split(":", 1)
+            if not _ca_is_valid_port(port):
+                return False
+        else:
+            host = authority
+    if not host or _ca_is_always_blocked_host(host):
+        return False
+    is_loopback = _ca_is_loopback_host(host)
+    if not is_https and (not allow_local_dev or not is_loopback):
+        return False
+    if is_loopback and not allow_local_dev:
+        return False
+    return True
+
+
+def _ca_check_unique_strings(
+    val: object,
+    path: str,
+    max_items: int,
+    item_validator,
+    rule_msg: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(val, list) or len(val) > max_items:
+        errors.append(f"{path} must be an array with at most {max_items} items")
+        return
+    seen: set[str] = set()
+    for idx, item in enumerate(val):
+        if not item_validator(item):
+            errors.append(f"{path}[{idx}] {rule_msg}")
+            continue
+        assert isinstance(item, str)
+        if item in seen:
+            errors.append(f"{path}[{idx}] duplicates an earlier entry")
+        else:
+            seen.add(item)
+        _ca_check_no_secret(item, f"{path}[{idx}]", errors)
+
+
+def validate_connected_account_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing ConnectedAccountV1 invariants without echoing raw values."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["connected account must be a JSON object"]
+
+    if _ca_check_keys(data, CONNECTED_ACCOUNT_TOP_REQUIRED, CONNECTED_ACCOUNT_TOP_OPTIONAL, "", errors):
+        return errors
+
+    if data["schemaVersion"] != CONNECTED_ACCOUNT_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {CONNECTED_ACCOUNT_SCHEMA_VERSION!r}")
+    if (
+        not isinstance(data["accountId"], str)
+        or not ENTITY_ID_RE.match(data["accountId"])
+        or not _is_nfc(data["accountId"])
+    ):
+        errors.append("accountId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    _ca_check_no_secret(data["accountId"], "accountId", errors)
+    if (
+        not isinstance(data["provider"], str)
+        or not CA_PROVIDER_RE.match(data["provider"])
+        or not _is_nfc(data["provider"])
+    ):
+        errors.append("provider must match ^[a-z][a-z0-9._-]{0,63}$ and be NFC-normalized")
+    _ca_check_no_secret(data["provider"], "provider", errors)
+
+    for field, max_len in (("displayName", 256), ("subject", 256), ("tenant", 128), ("issuer", 256)):
+        if field in data:
+            if not _is_valid_entity_display_string(data[field], max_len):
+                errors.append(f"{field} must be a non-empty NFC string <= {max_len} chars without control chars")
+            _ca_check_no_secret(data[field], field, errors)
+
+    if not isinstance(data["authScheme"], str) or data["authScheme"] not in CONNECTED_ACCOUNT_AUTH_SCHEMES:
+        errors.append("authScheme must be a supported enum value")
+    custody = data["custodyMode"]
+    if not isinstance(custody, str) or custody not in CONNECTED_ACCOUNT_CUSTODY_MODES:
+        errors.append("custodyMode must be one of: proxy_only, short_lived_lease")
+    rot = data["rotationState"]
+    if not isinstance(rot, str) or rot not in CONNECTED_ACCOUNT_ROTATION_STATES:
+        errors.append("rotationState must be one of: active, pending_rotation, recovery_needed, revoked, expired")
+
+    if not _is_strict_int(data["tokenGeneration"]) or not (1 <= data["tokenGeneration"] <= CA_MAX_SAFE_INT):
+        errors.append(f"tokenGeneration must be an integer in 1..={CA_MAX_SAFE_INT}")
+    if not _is_strict_int(data["fencingToken"]) or not (0 <= data["fencingToken"] <= CA_MAX_SAFE_INT):
+        errors.append(f"fencingToken must be an integer in 0..={CA_MAX_SAFE_INT}")
+
+    has_pending = "pendingRotationId" in data
+    if has_pending:
+        pid = data["pendingRotationId"]
+        if not isinstance(pid, str) or not CA_PENDING_ROTATION_RE.match(pid) or not _is_nfc(pid):
+            errors.append("pendingRotationId must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ and be NFC-normalized")
+        _ca_check_no_secret(pid, "pendingRotationId", errors)
+    if isinstance(rot, str) and rot == "pending_rotation":
+        if not has_pending:
+            errors.append("pendingRotationId is required when rotationState is 'pending_rotation'")
+        if _is_strict_int(data["fencingToken"]) and data["fencingToken"] == 0:
+            errors.append("fencingToken must be >= 1 when rotationState is 'pending_rotation'")
+    if isinstance(rot, str) and rot in {"active", "revoked", "expired"} and has_pending:
+        errors.append("pendingRotationId must be omitted unless rotationState is 'pending_rotation' or 'recovery_needed'")
+
+    if "leaseTtlSeconds" in data:
+        ttl = data["leaseTtlSeconds"]
+        if not _is_strict_int(ttl) or not (30 <= ttl <= 3600):
+            errors.append("leaseTtlSeconds must be an integer in 30..=3600")
+    elif custody == "short_lived_lease":
+        errors.append("leaseTtlSeconds is required when custodyMode is 'short_lived_lease'")
+
+    allow_local = False
+    if "allowLocalDevEndpoints" in data:
+        if not isinstance(data["allowLocalDevEndpoints"], bool):
+            errors.append("allowLocalDevEndpoints must be a boolean")
+        else:
+            allow_local = data["allowLocalDevEndpoints"]
+
+    for field in ("tokenEndpoint", "issuerUrl", "proxyUpstream"):
+        if field in data:
+            if not _ca_is_valid_endpoint_url(data[field], allow_local):
+                errors.append(
+                    f"{field} must be a valid https:// URL without userinfo, query, fragment, backslash, percent-encoding, or control chars"
+                )
+            _ca_check_uri_no_secret(data[field], field, errors)
+
+    if "scopes" in data:
+        _ca_check_unique_strings(
+            data["scopes"],
+            "scopes",
+            64,
+            lambda s: isinstance(s, str) and CA_SCOPE_RE.match(s) is not None and _is_nfc(s),
+            "must be a non-empty NFC string <= 128 chars without whitespace or control chars",
+            errors,
+        )
+
+    if "federation" in data:
+        fed = data["federation"]
+        if not isinstance(fed, dict):
+            errors.append("federation must be an object")
+        elif not _ca_check_keys(
+            fed,
+            frozenset(),
+            frozenset({"audience", "subjectPattern", "workloadIdentityProvider"}),
+            "federation.",
+            errors,
+        ):
+            for field in ("audience", "subjectPattern", "workloadIdentityProvider"):
+                if field in fed:
+                    if not _is_valid_entity_display_string(fed[field], 256):
+                        errors.append(f"federation.{field} invalid")
+                    _ca_check_no_secret(fed[field], f"federation.{field}", errors)
+
+    if "approvalPolicy" in data:
+        ap = data["approvalPolicy"]
+        if not isinstance(ap, dict):
+            errors.append("approvalPolicy must be an object")
+        elif not _ca_check_keys(
+            ap,
+            frozenset({"contractVersion", "policyId", "requireApproval"}),
+            frozenset({"defaultGrantScope"}),
+            "approvalPolicy.",
+            errors,
+        ):
+            if ap["contractVersion"] != APPROVAL_CONTRACT_VERSION:
+                errors.append(f"approvalPolicy.contractVersion must equal {APPROVAL_CONTRACT_VERSION!r}")
+            if (
+                not isinstance(ap["policyId"], str)
+                or not ENTITY_ID_RE.match(ap["policyId"])
+                or not _is_nfc(ap["policyId"])
+            ):
+                errors.append("approvalPolicy.policyId invalid")
+            _ca_check_no_secret(ap["policyId"], "approvalPolicy.policyId", errors)
+            if not isinstance(ap["requireApproval"], bool):
+                errors.append("approvalPolicy.requireApproval must be a boolean")
+            if "defaultGrantScope" in ap:
+                gs = ap["defaultGrantScope"]
+                if not isinstance(gs, str) or not CA_GRANT_SCOPE_RE.match(gs) or not _is_nfc(gs):
+                    errors.append("approvalPolicy.defaultGrantScope invalid")
+                _ca_check_no_secret(gs, "approvalPolicy.defaultGrantScope", errors)
+
+    if "credentialRef" in data:
+        cref = data["credentialRef"]
+        if (
+            not isinstance(cref, str)
+            or not (3 <= len(cref) <= 512)
+            or not ENTITY_SECRET_REF_RE.match(cref)
+            or not _is_nfc(cref)
+        ):
+            errors.append("credentialRef invalid")
+        _ca_check_uri_no_secret(cref, "credentialRef", errors)
+
+    if "encryption" in data:
+        enc = data["encryption"]
+        if not isinstance(enc, dict):
+            errors.append("encryption must be an object")
+        elif not _ca_check_keys(enc, frozenset({"algorithm", "keyId", "aadVersion"}), frozenset(), "encryption.", errors):
+            if not isinstance(enc["algorithm"], str) or enc["algorithm"] not in CONNECTED_ACCOUNT_ENC_ALGS:
+                errors.append("encryption.algorithm must be one of: xchacha20poly1305, aes256gcm")
+            if (
+                not isinstance(enc["keyId"], str)
+                or not ENTITY_ID_RE.match(enc["keyId"])
+                or not _is_nfc(enc["keyId"])
+            ):
+                errors.append("encryption.keyId invalid")
+            _ca_check_no_secret(enc["keyId"], "encryption.keyId", errors)
+            if not _is_strict_int(enc["aadVersion"]) or not (1 <= enc["aadVersion"] <= 65535):
+                errors.append("encryption.aadVersion must be an integer in 1..=65535")
+
+    if "metadata" in data:
+        meta = data["metadata"]
+        if not isinstance(meta, dict):
+            errors.append("metadata must be an object")
+        elif not _ca_check_keys(
+            meta,
+            frozenset(),
+            frozenset({"createdAt", "updatedAt", "lastRotatedAt", "owner", "tags"}),
+            "metadata.",
+            errors,
+        ):
+            for ts_field in ("createdAt", "updatedAt", "lastRotatedAt"):
+                if ts_field in meta and not is_rfc3339(meta[ts_field]):
+                    errors.append(f"metadata.{ts_field} must be a valid RFC 3339 date-time string")
+            if "owner" in meta:
+                if not _is_valid_entity_display_string(meta["owner"], 128):
+                    errors.append("metadata.owner invalid")
+                _ca_check_no_secret(meta["owner"], "metadata.owner", errors)
+            if "tags" in meta:
+                _ca_check_unique_strings(
+                    meta["tags"],
+                    "metadata.tags",
+                    32,
+                    lambda s: _is_valid_entity_display_string(s, 64),
+                    "must be a non-empty NFC string <= 64 chars without control chars",
+                    errors,
+                )
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -2251,6 +2771,12 @@ def main() -> int:
     if not ARTIFACT_REFERENCE_SCHEMA_PATH.is_file():
         print(f"ERROR: schema not found: {ARTIFACT_REFERENCE_SCHEMA_PATH}")
         return 1
+    if not ENTITY_PROFILE_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {ENTITY_PROFILE_SCHEMA_PATH}")
+        return 1
+    if not CONNECTED_ACCOUNT_SCHEMA_PATH.is_file():
+        print(f"ERROR: schema not found: {CONNECTED_ACCOUNT_SCHEMA_PATH}")
+        return 1
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if schema.get("$schema") != DRAFT_2020_12:
@@ -2357,6 +2883,23 @@ def main() -> int:
         if required_def not in ep_defs:
             failures.append(f"entity-profile schema missing $defs.{required_def}")
 
+    connected_account_schema = json.loads(CONNECTED_ACCOUNT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if connected_account_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"connected-account schema $schema must be {DRAFT_2020_12}")
+    ca_defs = connected_account_schema.get("$defs", {})
+    for required_def in (
+        "ConnectedAccountV1",
+        "AuthScheme",
+        "CustodyMode",
+        "RotationState",
+        "FederationMetadataV1",
+        "ApprovalPolicyRefV1",
+        "EncryptionMetadataV1",
+        "ConnectedAccountMetadataV1",
+    ):
+        if required_def not in ca_defs:
+            failures.append(f"connected-account schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -2370,6 +2913,7 @@ def main() -> int:
     artifact_manifest_validator = None
     artifact_reference_validator = None
     entity_profile_validator = None
+    connected_account_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -2383,6 +2927,7 @@ def main() -> int:
         Draft202012Validator.check_schema(artifact_manifest_schema)
         Draft202012Validator.check_schema(artifact_reference_schema)
         Draft202012Validator.check_schema(entity_profile_schema)
+        Draft202012Validator.check_schema(connected_account_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -2430,6 +2975,9 @@ def main() -> int:
         )
         entity_profile_validator = Draft202012Validator(
             entity_profile_schema, format_checker=format_checker
+        )
+        connected_account_validator = Draft202012Validator(
+            connected_account_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -2548,6 +3096,27 @@ def main() -> int:
         min_invalid=8,
         failures=failures,
     )
+    ca_valid, ca_invalid = run_fixture_suite(
+        label="connected-account",
+        valid_dir=CONNECTED_ACCOUNT_VALID_DIR,
+        invalid_dir=CONNECTED_ACCOUNT_INVALID_DIR,
+        stdlib_fn=validate_connected_account_stdlib,
+        js_validator=connected_account_validator,
+        min_invalid=8,
+        failures=failures,
+    )
+
+    ca_crossfield_files = sorted(CONNECTED_ACCOUNT_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not ca_crossfield_files:
+        failures.append("connected-account-crossfield: no fixtures found")
+    for path in ca_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_connected_account_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID connected-account-crossfield passed stdlib check ({path.name})")
+            print(f"  [connected-account:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [connected-account:crossfield-invalid] {path.name}: rejected as expected")
 
     am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not am_crossfield_files:
@@ -2629,6 +3198,7 @@ def main() -> int:
         f"{am_valid} valid / {am_invalid} invalid artifact manifests, "
         f"{ar_valid} valid / {ar_invalid} invalid artifact references, "
         f"{ep_valid} valid / {ep_invalid} invalid entity profiles, "
+        f"{ca_valid} valid / {ca_invalid} invalid connected accounts, "
         f"compatibility.json OK)."
     )
     return 0

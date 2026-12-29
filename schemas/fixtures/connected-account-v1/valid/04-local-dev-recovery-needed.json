@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "agent-foundry.connected-account.v1",
+  "accountId": "acct:local-dev-mock",
+  "provider": "custom.local_mock",
+  "displayName": "Local Mock Provider",
+  "authScheme": "custom_plugin",
+  "custodyMode": "proxy_only",
+  "rotationState": "recovery_needed",
+  "tokenGeneration": 2,
+  "fencingToken": 5,
+  "pendingRotationId": "rot-indeterminate-005",
+  "allowLocalDevEndpoints": true,
+  "tokenEndpoint": "http://127.0.0.1:8080/oauth/token",
+  "issuerUrl": "http://localhost:8081"
+}
