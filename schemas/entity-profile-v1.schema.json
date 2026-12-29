@@ -55,7 +55,7 @@
       "type": "string",
       "minLength": 3,
       "maxLength": 512,
-      "pattern": "^[a-z][a-z0-9+.-]*://[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$"
+      "pattern": "^[a-z][a-z0-9+.-]*://[^\\s@#?\\u0000-\\u001F\\u007F-\\u009F]+$"
     },
     "ScalarValue": {
       "oneOf": [

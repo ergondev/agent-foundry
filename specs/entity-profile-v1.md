@@ -96,7 +96,7 @@ Never-printed secret pointer. Plaintext `value` MUST NOT be present.
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `tier` | string | Yes | MUST equal `"secret_ref"`. |
-| `secretRef` | string | Yes | Opaque URI pointer matching `^[a-z][a-z0-9+.-]*://[^\s\u0000-\u001F\u007F-\u009F]+$` (`3..=512` chars), e.g. `vault://...`, `keychain://...`, or `env://...`. |
+| `secretRef` | string | Yes | Opaque URI pointer matching `^[a-z][a-z0-9+.-]*://[^\s@#?\u0000-\u001F\u007F-\u009F]+$` (`3..=512` chars), e.g. `vault://...`, `keychain://...`, or `env://...`. Userinfo (`@`), query (`?`), and fragment (`#`) delimiters are rejected. |
 | `description` | string | No | Non-empty string (`1..=512` chars, no control chars). Never `null`. |
 
 ## 4. Security Invariants
@@ -105,7 +105,7 @@ Never-printed secret pointer. Plaintext `value` MUST NOT be present.
 2. **Unicode NFC normalization:** `displayName`, `aliases[]`, `metadata.sources[]`, `entityId`, `secretRef`, and object keys MUST be valid Unicode NFC.
 3. **Length bounds:** All strings, arrays, and maps enforce explicit upper bounds to prevent unbounded memory growth.
 4. **Strict objects and duplicate keys:** Every object enforces `additionalProperties: false` and parsers MUST reject duplicate object keys at any nesting depth.
-5. **No plaintext secrets:** `secret_ref` entries MUST carry `secretRef` and reject any `value` property.
+5. **No plaintext secrets or URI credentials:** `secret_ref` entries MUST carry `secretRef` without userinfo (`@`), query (`?`), or fragment (`#`) delimiters, and MUST reject any `value` property.
 
 ## 5. Validation in `agent-foundry`
 

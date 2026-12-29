@@ -181,7 +181,9 @@ fn is_valid_secret_ref(s: &str) -> bool {
         && sbytes.all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')
         })
-        && !rest.chars().any(|c| c.is_whitespace())
+        && !rest
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#'))
 }
 
 fn validate_scalar_value(val: &Value, prefix: &str, errors: &mut Vec<String>) -> bool {
@@ -666,12 +668,10 @@ pub fn validate_entity_profile_value(value: &Value) -> Result<(), Vec<String>> {
                     return finalize_errors(errors, true);
                 }
             }
-            other => {
+            _ => {
                 if !push_error(
                     &mut errors,
-                    format!(
-                        "{prefix}tier must be 'public', 'gated_pii', or 'secret_ref' (got {other:?})"
-                    ),
+                    format!("{prefix}expected tier to be one of: public, gated_pii, secret_ref"),
                 ) {
                     return finalize_errors(errors, true);
                 }
@@ -732,5 +732,50 @@ mod tests {
         });
         let errs = validate_entity_profile_value(&doc).unwrap_err();
         assert!(errs.len() >= 2);
+    }
+
+    #[test]
+    fn invalid_tier_does_not_echo_value() {
+        let sentinel = "super-secret-tier-sentinel";
+        let doc = json!({
+            "schemaVersion": ENTITY_PROFILE_SCHEMA_VERSION,
+            "entityId": "org:tier",
+            "kind": "organization",
+            "displayName": "Tier Org",
+            "fields": {
+                "token": {
+                    "tier": sentinel,
+                    "value": "ignored"
+                }
+            }
+        });
+        let errs = validate_entity_profile_value(&doc).unwrap_err();
+        assert!(errs.iter().all(|e| !e.contains(sentinel)));
+    }
+
+    #[test]
+    fn rejects_secret_ref_with_userinfo_query_or_fragment() {
+        for bad_ref in [
+            "vault://user:pass@vault.example/key",
+            "vault://vault.example/key?token=abc",
+            "vault://vault.example/key#frag",
+        ] {
+            let doc = json!({
+                "schemaVersion": ENTITY_PROFILE_SCHEMA_VERSION,
+                "entityId": "org:ref",
+                "kind": "organization",
+                "displayName": "Ref Org",
+                "fields": {
+                    "api_token": {
+                        "tier": "secret_ref",
+                        "secretRef": bad_ref
+                    }
+                }
+            });
+            assert!(
+                validate_entity_profile_value(&doc).is_err(),
+                "expected {bad_ref} to be rejected"
+            );
+        }
     }
 }
