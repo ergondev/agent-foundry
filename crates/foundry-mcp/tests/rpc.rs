@@ -37,6 +37,7 @@ fn initialize_and_tools_list() {
             "foundry_validate_approval_contract",
             "foundry_validate_artifact_manifest",
             "foundry_validate_artifact_reference",
+            "foundry_validate_entity_profile",
             "foundry_compatibility",
         ]
     );
@@ -469,4 +470,44 @@ fn validate_approval_contract_tool() {
         "expected compact error reply <= 1024 bytes, got {}",
         key_text.len()
     );
+}
+
+#[test]
+fn validate_entity_profile_tool() {
+    let server = FoundryMcpServer::new();
+    let valid_profile: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/entity-profile-v1/valid/01-organization.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_entity_profile",
+                "arguments": { "payload": valid_profile }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_profile: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/entity-profile-v1/invalid/02-plaintext-value-on-secret-ref.json"
+    ))
+    .unwrap();
+    let bad = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_entity_profile",
+                "arguments": { "payload": invalid_profile }
+            }
+        }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
 }

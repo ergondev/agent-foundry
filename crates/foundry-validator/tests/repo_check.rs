@@ -24,6 +24,8 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_artifact_manifests >= 10);
     assert!(summary.valid_artifact_references >= 2);
     assert!(summary.invalid_artifact_references >= 5);
+    assert!(summary.valid_entity_profiles >= 5);
+    assert!(summary.invalid_entity_profiles >= 10);
     assert!(summary.compatibility_ok);
 }
 
@@ -83,6 +85,12 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaPath": "schemas/artifact-reference-v1.schema.json",
                 "specPath": null
             },
+            "entity-profile-v1": {
+                "schemaVersion": "agent-foundry.entity-profile.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/entity-profile-v1.schema.json",
+                "specPath": null
+            },
             "compatibility-v1": {
                 "schemaVersion": "agent-foundry.compatibility.v1",
                 "version": "1.0.0",
@@ -99,7 +107,8 @@ fn compatibility_accepts_sibling_repo_manifest() {
             "agent-depot": { "repository": "ergondev/agent-depot", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
             "agent-dots": { "repository": "ergondev/agent-dots", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
             "agent-surfaces": { "repository": "ergondev/agent-surfaces", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["compatibility-v1"] },
-            "agent-artifacts": { "repository": "ergondev/agent-artifacts", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["artifact-manifest-v1", "artifact-reference-v1", "compatibility-v1"] }
+            "agent-artifacts": { "repository": "ergondev/agent-artifacts", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["artifact-manifest-v1", "artifact-reference-v1", "compatibility-v1"] },
+            "agent-broker": { "repository": "ergondev/agent-broker", "versionRange": ">=0.1.0, <1.0.0", "contracts": ["entity-profile-v1", "approval-contract-v1", "encrypted-sync-v1", "compatibility-v1"] }
         }
     }"#;
     let parsed: foundry_validator::CompatibilityManifestV1 =
