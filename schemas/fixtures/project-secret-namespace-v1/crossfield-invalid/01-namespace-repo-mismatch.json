@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/repo-one",
+  "repository": "acme/repo-two",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "proj:acme-mismatch",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 1
+  },
+  "grantGeneration": 1,
+  "bootstrapApprovalId": "apr_mismatch"
+}

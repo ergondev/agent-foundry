@@ -9,7 +9,7 @@ use foundry_validator::{
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, encrypted-sync, approval-contract, artifact-manifest, artifact-reference, entity-profile, connected-account, compatibility"
+        "Usage:\n  foundry-validate validate <kind> <path|->\n  foundry-validate check-repo <root>\n\nKinds: delivery-envelope, delivery-event, stop-hook-request, stop-hook-decision, session-launch-spec, session-status, encrypted-sync, approval-contract, artifact-manifest, artifact-reference, entity-profile, connected-account, app-identity, project-secret-namespace, compatibility"
     );
 }
 
@@ -43,7 +43,7 @@ fn run() -> Result<(), String> {
         [cmd, root] if cmd == "check-repo" => {
             let summary = check_repo(Path::new(root)).map_err(|e| e.to_string())?;
             println!(
-                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, {} valid / {} invalid encrypted sync envelopes, {} valid / {} invalid approval contracts, {} valid / {} invalid artifact manifests, {} valid / {} invalid artifact references, {} valid / {} invalid entity profiles, {} valid / {} invalid connected accounts, compatibility.json={}",
+                "OK: {} valid / {} invalid envelopes, {} valid / {} invalid events, {} valid / {} invalid stop requests, {} valid / {} invalid stop decisions, {} valid / {} invalid session launch specs, {} valid / {} invalid encrypted sync envelopes, {} valid / {} invalid approval contracts, {} valid / {} invalid artifact manifests, {} valid / {} invalid artifact references, {} valid / {} invalid entity profiles, {} valid / {} invalid connected accounts, {} valid / {} invalid app identities, {} valid / {} invalid project secret namespaces, compatibility.json={}",
                 summary.valid_envelopes,
                 summary.invalid_envelopes,
                 summary.valid_events,
@@ -66,6 +66,10 @@ fn run() -> Result<(), String> {
                 summary.invalid_entity_profiles,
                 summary.valid_connected_accounts,
                 summary.invalid_connected_accounts,
+                summary.valid_app_identities,
+                summary.invalid_app_identities,
+                summary.valid_project_secret_namespaces,
+                summary.invalid_project_secret_namespaces,
                 summary.compatibility_ok,
             );
             Ok(())

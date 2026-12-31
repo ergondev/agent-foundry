@@ -1,15 +1,19 @@
 //! Bounded-read validator library for Agent Foundry wire contracts and
 //! `compatibility.json`.
 
+pub mod app_identity;
 pub mod approval_contract;
 pub mod artifact_contracts;
 pub mod connected_account;
 pub mod entity_profile;
+pub mod project_secret_namespace;
 
+pub use app_identity::validate_app_identity_value;
 pub use approval_contract::validate_approval_contract_value;
 pub use artifact_contracts::{validate_artifact_manifest_value, validate_artifact_reference_value};
 pub use connected_account::validate_connected_account_value;
 pub use entity_profile::validate_entity_profile_value;
+pub use project_secret_namespace::validate_project_secret_namespace_value;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -65,6 +69,8 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "artifact-reference-v1",
     "entity-profile-v1",
     "connected-account-v1",
+    "app-identity-v1",
+    "project-secret-namespace-v1",
     "compatibility-v1",
 ];
 
@@ -97,6 +103,8 @@ pub enum ContractKind {
     ArtifactReference,
     EntityProfile,
     ConnectedAccount,
+    AppIdentity,
+    ProjectSecretNamespace,
     Compatibility,
 }
 
@@ -117,9 +125,13 @@ impl std::str::FromStr for ContractKind {
             "artifact-reference" | "artifact-reference-v1" => Ok(Self::ArtifactReference),
             "entity-profile" | "entity-profile-v1" => Ok(Self::EntityProfile),
             "connected-account" | "connected-account-v1" => Ok(Self::ConnectedAccount),
+            "app-identity" | "app-identity-v1" => Ok(Self::AppIdentity),
+            "project-secret-namespace" | "project-secret-namespace-v1" => {
+                Ok(Self::ProjectSecretNamespace)
+            }
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|connected-account|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|connected-account|app-identity|project-secret-namespace|compatibility)"
             )),
         }
     }
@@ -452,6 +464,10 @@ pub struct RepoCheckSummary {
     pub invalid_entity_profiles: usize,
     pub valid_connected_accounts: usize,
     pub invalid_connected_accounts: usize,
+    pub valid_app_identities: usize,
+    pub invalid_app_identities: usize,
+    pub valid_project_secret_namespaces: usize,
+    pub invalid_project_secret_namespaces: usize,
     pub compatibility_ok: bool,
 }
 
@@ -828,6 +844,14 @@ pub fn validate_bytes(
             let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
             validate_connected_account_value(&parsed.0).map_err(ValidatorError::Invalid)
         }
+        ContractKind::AppIdentity => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_app_identity_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
+        ContractKind::ProjectSecretNamespace => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            validate_project_secret_namespace_value(&parsed.0).map_err(ValidatorError::Invalid)
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -1048,6 +1072,52 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     }
     invalid_connected_accounts += ca_crossfield_files.len();
 
+    let ai_root = root.join("schemas/fixtures/app-identity-v1");
+    let (valid_app_identities, mut invalid_app_identities) = check_suite(
+        "app-identity",
+        &ai_root.join("valid"),
+        &ai_root.join("invalid"),
+        ContractKind::AppIdentity,
+        &mut failures,
+    )?;
+    let ai_crossfield_files = json_files(&ai_root.join("crossfield-invalid"))?;
+    if ai_crossfield_files.is_empty() {
+        failures.push("app-identity-crossfield: no fixtures found".to_string());
+    }
+    for path in &ai_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::AppIdentity, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID app-identity-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_app_identities += ai_crossfield_files.len();
+
+    let psn_root = root.join("schemas/fixtures/project-secret-namespace-v1");
+    let (valid_project_secret_namespaces, mut invalid_project_secret_namespaces) = check_suite(
+        "project-secret-namespace",
+        &psn_root.join("valid"),
+        &psn_root.join("invalid"),
+        ContractKind::ProjectSecretNamespace,
+        &mut failures,
+    )?;
+    let psn_crossfield_files = json_files(&psn_root.join("crossfield-invalid"))?;
+    if psn_crossfield_files.is_empty() {
+        failures.push("project-secret-namespace-crossfield: no fixtures found".to_string());
+    }
+    for path in &psn_crossfield_files {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::ProjectSecretNamespace, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID project-secret-namespace-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_project_secret_namespaces += psn_crossfield_files.len();
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -1086,6 +1156,10 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_entity_profiles,
         valid_connected_accounts,
         invalid_connected_accounts,
+        valid_app_identities,
+        invalid_app_identities,
+        valid_project_secret_namespaces,
+        invalid_project_secret_namespaces,
         compatibility_ok,
     })
 }

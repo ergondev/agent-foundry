@@ -1,0 +1,36 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "appid:acme-companion",
+  "repository": "acme/companion-app",
+  "secretNamespace": "app:acme/companion-app",
+  "distributionTargets": [
+    {
+      "vendor": "google_play",
+      "platforms": [
+        "android"
+      ],
+      "appIdentifier": "com.example.companion",
+      "permissionTemplate": "android_app_release_full",
+      "credentialRef": "vault://apps/acme/companion-app/google-play-key"
+    },
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios",
+        "tvos"
+      ],
+      "appIdentifier": "com.example.companion",
+      "permissionTemplate": "apple_per_app_key_shared_org_cert",
+      "credentialRef": "vault://apps/acme/companion-app/apple-key",
+      "signingCertRefs": [
+        "vault://shared/org-certs/apple-distribution"
+      ]
+    }
+  ],
+  "custodyMode": "short_lived_lease",
+  "status": "pending_bootstrap",
+  "approvalRef": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "approvalId": "apr_companion_bootstrap"
+  }
+}

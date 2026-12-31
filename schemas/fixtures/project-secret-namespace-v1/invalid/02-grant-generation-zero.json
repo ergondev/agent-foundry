@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/zero-gen",
+  "repository": "acme/zero-gen",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "proj:acme-zero-gen",
+    "inheritToDelegatedWorkers": false,
+    "maxDelegationDepth": 0
+  },
+  "grantGeneration": 0,
+  "bootstrapApprovalId": "apr_zero_gen"
+}

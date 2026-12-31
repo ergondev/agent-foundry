@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/bad-shared-ref",
+  "repository": "acme/bad-shared-ref",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "proj:acme-shared",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 1
+  },
+  "sharedReadOnlyRefs": [
+    "vault://user:pass@vault.example.org/shared#frag"
+  ],
+  "grantGeneration": 1,
+  "bootstrapApprovalId": "apr_bad_shared"
+}

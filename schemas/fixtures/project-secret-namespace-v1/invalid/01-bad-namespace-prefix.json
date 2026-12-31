@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "global:acme/bad-ns",
+  "repository": "acme/bad-ns",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "proj:acme-bad",
+    "inheritToDelegatedWorkers": false,
+    "maxDelegationDepth": 0
+  },
+  "grantGeneration": 1,
+  "bootstrapApprovalId": "apr_bad_ns"
+}

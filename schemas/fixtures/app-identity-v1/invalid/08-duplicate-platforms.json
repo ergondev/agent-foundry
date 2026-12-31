@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "appid:bad-dup-platforms",
+  "repository": "acme/app-seven",
+  "secretNamespace": "app:acme/app-seven",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios",
+        "ios"
+      ],
+      "appIdentifier": "com.example.appseven",
+      "permissionTemplate": "apple_per_app_key_shared_org_cert",
+      "credentialRef": "vault://apps/acme/app-seven/apple"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "approvalId": "apr_dup_plat"
+  }
+}

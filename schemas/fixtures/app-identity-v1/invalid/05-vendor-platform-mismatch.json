@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "appid:bad-vendor-platform",
+  "repository": "acme/app-four",
+  "secretNamespace": "app:acme/app-four",
+  "distributionTargets": [
+    {
+      "vendor": "google_play",
+      "platforms": [
+        "ios"
+      ],
+      "appIdentifier": "com.example.appfour",
+      "permissionTemplate": "android_app_release_full",
+      "credentialRef": "vault://apps/acme/app-four/play"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "approvalId": "apr_vendor_platform"
+  }
+}

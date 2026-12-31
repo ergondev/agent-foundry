@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "appid:bad-template",
+  "repository": "acme/app-five",
+  "secretNamespace": "app:acme/app-five",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios",
+        "macos"
+      ],
+      "appIdentifier": "com.example.appfive",
+      "permissionTemplate": "steam_depot_upload",
+      "credentialRef": "vault://apps/acme/app-five/apple"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "approvalId": "apr_template"
+  }
+}

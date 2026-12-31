@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "appid:acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios",
+        "macos"
+      ],
+      "appIdentifier": "com.example.mobilesuite",
+      "permissionTemplate": "apple_per_app_key_shared_org_cert",
+      "credentialRef": "vault://apps/acme/mobile-suite/apple-api-key",
+      "signingCertRefs": [
+        "vault://shared/org-certs/apple-distribution",
+        "vault://shared/org-certs/apple-developer-id"
+      ],
+      "directDistribution": true
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": {
+    "contractVersion": "agent-resource.approval-contract.v1",
+    "approvalId": "apr_mobile_suite_bootstrap",
+    "grantScope": "standing_project"
+  }
+}
