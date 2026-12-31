@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/payments-api",
+  "repository": "acme/payments-api",
+  "accessPolicy": "per_request_approval",
+  "allowedPrincipals": {
+    "orchestratorProject": "acme/payments-api",
+    "inheritToDelegatedWorkers": false,
+    "maxDelegationDepth": 0
+  },
+  "grantGeneration": 3,
+  "bootstrapApprovalId": "apr_payments_gen3"
+}

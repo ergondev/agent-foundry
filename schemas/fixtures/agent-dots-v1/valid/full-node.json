@@ -33,7 +33,7 @@
       "resurrect": true
     },
     "api_token": {
-      "value": "secret://cloudwarden/agent_dots_api_token",
+      "value": "secret://vault/agent_dots_api_token",
       "priority": "normal"
     }
   },
@@ -108,7 +108,7 @@
       "args": ["--stdio"],
       "env": {
         "LOG_LEVEL": "info",
-        "DOCS_TOKEN": "secret://cloudwarden/docs_mcp_token"
+        "DOCS_TOKEN": "secret://vault/docs_mcp_token"
       },
       "priority": "normal",
       "project_as_env": false

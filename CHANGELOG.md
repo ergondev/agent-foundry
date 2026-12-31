@@ -5,6 +5,7 @@ All notable changes to `ergondev/agent-foundry` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `app-identity-v1` (`agent-foundry.app-identity.v1`) and `project-secret-namespace-v1` (`agent-foundry.project-secret-namespace.v1`) specifications, JSON Schema Draft 2020-12 contracts, conformance fixtures, Python/Rust parity validators with no-secret-echo error reporting, `foundry-validate` CLI kinds, and `foundry_validate_app_identity` / `foundry_validate_project_secret_namespace` MCP tools.
 - `connected-account-v1` (`agent-foundry.connected-account.v1`) specification, JSON Schema Draft 2020-12 contract, conformance fixtures, Python/Rust parity validators with no-secret-echo error reporting, `foundry-validate` CLI kind, and `foundry_validate_connected_account` MCP tool.
 - Registered `connected-account-v1` in `compatibility.json` (including `agent-broker` peer contracts) and `README.md`.
 

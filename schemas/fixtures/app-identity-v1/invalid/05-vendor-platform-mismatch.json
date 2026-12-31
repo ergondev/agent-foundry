@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "google_play",
+      "platforms": [
+        "ios"
+      ],
+      "appIdentifier": "com.example.badplat",
+      "permissionTemplate": "android_app_release_full",
+      "credentialRef": "vault://apps/acme/mobile-suite/key"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_mobile_suite_bootstrap"
+}

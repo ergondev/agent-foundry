@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "epic_games",
+      "platforms": [
+        "windows",
+        "visionos"
+      ],
+      "appIdentifier": "epic-id",
+      "permissionTemplate": "epic_games_build_upload",
+      "credentialRef": "vault://apps/acme/mobile-suite/epic"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_mobile_suite_bootstrap"
+}

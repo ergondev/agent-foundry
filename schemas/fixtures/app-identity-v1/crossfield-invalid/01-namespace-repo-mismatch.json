@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/repo-one",
+  "secretNamespace": "app:acme/repo-two",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios",
+        "macos"
+      ],
+      "appIdentifier": "com.example.mobilesuite",
+      "permissionTemplate": "apple_per_app_key_shared_org_cert",
+      "credentialRef": "vault://apps/acme/mobile-suite/apple-api-key",
+      "signingCertRefs": [
+        "org:acme/apple-distribution"
+      ],
+      "directDistribution": true
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_mobile_suite_bootstrap"
+}

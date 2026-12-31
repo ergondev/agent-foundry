@@ -28,6 +28,10 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_entity_profiles >= 10);
     assert!(summary.valid_connected_accounts >= 5);
     assert!(summary.invalid_connected_accounts >= 10);
+    assert!(summary.valid_app_identities >= 4);
+    assert!(summary.invalid_app_identities >= 10);
+    assert!(summary.valid_project_secret_namespaces >= 3);
+    assert!(summary.invalid_project_secret_namespaces >= 8);
     assert!(summary.compatibility_ok);
 }
 
@@ -97,6 +101,18 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaVersion": "agent-foundry.connected-account.v1",
                 "version": "1.0.0",
                 "schemaPath": "schemas/connected-account-v1.schema.json",
+                "specPath": null
+            },
+            "app-identity-v1": {
+                "schemaVersion": "agent-foundry.app-identity.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/app-identity-v1.schema.json",
+                "specPath": null
+            },
+            "project-secret-namespace-v1": {
+                "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/project-secret-namespace-v1.schema.json",
                 "specPath": null
             },
             "compatibility-v1": {

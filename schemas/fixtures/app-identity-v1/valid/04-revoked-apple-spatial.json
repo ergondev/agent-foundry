@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-legacy",
+  "repository": "acme/legacy-tool",
+  "secretNamespace": "app:acme/legacy-tool",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ipados",
+        "visionos",
+        "watchos"
+      ],
+      "appIdentifier": "com.example.legacy",
+      "permissionTemplate": "apple_per_app_key_shared_org_cert",
+      "credentialRef": "vault://apps/acme/legacy-tool/apple-key"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "revoked",
+  "approvalRef": "apr_legacy_revoke"
+}

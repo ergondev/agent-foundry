@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "apple",
+      "platforms": [
+        "ios"
+      ],
+      "appIdentifier": "com.example.badtpl",
+      "permissionTemplate": "steam_depot_upload",
+      "credentialRef": "vault://apps/acme/mobile-suite/key"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_mobile_suite_bootstrap"
+}

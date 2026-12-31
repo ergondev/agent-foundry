@@ -78,6 +78,20 @@ CONNECTED_ACCOUNT_VALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "valid"
 CONNECTED_ACCOUNT_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "invalid"
 CONNECTED_ACCOUNT_CROSSFIELD_INVALID_DIR = CONNECTED_ACCOUNT_FIXTURES_DIR / "crossfield-invalid"
 
+APP_IDENTITY_SCHEMA_PATH = ROOT / "schemas" / "app-identity-v1.schema.json"
+APP_IDENTITY_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "app-identity-v1"
+APP_IDENTITY_VALID_DIR = APP_IDENTITY_FIXTURES_DIR / "valid"
+APP_IDENTITY_INVALID_DIR = APP_IDENTITY_FIXTURES_DIR / "invalid"
+APP_IDENTITY_CROSSFIELD_INVALID_DIR = APP_IDENTITY_FIXTURES_DIR / "crossfield-invalid"
+
+PROJECT_SECRET_NAMESPACE_SCHEMA_PATH = ROOT / "schemas" / "project-secret-namespace-v1.schema.json"
+PROJECT_SECRET_NAMESPACE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "project-secret-namespace-v1"
+PROJECT_SECRET_NAMESPACE_VALID_DIR = PROJECT_SECRET_NAMESPACE_FIXTURES_DIR / "valid"
+PROJECT_SECRET_NAMESPACE_INVALID_DIR = PROJECT_SECRET_NAMESPACE_FIXTURES_DIR / "invalid"
+PROJECT_SECRET_NAMESPACE_CROSSFIELD_INVALID_DIR = (
+    PROJECT_SECRET_NAMESPACE_FIXTURES_DIR / "crossfield-invalid"
+)
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
@@ -86,6 +100,8 @@ ARTIFACT_MANIFEST_SCHEMA_VERSION = "agent-foundry.artifact-manifest.v1"
 ARTIFACT_REFERENCE_SCHEMA_VERSION = "agent-foundry.artifact-reference.v1"
 ENTITY_PROFILE_SCHEMA_VERSION = "agent-foundry.entity-profile.v1"
 CONNECTED_ACCOUNT_SCHEMA_VERSION = "agent-foundry.connected-account.v1"
+APP_IDENTITY_SCHEMA_VERSION = "agent-foundry.app-identity.v1"
+PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION = "agent-foundry.project-secret-namespace.v1"
 APPROVAL_CONTRACT_VERSION = "agent-resource.approval-contract.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
@@ -101,6 +117,8 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "artifact-reference-v1",
         "entity-profile-v1",
         "connected-account-v1",
+        "app-identity-v1",
+        "project-secret-namespace-v1",
         "compatibility-v1",
     }
 )
@@ -231,6 +249,9 @@ GENERIC_HYGIENE_PATTERNS = [
     re.compile(r"\bt3-thread://"),
     re.compile(r"^\s*Co-Authored-By:", re.IGNORECASE),
     re.compile(r"https?://[A-Za-z0-9.-]+\.(?:internal|local)\b", re.IGNORECASE),
+    re.compile(r"\bcloudwarden\b", re.IGNORECASE),
+    re.compile(r"\bmomento\b", re.IGNORECASE),
+    re.compile(r"dynacom", re.IGNORECASE),
 ]
 
 TEXT_EXTENSIONS = {
@@ -2192,10 +2213,12 @@ CONNECTED_ACCOUNT_SECRET_PREFIXES = (
     "xoxs-",
     "AKIA",
     "ASIA",
+    "AIza",
     "Bearer ",
     "Basic ",
     "eyJ",
     "-----BEGIN ",
+    "LS0tLS1CRUdJTi",
 )
 CA_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}\Z")
 CA_PENDING_ROTATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -2624,6 +2647,352 @@ def validate_connected_account_stdlib(data: object) -> list[str]:
     return errors
 
 
+APP_IDENTITY_TOP_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "appIdentityId",
+        "repository",
+        "secretNamespace",
+        "distributionTargets",
+        "custodyMode",
+        "status",
+        "approvalRef",
+    }
+)
+APP_IDENTITY_TARGET_REQUIRED = frozenset(
+    {
+        "vendor",
+        "platforms",
+        "appIdentifier",
+        "permissionTemplate",
+        "credentialRef",
+    }
+)
+APP_IDENTITY_TARGET_OPTIONAL = frozenset({"signingCertRefs", "directDistribution"})
+APP_IDENTITY_CUSTODY_MODES = frozenset({"proxy_only", "short_lived_lease"})
+APP_IDENTITY_STATUSES = frozenset({"pending_bootstrap", "active", "rotating", "revoked"})
+APP_IDENTITY_VENDORS = frozenset({"google_play", "apple", "steam", "epic_games"})
+APP_IDENTITY_PLATFORMS = frozenset(
+    {"android", "ios", "ipados", "macos", "tvos", "visionos", "watchos", "windows", "linux"}
+)
+APP_IDENTITY_VENDOR_PLATFORMS = {
+    "google_play": frozenset({"android"}),
+    "apple": frozenset({"ios", "ipados", "macos", "tvos", "visionos", "watchos"}),
+    "steam": frozenset({"windows", "linux", "macos"}),
+    "epic_games": frozenset({"windows", "linux", "macos", "android", "ios"}),
+}
+APP_IDENTITY_VENDOR_TEMPLATE = {
+    "google_play": "android_app_release_full",
+    "apple": "apple_per_app_key_shared_org_cert",
+    "steam": "steam_depot_upload",
+    "epic_games": "epic_games_build_upload",
+}
+APP_IDENTITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+CANONICAL_REPO_SLUG_RE = re.compile(r"^[a-z0-9._-]+/[a-z0-9._-]+\Z")
+APP_IDENTITY_NS_RE = re.compile(r"^app:[a-z0-9._-]+/[a-z0-9._-]+\Z")
+SHARED_ORG_REF_RE = re.compile(r"^org:[a-z0-9-]+/[a-z0-9._-]+\Z")
+APP_IDENTITY_APP_ID_RE = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060\ufeff]{1,256}\Z")
+ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
+
+def _is_valid_canonical_repository_slug(repo: object) -> bool:
+    if not isinstance(repo, str) or not (3 <= len(repo) <= 200) or not _is_nfc(repo):
+        return False
+    if not CANONICAL_REPO_SLUG_RE.match(repo):
+        return False
+    org, name = repo.split("/", 1)
+    return not (
+        org in {".", ".."} or ".." in org or name in {".", ".."} or ".." in name
+    )
+
+
+def _is_valid_secret_namespace(ns: object) -> bool:
+    if not isinstance(ns, str) or not (7 <= len(ns) <= 204) or not _is_nfc(ns):
+        return False
+    if not APP_IDENTITY_NS_RE.match(ns):
+        return False
+    org, repo = ns[4:].split("/", 1)
+    return not (
+        org in {".", ".."} or ".." in org or repo in {".", ".."} or ".." in repo
+    )
+
+
+def _is_valid_shared_org_ref(val: object) -> bool:
+    if not isinstance(val, str) or not (7 <= len(val) <= 204) or not _is_nfc(val):
+        return False
+    if ENTITY_CTRL_RE.search(val) is not None or ZERO_WIDTH_OR_BIDI_RE.search(val) is not None:
+        return False
+    if val.endswith("/") or any(ch.isspace() or ch in "@#?%" for ch in val):
+        return False
+    if not SHARED_ORG_REF_RE.match(val):
+        return False
+    org, name = val[4:].split("/", 1)
+    return not (
+        org in {".", ".."} or ".." in org or name in {".", ".."} or ".." in name
+    )
+
+
+def _is_valid_opaque_uri(val: object) -> bool:
+    if not isinstance(val, str) or not (3 <= len(val) <= 512) or not _is_nfc(val):
+        return False
+    if ENTITY_CTRL_RE.search(val) is not None or ZERO_WIDTH_OR_BIDI_RE.search(val) is not None:
+        return False
+    if "://" not in val:
+        return False
+    if ENTITY_SECRET_REF_RE.match(val) is None:
+        return False
+    _, rest = val.split("://", 1)
+    if not rest or "%" in rest:
+        return False
+    if any(seg in ("..", ".") for seg in rest.split("/")):
+        return False
+    decoded = _ca_percent_decode_ascii(rest)
+    if ENTITY_CTRL_RE.search(decoded) is not None or ZERO_WIDTH_OR_BIDI_RE.search(decoded) is not None:
+        return False
+    if any(ch.isspace() or ch in "@#?" for ch in decoded):
+        return False
+    return not any(seg in ("..", ".") for seg in decoded.split("/"))
+
+
+def _is_valid_approval_ref(val: object) -> bool:
+    return (
+        isinstance(val, str)
+        and 1 <= len(val) <= 128
+        and _is_nfc(val)
+        and ENTITY_CTRL_RE.search(val) is None
+        and ZERO_WIDTH_OR_BIDI_RE.search(val) is None
+        and bool(val.strip())
+        and val == val.strip()
+    )
+
+
+def validate_app_identity_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing AppIdentityV1 invariants without echoing raw values."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["app identity must be a JSON object"]
+
+    if _ca_check_keys(data, APP_IDENTITY_TOP_REQUIRED, frozenset(), "", errors):
+        return errors
+
+    if data["schemaVersion"] != APP_IDENTITY_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {APP_IDENTITY_SCHEMA_VERSION!r}")
+
+    aid = data["appIdentityId"]
+    if not isinstance(aid, str) or not APP_IDENTITY_ID_RE.match(aid) or not _is_nfc(aid):
+        errors.append("appIdentityId must match ^[a-z0-9][a-z0-9._-]{0,63}$ and be NFC-normalized")
+    _ca_check_no_secret(aid, "appIdentityId", errors)
+
+    repo = data["repository"]
+    valid_repo = _is_valid_canonical_repository_slug(repo)
+    if not valid_repo:
+        errors.append("repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
+
+    ns = data["secretNamespace"]
+    if not _is_valid_secret_namespace(ns):
+        errors.append("secretNamespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
+    else:
+        _ca_check_no_secret(ns, "secretNamespace", errors)
+        if valid_repo and ns != f"app:{repo}":
+            errors.append("secretNamespace must equal 'app:<repository>'")
+
+    custody_mode = data["custodyMode"]
+    valid_custody_mode = isinstance(custody_mode, str) and custody_mode in APP_IDENTITY_CUSTODY_MODES
+    if not valid_custody_mode:
+        errors.append("custodyMode must be one of: proxy_only, short_lived_lease")
+    if not isinstance(data["status"], str) or data["status"] not in APP_IDENTITY_STATUSES:
+        errors.append("status must be one of: pending_bootstrap, active, rotating, revoked")
+
+    ap = data["approvalRef"]
+    if not _is_valid_approval_ref(ap):
+        errors.append("approvalRef must be a non-empty string (1..=128 chars, NFC, no control or zero-width chars)")
+    else:
+        _ca_check_no_secret(ap, "approvalRef", errors)
+
+    targets = data["distributionTargets"]
+    if not isinstance(targets, list) or not (1 <= len(targets) <= 16):
+        errors.append("distributionTargets must be an array with 1..=16 items")
+        return errors
+
+    seen_targets: set[str] = set()
+    for idx, target in enumerate(targets):
+        prefix = f"distributionTargets[{idx}]."
+        if not isinstance(target, dict):
+            errors.append(f"distributionTargets[{idx}] must be an object")
+            continue
+        if _ca_check_keys(target, APP_IDENTITY_TARGET_REQUIRED, APP_IDENTITY_TARGET_OPTIONAL, prefix, errors):
+            continue
+        canon_target = dict(target)
+        if isinstance(canon_target.get("platforms"), list) and all(
+            isinstance(p, str) for p in canon_target["platforms"]
+        ):
+            canon_target["platforms"] = sorted(canon_target["platforms"])
+        canonical = json.dumps(canon_target, sort_keys=True, separators=(",", ":"))
+        if canonical in seen_targets:
+            errors.append(f"distributionTargets[{idx}] duplicates an earlier entry")
+        else:
+            seen_targets.add(canonical)
+        vendor = target["vendor"]
+        valid_vendor = isinstance(vendor, str) and vendor in APP_IDENTITY_VENDORS
+        if not valid_vendor:
+            errors.append(f"{prefix}vendor must be a supported enum value")
+        elif vendor == "apple" and valid_custody_mode and custody_mode != "proxy_only":
+            errors.append(f"{prefix}vendor 'apple' requires top-level custodyMode 'proxy_only'")
+        template = target["permissionTemplate"]
+        if not isinstance(template, str) or template not in APP_IDENTITY_VENDOR_TEMPLATE.values():
+            errors.append(f"{prefix}permissionTemplate must be a supported enum value")
+        elif valid_vendor and APP_IDENTITY_VENDOR_TEMPLATE[vendor] != template:
+            errors.append(f"{prefix}permissionTemplate is not compatible with vendor")
+
+        has_macos = False
+        plats = target["platforms"]
+        if not isinstance(plats, list) or not (1 <= len(plats) <= 9):
+            errors.append(f"{prefix}platforms must be a non-empty array with at most 9 items")
+        else:
+            seen_plats: set[str] = set()
+            allowed_plats = APP_IDENTITY_VENDOR_PLATFORMS.get(vendor, frozenset()) if valid_vendor else frozenset()
+            for pidx, plat in enumerate(plats):
+                if not isinstance(plat, str) or plat not in APP_IDENTITY_PLATFORMS:
+                    errors.append(f"{prefix}platforms[{pidx}] must be a supported platform")
+                    continue
+                if plat == "macos":
+                    has_macos = True
+                if plat in seen_plats:
+                    errors.append(f"{prefix}platforms[{pidx}] duplicates an earlier entry")
+                else:
+                    seen_plats.add(plat)
+                if valid_vendor and plat not in allowed_plats:
+                    errors.append(f"{prefix}platforms[{pidx}] is not supported for vendor")
+
+        app_id = target["appIdentifier"]
+        if not isinstance(app_id, str) or not APP_IDENTITY_APP_ID_RE.match(app_id) or not _is_nfc(app_id):
+            errors.append(f"{prefix}appIdentifier invalid")
+        _ca_check_no_secret(app_id, f"{prefix}appIdentifier", errors)
+
+        cref = target["credentialRef"]
+        if not _is_valid_opaque_uri(cref):
+            errors.append(
+                f"{prefix}credentialRef must be a valid opaque URI without userinfo, query, fragment, percent-encoding, traversal, zero-width, or control chars"
+            )
+        _ca_check_uri_no_secret(cref, f"{prefix}credentialRef", errors)
+
+        if "signingCertRefs" in target:
+            _ca_check_unique_strings(
+                target["signingCertRefs"],
+                f"{prefix}signingCertRefs",
+                16,
+                _is_valid_shared_org_ref,
+                "must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'",
+                errors,
+            )
+            if isinstance(target["signingCertRefs"], list):
+                for cidx, cert_ref in enumerate(target["signingCertRefs"]):
+                    _ca_check_uri_no_secret(cert_ref, f"{prefix}signingCertRefs[{cidx}]", errors)
+
+        if "directDistribution" in target:
+            dd = target["directDistribution"]
+            if not isinstance(dd, bool):
+                errors.append(f"{prefix}directDistribution must be a boolean")
+            elif dd is True and not has_macos:
+                errors.append(f"{prefix}directDistribution may only be true when platforms includes 'macos'")
+
+    return errors
+
+
+PSN_TOP_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "namespace",
+        "repository",
+        "accessPolicy",
+        "allowedPrincipals",
+        "grantGeneration",
+        "bootstrapApprovalId",
+    }
+)
+PSN_TOP_OPTIONAL = frozenset({"sharedReadOnlyRefs"})
+PSN_ACCESS_POLICIES = frozenset({"bootstrap_once_standing_project_access", "per_request_approval"})
+
+
+def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing ProjectSecretNamespaceV1 invariants without echoing raw values."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["project secret namespace must be a JSON object"]
+
+    if _ca_check_keys(data, PSN_TOP_REQUIRED, PSN_TOP_OPTIONAL, "", errors):
+        return errors
+
+    if data["schemaVersion"] != PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION!r}")
+
+    repo = data["repository"]
+    valid_repo = _is_valid_canonical_repository_slug(repo)
+    if not valid_repo:
+        errors.append("repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
+
+    ns = data["namespace"]
+    if not _is_valid_secret_namespace(ns):
+        errors.append("namespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
+    else:
+        _ca_check_no_secret(ns, "namespace", errors)
+        if valid_repo and ns != f"app:{repo}":
+            errors.append("namespace must equal 'app:<repository>'")
+
+    if not isinstance(data["accessPolicy"], str) or data["accessPolicy"] not in PSN_ACCESS_POLICIES:
+        errors.append("accessPolicy must be one of: bootstrap_once_standing_project_access, per_request_approval")
+
+    ap = data["allowedPrincipals"]
+    if not isinstance(ap, dict):
+        errors.append("allowedPrincipals must be an object")
+    elif not _ca_check_keys(
+        ap,
+        frozenset({"orchestratorProject", "inheritToDelegatedWorkers", "maxDelegationDepth"}),
+        frozenset(),
+        "allowedPrincipals.",
+        errors,
+    ):
+        proj = ap["orchestratorProject"]
+        if not _is_valid_canonical_repository_slug(proj):
+            errors.append("allowedPrincipals.orchestratorProject must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
+        else:
+            _ca_check_no_secret(proj, "allowedPrincipals.orchestratorProject", errors)
+            if valid_repo and proj != repo:
+                errors.append("allowedPrincipals.orchestratorProject must equal repository")
+        inherit = ap["inheritToDelegatedWorkers"]
+        if not isinstance(inherit, bool):
+            errors.append("allowedPrincipals.inheritToDelegatedWorkers must be a boolean")
+        depth = ap["maxDelegationDepth"]
+        if not _is_strict_int(depth) or not (0 <= depth <= 2):
+            errors.append("allowedPrincipals.maxDelegationDepth must be an integer in 0..=2")
+        elif inherit is False and depth != 0:
+            errors.append("allowedPrincipals.maxDelegationDepth must be 0 when inheritToDelegatedWorkers is false")
+
+    if "sharedReadOnlyRefs" in data:
+        _ca_check_unique_strings(
+            data["sharedReadOnlyRefs"],
+            "sharedReadOnlyRefs",
+            32,
+            _is_valid_shared_org_ref,
+            "must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'",
+            errors,
+        )
+        if isinstance(data["sharedReadOnlyRefs"], list):
+            for idx, shared_ref in enumerate(data["sharedReadOnlyRefs"]):
+                _ca_check_uri_no_secret(shared_ref, f"sharedReadOnlyRefs[{idx}]", errors)
+
+    gen = data["grantGeneration"]
+    if not _is_strict_int(gen) or not (1 <= gen <= CA_MAX_SAFE_INT):
+        errors.append(f"grantGeneration must be an integer in 1..={CA_MAX_SAFE_INT}")
+
+    bid = data["bootstrapApprovalId"]
+    if not isinstance(bid, str) or not ENTITY_ID_RE.match(bid) or not _is_nfc(bid):
+        errors.append("bootstrapApprovalId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    _ca_check_no_secret(bid, "bootstrapApprovalId", errors)
+
+    return errors
+
+
 def iter_repo_files() -> list[Path]:
     """Return tracked repository files (falling back to rglob outside git)."""
     import subprocess
@@ -2900,6 +3269,41 @@ def main() -> int:
         if required_def not in ca_defs:
             failures.append(f"connected-account schema missing $defs.{required_def}")
 
+    app_identity_schema = json.loads(APP_IDENTITY_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if app_identity_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"app-identity schema $schema must be {DRAFT_2020_12}")
+    ai_defs = app_identity_schema.get("$defs", {})
+    for required_def in (
+        "AppIdentityV1",
+        "DistributionTargetV1",
+        "AppIdentityId",
+        "ApprovalRef",
+        "SharedCertRef",
+        "Vendor",
+        "Platform",
+        "PermissionTemplate",
+        "CustodyMode",
+        "Status",
+    ):
+        if required_def not in ai_defs:
+            failures.append(f"app-identity schema missing $defs.{required_def}")
+
+    project_secret_namespace_schema = json.loads(
+        PROJECT_SECRET_NAMESPACE_SCHEMA_PATH.read_text(encoding="utf-8")
+    )
+    if project_secret_namespace_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"project-secret-namespace schema $schema must be {DRAFT_2020_12}")
+    psn_defs = project_secret_namespace_schema.get("$defs", {})
+    for required_def in (
+        "ProjectSecretNamespaceV1",
+        "AllowedPrincipalsV1",
+        "AccessPolicy",
+        "SecretNamespace",
+        "SharedReadOnlyRef",
+    ):
+        if required_def not in psn_defs:
+            failures.append(f"project-secret-namespace schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -2914,6 +3318,8 @@ def main() -> int:
     artifact_reference_validator = None
     entity_profile_validator = None
     connected_account_validator = None
+    app_identity_validator = None
+    project_secret_namespace_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -2928,6 +3334,8 @@ def main() -> int:
         Draft202012Validator.check_schema(artifact_reference_schema)
         Draft202012Validator.check_schema(entity_profile_schema)
         Draft202012Validator.check_schema(connected_account_schema)
+        Draft202012Validator.check_schema(app_identity_schema)
+        Draft202012Validator.check_schema(project_secret_namespace_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -2978,6 +3386,12 @@ def main() -> int:
         )
         connected_account_validator = Draft202012Validator(
             connected_account_schema, format_checker=format_checker
+        )
+        app_identity_validator = Draft202012Validator(
+            app_identity_schema, format_checker=format_checker
+        )
+        project_secret_namespace_validator = Draft202012Validator(
+            project_secret_namespace_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -3118,6 +3532,48 @@ def main() -> int:
         else:
             print(f"  [connected-account:crossfield-invalid] {path.name}: rejected as expected")
 
+    ai_valid, ai_invalid = run_fixture_suite(
+        label="app-identity",
+        valid_dir=APP_IDENTITY_VALID_DIR,
+        invalid_dir=APP_IDENTITY_INVALID_DIR,
+        stdlib_fn=validate_app_identity_stdlib,
+        js_validator=app_identity_validator,
+        min_invalid=8,
+        failures=failures,
+    )
+    ai_crossfield_files = sorted(APP_IDENTITY_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not ai_crossfield_files:
+        failures.append("app-identity-crossfield: no fixtures found")
+    for path in ai_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_app_identity_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID app-identity-crossfield passed stdlib check ({path.name})")
+            print(f"  [app-identity:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [app-identity:crossfield-invalid] {path.name}: rejected as expected")
+
+    psn_valid, psn_invalid = run_fixture_suite(
+        label="project-secret-namespace",
+        valid_dir=PROJECT_SECRET_NAMESPACE_VALID_DIR,
+        invalid_dir=PROJECT_SECRET_NAMESPACE_INVALID_DIR,
+        stdlib_fn=validate_project_secret_namespace_stdlib,
+        js_validator=project_secret_namespace_validator,
+        min_invalid=6,
+        failures=failures,
+    )
+    psn_crossfield_files = sorted(PROJECT_SECRET_NAMESPACE_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not psn_crossfield_files:
+        failures.append("project-secret-namespace-crossfield: no fixtures found")
+    for path in psn_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_project_secret_namespace_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID project-secret-namespace-crossfield passed stdlib check ({path.name})")
+            print(f"  [project-secret-namespace:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [project-secret-namespace:crossfield-invalid] {path.name}: rejected as expected")
+
     am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not am_crossfield_files:
         failures.append("artifact-manifest-crossfield: no fixtures found")
@@ -3199,6 +3655,8 @@ def main() -> int:
         f"{ar_valid} valid / {ar_invalid} invalid artifact references, "
         f"{ep_valid} valid / {ep_invalid} invalid entity profiles, "
         f"{ca_valid} valid / {ca_invalid} invalid connected accounts, "
+        f"{ai_valid} valid / {ai_invalid} invalid app identities, "
+        f"{psn_valid} valid / {psn_invalid} invalid project secret namespaces, "
         f"compatibility.json OK)."
     )
     return 0

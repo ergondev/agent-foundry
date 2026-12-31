@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-suite",
+  "repository": "Acme/Suite",
+  "secretNamespace": "app:Acme/Suite",
+  "distributionTargets": [
+    {
+      "vendor": "google_play",
+      "platforms": [
+        "android"
+      ],
+      "appIdentifier": "com.example.suite",
+      "permissionTemplate": "android_app_release_full",
+      "credentialRef": "vault://apps/acme/suite/google-play-key"
+    }
+  ],
+  "custodyMode": "short_lived_lease",
+  "status": "active",
+  "approvalRef": "apr_suite_bootstrap"
+}

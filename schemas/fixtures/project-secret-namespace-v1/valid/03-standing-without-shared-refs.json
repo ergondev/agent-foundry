@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/starship-game",
+  "repository": "acme/starship-game",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "acme/starship-game",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 1
+  },
+  "grantGeneration": 2,
+  "bootstrapApprovalId": "apr_starship_bootstrap"
+}

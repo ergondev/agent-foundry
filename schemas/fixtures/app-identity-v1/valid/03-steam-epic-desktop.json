@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-starship",
+  "repository": "acme/starship-game",
+  "secretNamespace": "app:acme/starship-game",
+  "distributionTargets": [
+    {
+      "vendor": "steam",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "appIdentifier": "1234560",
+      "permissionTemplate": "steam_depot_upload",
+      "credentialRef": "vault://apps/acme/starship-game/steam-builder"
+    },
+    {
+      "vendor": "epic_games",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "appIdentifier": "example-epic-artifact-id",
+      "permissionTemplate": "epic_games_build_upload",
+      "credentialRef": "vault://apps/acme/starship-game/epic-uploader"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "rotating",
+  "approvalRef": "apr_starship_rotate"
+}

@@ -39,6 +39,8 @@ fn initialize_and_tools_list() {
             "foundry_validate_artifact_reference",
             "foundry_validate_entity_profile",
             "foundry_validate_connected_account",
+            "foundry_validate_app_identity",
+            "foundry_validate_project_secret_namespace",
             "foundry_compatibility",
         ]
     );
@@ -554,4 +556,86 @@ fn validate_connected_account_tool_and_no_secret_echo() {
     let reply_text = bad["result"]["content"][0]["text"].as_str().unwrap();
     assert!(!reply_text.contains("refreshToken"));
     assert!(!reply_text.contains("dummy-secret-value"));
+}
+
+#[test]
+fn validate_app_identity_and_project_secret_namespace_tools() {
+    let server = FoundryMcpServer::new();
+    let valid_app: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/app-identity-v1/valid/01-apple-ios-macos-direct.json"
+    ))
+    .unwrap();
+    let ok = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_app_identity",
+                "arguments": { "payload": valid_app }
+            }
+        }),
+    );
+    assert_eq!(ok["result"]["isError"], false);
+
+    let invalid_app: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/app-identity-v1/invalid/03-plaintext-secret-field.json"
+    ))
+    .unwrap();
+    let bad = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_app_identity",
+                "arguments": { "payload": invalid_app }
+            }
+        }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    let bad_text = bad["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!bad_text.contains("privateKey"));
+    assert!(!bad_text.contains("dummy-secret-value"));
+
+    let valid_ns: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/project-secret-namespace-v1/valid/01-standing-project-access.json"
+    ))
+    .unwrap();
+    let ok_ns = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_project_secret_namespace",
+                "arguments": { "payload": valid_ns }
+            }
+        }),
+    );
+    assert_eq!(ok_ns["result"]["isError"], false);
+
+    let invalid_ns: Value = serde_json::from_str(include_str!(
+        "../../../schemas/fixtures/project-secret-namespace-v1/invalid/03-plaintext-secret-field.json"
+    ))
+    .unwrap();
+    let bad_ns = call(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "tools/call",
+            "params": {
+                "name": "foundry_validate_project_secret_namespace",
+                "arguments": { "payload": invalid_ns }
+            }
+        }),
+    );
+    assert_eq!(bad_ns["result"]["isError"], true);
+    let bad_ns_text = bad_ns["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!bad_ns_text.contains("apiKey"));
+    assert!(!bad_ns_text.contains("dummy-secret-value"));
 }

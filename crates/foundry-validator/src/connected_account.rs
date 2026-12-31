@@ -101,10 +101,12 @@ const SECRET_VALUE_PREFIXES: &[&str] = &[
     "xoxs-",
     "AKIA",
     "ASIA",
+    "AIza",
     "Bearer ",
     "Basic ",
     "eyJ",
     "-----BEGIN ",
+    "LS0tLS1CRUdJTi",
 ];
 
 fn push_error(errors: &mut Vec<String>, msg: String) -> bool {

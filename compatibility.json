@@ -64,6 +64,18 @@
       "schemaPath": "schemas/connected-account-v1.schema.json",
       "specPath": "specs/connected-account-v1.md"
     },
+    "app-identity-v1": {
+      "schemaVersion": "agent-foundry.app-identity.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/app-identity-v1.schema.json",
+      "specPath": "specs/app-identity-v1.md"
+    },
+    "project-secret-namespace-v1": {
+      "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/project-secret-namespace-v1.schema.json",
+      "specPath": "specs/project-secret-namespace-v1.md"
+    },
     "compatibility-v1": {
       "schemaVersion": "agent-foundry.compatibility.v1",
       "version": "1.0.0",

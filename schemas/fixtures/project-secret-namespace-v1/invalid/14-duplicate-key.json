@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.project-secret-namespace.v1",
+  "namespace": "app:acme/mobile-suite",
+  "repository": "acme/mobile-suite",
+  "accessPolicy": "bootstrap_once_standing_project_access",
+  "allowedPrincipals": {
+    "orchestratorProject": "acme/mobile-suite",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 1
+  },
+  "grantGeneration": 1,
+  "grantGeneration": 2,
+  "bootstrapApprovalId": "apr_dup"
+}

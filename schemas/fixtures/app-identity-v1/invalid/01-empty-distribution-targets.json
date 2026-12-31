@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "bad-empty-targets",
+  "repository": "acme/empty-targets",
+  "secretNamespace": "app:acme/empty-targets",
+  "distributionTargets": [],
+  "custodyMode": "proxy_only",
+  "status": "pending_bootstrap",
+  "approvalRef": "apr_empty"
+}
