@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-foundry icon" width="96" height="96" />
+</p>
+
 # agent-foundry
 
 Agent Foundry repository under `ergondev`.
