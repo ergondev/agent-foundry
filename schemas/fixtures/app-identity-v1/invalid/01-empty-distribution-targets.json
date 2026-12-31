@@ -1,13 +1,10 @@
 {
   "schemaVersion": "agent-foundry.app-identity.v1",
-  "appIdentityId": "appid:bad-empty-targets",
+  "appIdentityId": "bad-empty-targets",
   "repository": "acme/empty-targets",
   "secretNamespace": "app:acme/empty-targets",
   "distributionTargets": [],
   "custodyMode": "proxy_only",
   "status": "pending_bootstrap",
-  "approvalRef": {
-    "contractVersion": "agent-resource.approval-contract.v1",
-    "approvalId": "apr_empty"
-  }
+  "approvalRef": "apr_empty"
 }

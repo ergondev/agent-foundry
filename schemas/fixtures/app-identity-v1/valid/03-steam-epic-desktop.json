@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agent-foundry.app-identity.v1",
-  "appIdentityId": "appid:acme-starship",
+  "appIdentityId": "acme-starship",
   "repository": "acme/starship-game",
   "secretNamespace": "app:acme/starship-game",
   "distributionTargets": [
@@ -28,9 +28,5 @@
   ],
   "custodyMode": "proxy_only",
   "status": "rotating",
-  "approvalRef": {
-    "contractVersion": "agent-resource.approval-contract.v1",
-    "approvalId": "apr_starship_rotate",
-    "grantScope": "one_shot"
-  }
+  "approvalRef": "apr_starship_rotate"
 }

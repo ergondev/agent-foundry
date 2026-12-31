@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agent-foundry.app-identity.v1",
-  "appIdentityId": "appid:acme-companion",
+  "appIdentityId": "acme-companion",
   "repository": "acme/companion-app",
   "secretNamespace": "app:acme/companion-app",
   "distributionTargets": [
@@ -23,14 +23,11 @@
       "permissionTemplate": "apple_per_app_key_shared_org_cert",
       "credentialRef": "vault://apps/acme/companion-app/apple-key",
       "signingCertRefs": [
-        "vault://shared/org-certs/apple-distribution"
+        "org:acme/apple-distribution"
       ]
     }
   ],
   "custodyMode": "short_lived_lease",
   "status": "pending_bootstrap",
-  "approvalRef": {
-    "contractVersion": "agent-resource.approval-contract.v1",
-    "approvalId": "apr_companion_bootstrap"
-  }
+  "approvalRef": "apr_companion_bootstrap"
 }

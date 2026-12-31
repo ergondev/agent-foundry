@@ -1,13 +1,16 @@
 {
   "schemaVersion": "agent-foundry.project-secret-namespace.v1",
-  "namespace": "app:acme/zero-gen",
-  "repository": "acme/zero-gen",
+  "namespace": "app:acme/mobile-suite",
+  "repository": "acme/mobile-suite",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-zero-gen",
-    "inheritToDelegatedWorkers": false,
-    "maxDelegationDepth": 0
+    "orchestratorProject": "acme/mobile-suite",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 2
   },
+  "sharedReadOnlyRefs": [
+    "org:acme/apple-distribution"
+  ],
   "grantGeneration": 0,
-  "bootstrapApprovalId": "apr_zero_gen"
+  "bootstrapApprovalId": "apr_mobile_suite_bootstrap"
 }

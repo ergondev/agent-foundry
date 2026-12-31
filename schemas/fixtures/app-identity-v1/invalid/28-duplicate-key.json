@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-dup",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "google_play",
+      "platforms": ["android"],
+      "appIdentifier": "com.example.dup",
+      "permissionTemplate": "android_app_release_full",
+      "credentialRef": "vault://apps/acme/mobile-suite/key"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_1",
+  "approvalRef": "apr_2"
+}

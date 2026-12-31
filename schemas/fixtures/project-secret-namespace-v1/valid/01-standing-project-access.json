@@ -4,13 +4,13 @@
   "repository": "acme/mobile-suite",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-mobile-suite",
+    "orchestratorProject": "acme/mobile-suite",
     "inheritToDelegatedWorkers": true,
     "maxDelegationDepth": 2
   },
   "sharedReadOnlyRefs": [
-    "vault://shared/org-certs/apple-distribution",
-    "vault://shared/org-certs/apple-developer-id"
+    "org:acme/apple-distribution",
+    "org:acme/apple-developer-id"
   ],
   "grantGeneration": 1,
   "bootstrapApprovalId": "apr_mobile_suite_bootstrap"

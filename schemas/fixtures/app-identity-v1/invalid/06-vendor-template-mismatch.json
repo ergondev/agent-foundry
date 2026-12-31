@@ -1,24 +1,20 @@
 {
   "schemaVersion": "agent-foundry.app-identity.v1",
-  "appIdentityId": "appid:bad-template",
-  "repository": "acme/app-five",
-  "secretNamespace": "app:acme/app-five",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
   "distributionTargets": [
     {
       "vendor": "apple",
       "platforms": [
-        "ios",
-        "macos"
+        "ios"
       ],
-      "appIdentifier": "com.example.appfive",
+      "appIdentifier": "com.example.badtpl",
       "permissionTemplate": "steam_depot_upload",
-      "credentialRef": "vault://apps/acme/app-five/apple"
+      "credentialRef": "vault://apps/acme/mobile-suite/key"
     }
   ],
   "custodyMode": "proxy_only",
   "status": "active",
-  "approvalRef": {
-    "contractVersion": "agent-resource.approval-contract.v1",
-    "approvalId": "apr_template"
-  }
+  "approvalRef": "apr_mobile_suite_bootstrap"
 }

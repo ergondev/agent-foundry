@@ -11,7 +11,6 @@ use serde_json::{Map, Value};
 use unicode_normalization::is_nfc;
 
 pub const APP_IDENTITY_SCHEMA_VERSION: &str = "agent-foundry.app-identity.v1";
-pub const APPROVAL_CONTRACT_VERSION: &str = "agent-resource.approval-contract.v1";
 
 const MAX_VALIDATION_ERRORS: usize = 32;
 const OMITTED_ERRORS_NOTE: &str = "additional validation errors omitted";
@@ -35,9 +34,6 @@ const TARGET_REQUIRED: &[&str] = &[
     "credentialRef",
 ];
 const TARGET_OPTIONAL: &[&str] = &["signingCertRefs", "directDistribution"];
-
-const APPROVAL_REQUIRED: &[&str] = &["contractVersion", "approvalId"];
-const APPROVAL_OPTIONAL: &[&str] = &["grantScope"];
 
 const CUSTODY_MODES: &[&str] = &["proxy_only", "short_lived_lease"];
 const STATUSES: &[&str] = &["pending_bootstrap", "active", "rotating", "revoked"];
@@ -79,10 +75,12 @@ const SECRET_VALUE_PREFIXES: &[&str] = &[
     "xoxs-",
     "AKIA",
     "ASIA",
+    "AIza",
     "Bearer ",
     "Basic ",
     "eyJ",
     "-----BEGIN ",
+    "LS0tLS1CRUdJTi",
 ];
 
 fn push_error(errors: &mut Vec<String>, msg: String) -> bool {
@@ -108,6 +106,15 @@ fn finalize_errors(mut errors: Vec<String>, truncated: bool) -> Result<(), Vec<S
 fn has_control_chars(s: &str) -> bool {
     s.chars()
         .any(|c| (c as u32) <= 0x1F || (0x7F..=0x9F).contains(&(c as u32)))
+}
+
+fn has_zero_width_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2060 | 0xFEFF
+        )
+    })
 }
 
 fn is_forbidden_secret_key(key: &str) -> bool {
@@ -236,6 +243,21 @@ pub(crate) fn check_keys(
     !missing.is_empty() || has_secret_key || unknown_count > 0
 }
 
+pub(crate) fn is_valid_app_identity_id(s: &str) -> bool {
+    let len = s.chars().count();
+    if !(1..=64).contains(&len) || !is_nfc(s) {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 pub(crate) fn is_valid_identifier(s: &str) -> bool {
     let len = s.chars().count();
     if !(1..=128).contains(&len) || !is_nfc(s) {
@@ -249,17 +271,14 @@ pub(crate) fn is_valid_identifier(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
 }
 
-pub(crate) fn is_valid_grant_scope(s: &str) -> bool {
+pub(crate) fn is_valid_approval_ref(s: &str) -> bool {
     let len = s.chars().count();
-    if !(1..=64).contains(&len) || !is_nfc(s) {
-        return false;
-    }
-    let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_lowercase()
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    (1..=128).contains(&len)
+        && is_nfc(s)
+        && !has_control_chars(s)
+        && !has_zero_width_or_bidi(s)
+        && !s.trim().is_empty()
+        && s == s.trim()
 }
 
 pub(crate) fn is_valid_secret_namespace(s: &str) -> bool {
@@ -292,9 +311,50 @@ pub(crate) fn is_valid_secret_namespace(s: &str) -> bool {
     valid_part(org) && valid_part(repo)
 }
 
+pub(crate) fn is_valid_shared_org_ref(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("org:") else {
+        return false;
+    };
+    let len = s.chars().count();
+    if !(7..=204).contains(&len) || !is_nfc(s) || has_control_chars(s) || has_zero_width_or_bidi(s)
+    {
+        return false;
+    }
+    if rest.ends_with('/')
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '#' | '?' | '%'))
+    {
+        return false;
+    }
+    let Some((org, name)) = rest.split_once('/') else {
+        return false;
+    };
+    if org.is_empty() || name.is_empty() || name.contains('/') {
+        return false;
+    }
+    if org == "."
+        || org == ".."
+        || org.contains("..")
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+    {
+        return false;
+    }
+    let valid_org = org
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let valid_name = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    valid_org && valid_name
+}
+
 pub(crate) fn is_valid_opaque_uri(s: &str) -> bool {
     let len = s.chars().count();
-    if !(3..=512).contains(&len) || !is_nfc(s) || has_control_chars(s) {
+    if !(3..=512).contains(&len) || !is_nfc(s) || has_control_chars(s) || has_zero_width_or_bidi(s)
+    {
         return false;
     }
     let Some((scheme, rest)) = s.split_once("://") else {
@@ -314,9 +374,22 @@ pub(crate) fn is_valid_opaque_uri(s: &str) -> bool {
     {
         return false;
     }
-    !rest
+    if rest
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '@' | '#' | '?'))
+        .any(|c| c.is_whitespace() || matches!(c, '@' | '#' | '?' | '%'))
+    {
+        return false;
+    }
+    if rest.split('/').any(|seg| seg == ".." || seg == ".") {
+        return false;
+    }
+    let decoded = percent_decode_ascii(rest);
+    !(has_control_chars(&decoded)
+        || has_zero_width_or_bidi(&decoded)
+        || decoded
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '#' | '?'))
+        || decoded.split('/').any(|seg| seg == ".." || seg == "."))
 }
 
 fn is_valid_app_identifier(s: &str) -> bool {
@@ -324,6 +397,7 @@ fn is_valid_app_identifier(s: &str) -> bool {
     (1..=256).contains(&len)
         && is_nfc(s)
         && !has_control_chars(s)
+        && !has_zero_width_or_bidi(s)
         && !s.chars().any(char::is_whitespace)
 }
 
@@ -369,7 +443,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
     }
 
     match obj.get("appIdentityId").and_then(Value::as_str) {
-        Some(id) if is_valid_identifier(id) => {
+        Some(id) if is_valid_app_identity_id(id) => {
             if looks_like_plaintext_secret(id) {
                 truncated |= !push_error(
                     &mut errors,
@@ -380,7 +454,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
         _ => {
             truncated |= !push_error(
                 &mut errors,
-                "appIdentityId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized"
+                "appIdentityId must match ^[a-z0-9][a-z0-9._-]{0,63}$ and be NFC-normalized"
                     .to_string(),
             );
         }
@@ -443,68 +517,27 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
         );
     }
 
-    match obj.get("approvalRef").and_then(Value::as_object) {
-        Some(ap) => {
-            if !check_keys(
-                ap,
-                APPROVAL_REQUIRED,
-                APPROVAL_OPTIONAL,
-                "approvalRef.",
-                &mut errors,
-            ) {
-                if ap.get("contractVersion").and_then(Value::as_str)
-                    != Some(APPROVAL_CONTRACT_VERSION)
-                {
-                    truncated |= !push_error(
-                        &mut errors,
-                        format!(
-                            "approvalRef.contractVersion must equal '{APPROVAL_CONTRACT_VERSION}'"
-                        ),
-                    );
-                }
-                match ap.get("approvalId").and_then(Value::as_str) {
-                    Some(id) if is_valid_identifier(id) => {
-                        if looks_like_plaintext_secret(id) {
-                            truncated |= !push_error(
-                                &mut errors,
-                                "approvalRef.approvalId must not contain a plaintext secret"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    _ => {
-                        truncated |=
-                            !push_error(&mut errors, "approvalRef.approvalId invalid".to_string());
-                    }
-                }
-                if let Some(gs_val) = ap.get("grantScope") {
-                    match gs_val.as_str() {
-                        Some(gs) if is_valid_grant_scope(gs) => {
-                            if looks_like_plaintext_secret(gs) {
-                                truncated |= !push_error(
-                                    &mut errors,
-                                    "approvalRef.grantScope must not contain a plaintext secret"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        _ => {
-                            truncated |= !push_error(
-                                &mut errors,
-                                "approvalRef.grantScope invalid".to_string(),
-                            );
-                        }
-                    }
-                }
+    match obj.get("approvalRef").and_then(Value::as_str) {
+        Some(ap) if is_valid_approval_ref(ap) => {
+            if looks_like_plaintext_secret(ap) {
+                truncated |= !push_error(
+                    &mut errors,
+                    "approvalRef must not contain a plaintext secret".to_string(),
+                );
             }
         }
-        None => {
-            truncated |= !push_error(&mut errors, "approvalRef must be an object".to_string());
+        _ => {
+            truncated |= !push_error(
+                &mut errors,
+                "approvalRef must be a non-empty string (1..=128 chars, NFC, no control or zero-width chars)"
+                    .to_string(),
+            );
         }
     }
 
     match obj.get("distributionTargets").and_then(Value::as_array) {
         Some(targets) if (1..=16).contains(&targets.len()) => {
+            let mut seen_targets = BTreeSet::new();
             for (idx, item) in targets.iter().enumerate() {
                 if errors.len() >= MAX_VALIDATION_ERRORS {
                     truncated = true;
@@ -520,6 +553,15 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                 };
                 if check_keys(tobj, TARGET_REQUIRED, TARGET_OPTIONAL, &prefix, &mut errors) {
                     continue;
+                }
+
+                if let Ok(canonical) = serde_json::to_string(item)
+                    && !seen_targets.insert(canonical)
+                {
+                    truncated |= !push_error(
+                        &mut errors,
+                        format!("distributionTargets[{idx}] duplicates an earlier entry"),
+                    );
                 }
 
                 let vendor = tobj.get("vendor").and_then(Value::as_str);
@@ -547,6 +589,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                     );
                 }
 
+                let mut has_macos = false;
                 match tobj.get("platforms").and_then(Value::as_array) {
                     Some(plats) if (1..=9).contains(&plats.len()) => {
                         let allowed = vendor.map(allowed_platforms_for_vendor).unwrap_or(&[]);
@@ -554,6 +597,9 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                         for (pidx, pval) in plats.iter().enumerate() {
                             match pval.as_str() {
                                 Some(p) if PLATFORMS.contains(&p) => {
+                                    if p == "macos" {
+                                        has_macos = true;
+                                    }
                                     if !seen.insert(p) {
                                         truncated |= !push_error(
                                             &mut errors,
@@ -624,7 +670,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                         truncated |= !push_error(
                             &mut errors,
                             format!(
-                                "{prefix}credentialRef must be a valid opaque URI without userinfo, query, fragment, or control chars"
+                                "{prefix}credentialRef must be a valid opaque URI without userinfo, query, fragment, percent-encoding, traversal, zero-width, or control chars"
                             ),
                         );
                     }
@@ -636,8 +682,8 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                             let mut seen = BTreeSet::new();
                             for (cidx, cval) in certs.iter().enumerate() {
                                 match cval.as_str() {
-                                    Some(uri) if is_valid_opaque_uri(uri) => {
-                                        if !seen.insert(uri) {
+                                    Some(cert_ref) if is_valid_shared_org_ref(cert_ref) => {
+                                        if !seen.insert(cert_ref) {
                                             truncated |= !push_error(
                                                 &mut errors,
                                                 format!(
@@ -645,7 +691,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                                                 ),
                                             );
                                         }
-                                        if looks_like_plaintext_secret(uri) {
+                                        if looks_like_plaintext_secret(cert_ref) {
                                             truncated |= !push_error(
                                                 &mut errors,
                                                 format!(
@@ -658,7 +704,7 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                                         truncated |= !push_error(
                                             &mut errors,
                                             format!(
-                                                "{prefix}signingCertRefs[{cidx}] invalid opaque URI"
+                                                "{prefix}signingCertRefs[{cidx}] must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'"
                                             ),
                                         );
                                     }
@@ -676,13 +722,24 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                     }
                 }
 
-                if let Some(dd) = tobj.get("directDistribution")
-                    && !dd.is_boolean()
-                {
-                    truncated |= !push_error(
-                        &mut errors,
-                        format!("{prefix}directDistribution must be a boolean"),
-                    );
+                if let Some(dd) = tobj.get("directDistribution") {
+                    match dd.as_bool() {
+                        Some(true) if !has_macos => {
+                            truncated |= !push_error(
+                                &mut errors,
+                                format!(
+                                    "{prefix}directDistribution may only be true when platforms includes 'macos'"
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            truncated |= !push_error(
+                                &mut errors,
+                                format!("{prefix}directDistribution must be a boolean"),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -695,4 +752,112 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
     }
 
     finalize_errors(errors, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid_doc() -> Value {
+        json!({
+            "schemaVersion": APP_IDENTITY_SCHEMA_VERSION,
+            "appIdentityId": "acme-mobile-suite",
+            "repository": "acme/mobile-suite",
+            "secretNamespace": "app:acme/mobile-suite",
+            "distributionTargets": [{
+                "vendor": "apple",
+                "platforms": ["ios", "macos"],
+                "appIdentifier": "com.example.mobilesuite",
+                "permissionTemplate": "apple_per_app_key_shared_org_cert",
+                "credentialRef": "vault://apps/acme/mobile-suite/apple-api-key",
+                "signingCertRefs": ["org:acme/apple-distribution"],
+                "directDistribution": true
+            }],
+            "custodyMode": "proxy_only",
+            "status": "active",
+            "approvalRef": "apr_mobile_suite_bootstrap"
+        })
+    }
+
+    #[test]
+    fn valid_app_identity_passes() {
+        assert!(validate_app_identity_value(&valid_doc()).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_app_identity_id_and_approval_ref_types() {
+        let mut d = valid_doc();
+        d["appIdentityId"] = json!("appid:acme-mobile");
+        assert!(validate_app_identity_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["appIdentityId"] = json!("UPPERCASE");
+        assert!(validate_app_identity_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["approvalRef"] = json!({"contractVersion": "agent-resource.approval-contract.v1", "approvalId": "apr_1"});
+        assert!(validate_app_identity_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["approvalRef"] = json!("   ");
+        assert!(validate_app_identity_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_uris_and_secret_prefixes_without_echoing() {
+        for bad in [
+            "vault://user@example.org/key",
+            "vault://example.org/key?tok=1",
+            "vault://example.org/key#frag",
+            "vault://example.org/key%40host",
+            "vault://example.org/key%3Fquery",
+            "vault://example.org/key%0a",
+            "vault://example.org/%2e%2e/key",
+            "vault://example.org/../key",
+            "vault://example.org/key\u{200B}x",
+            "vault://example.org/AIzaSyDummyKeyValue",
+            "vault://example.org/LS0tLS1CRUdJTiBSU0E=",
+        ] {
+            let mut d = valid_doc();
+            d["distributionTargets"][0]["credentialRef"] = json!(bad);
+            let errs = validate_app_identity_value(&d).expect_err("must reject bad URI");
+            for err in errs {
+                assert!(!err.contains(bad), "error leaked raw URI: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_signing_cert_refs() {
+        for bad in [
+            "vault://shared/org-certs/apple-distribution",
+            "org:Acme/apple-distribution",
+            "org:acme/../escape",
+            "org:acme/trailing/",
+            "org:acme/cert?foo=bar",
+            "org:acme/cert#frag",
+            "org:acme/user@cert",
+        ] {
+            let mut d = valid_doc();
+            d["distributionTargets"][0]["signingCertRefs"] = json!([bad]);
+            assert!(
+                validate_app_identity_value(&d).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_targets_and_direct_distribution_without_macos() {
+        let mut d = valid_doc();
+        let t = d["distributionTargets"][0].clone();
+        d["distributionTargets"] = json!([t.clone(), t]);
+        assert!(validate_app_identity_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["distributionTargets"][0]["platforms"] = json!(["ios"]);
+        d["distributionTargets"][0]["directDistribution"] = json!(true);
+        assert!(validate_app_identity_value(&d).is_err());
+    }
 }

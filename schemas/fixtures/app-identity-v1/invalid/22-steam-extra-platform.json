@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "agent-foundry.app-identity.v1",
+  "appIdentityId": "acme-mobile-suite",
+  "repository": "acme/mobile-suite",
+  "secretNamespace": "app:acme/mobile-suite",
+  "distributionTargets": [
+    {
+      "vendor": "steam",
+      "platforms": [
+        "windows",
+        "android"
+      ],
+      "appIdentifier": "1234560",
+      "permissionTemplate": "steam_depot_upload",
+      "credentialRef": "vault://apps/acme/mobile-suite/steam"
+    }
+  ],
+  "custodyMode": "proxy_only",
+  "status": "active",
+  "approvalRef": "apr_mobile_suite_bootstrap"
+}

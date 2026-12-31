@@ -1,6 +1,6 @@
 {
   "schemaVersion": "agent-foundry.app-identity.v1",
-  "appIdentityId": "appid:acme-legacy",
+  "appIdentityId": "acme-legacy",
   "repository": "acme/legacy-tool",
   "secretNamespace": "app:acme/legacy-tool",
   "distributionTargets": [
@@ -18,8 +18,5 @@
   ],
   "custodyMode": "proxy_only",
   "status": "revoked",
-  "approvalRef": {
-    "contractVersion": "agent-resource.approval-contract.v1",
-    "approvalId": "apr_legacy_revoke"
-  }
+  "approvalRef": "apr_legacy_revoke"
 }

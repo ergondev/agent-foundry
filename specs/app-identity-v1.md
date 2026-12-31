@@ -14,27 +14,27 @@ It lets orchestrators, credential brokers, and release runners describe a reposi
 Key properties:
 
 1. One canonical identity record per repository (`<org>/<repo>`) bound to a project secret namespace (`app:<org>/<repo>`).
-2. Composable `distributionTargets[]` (`1..=16`) covering Google Play, Apple, Steam, and Epic Games across desktop, mobile, TV, and spatial platforms.
-3. Strict vendor, platform, and permission template consistency enforcement.
-4. Opaque URI credential and signing-certificate references only, with custody constrained to `proxy_only` or `short_lived_lease`.
-5. Explicit approval binding referencing `agent-resource.approval-contract.v1`.
+2. Composable `distributionTargets[]` (`1..=16`, unique entries) covering Google Play, Apple, Steam, and Epic Games across desktop, mobile, TV, and spatial platforms.
+3. Strict vendor, platform, permission template, and `directDistribution` consistency enforcement.
+4. Opaque URI credential references (`credentialRef`) and strict shared org certificate references (`org:<org>/<name>` in `signingCertRefs[]`), with custody constrained to `proxy_only` or `short_lived_lease`.
+5. Explicit approval binding via a non-empty `approvalRef` string referencing an approval record.
 
 ## 2. Top-Level Wire Format (`AppIdentityV1`)
 
 All JSON objects MUST reject unknown fields (`additionalProperties: false`) and duplicate keys at any nesting depth. Optional fields MUST be omitted rather than set to `null`.
 
-> **Important:** JSON Schema validation alone is **insufficient**. Consumers MUST run the semantic validator (`validate_app_identity_stdlib` or `foundry_validator::validate_app_identity_value`) to enforce Unicode NFC normalization, duplicate-key rejection, repository/namespace binding, `..` traversal rejection, vendor/platform/template consistency, plaintext secret rejection, and no-secret-echo error reporting.
+> **Important:** JSON Schema validation alone is **insufficient**. Consumers MUST run the semantic validator (`validate_app_identity_stdlib` or `foundry_validator::validate_app_identity_value`) to enforce Unicode NFC normalization, duplicate-key rejection, repository/namespace binding, `..` traversal rejection, vendor/platform/template consistency, duplicate target rejection, percent-decoded URI checks, zero-width char rejection, plaintext secret rejection, and no-secret-echo error reporting.
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `schemaVersion` | string | Yes | MUST equal `"agent-foundry.app-identity.v1"`. |
-| `appIdentityId` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (`1..=128` chars, NFC, no control chars). |
+| `appIdentityId` | string | Yes | Matches `^[a-z0-9][a-z0-9._-]{0,63}$` (`1..=64` chars, lowercase ASCII, NFC). |
 | `repository` | string | Yes | Valid `<org>/<repo>` slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments). |
 | `secretNamespace` | string | Yes | Matches `^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` and MUST equal `app:<repository>`. |
-| `distributionTargets` | `DistributionTargetV1[]` | Yes | Array of `1..=16` composable distribution targets. |
+| `distributionTargets` | `DistributionTargetV1[]` | Yes | Array of `1..=16` unique composable distribution targets. |
 | `custodyMode` | string | Yes | Exact enum: `"proxy_only"` or `"short_lived_lease"`. |
 | `status` | string | Yes | Exact enum: `"pending_bootstrap"`, `"active"`, `"rotating"`, or `"revoked"`. |
-| `approvalRef` | `ApprovalRefV1` | Yes | Opaque reference matching `agent-resource.approval-contract.v1`. |
+| `approvalRef` | string | Yes | Non-empty, non-whitespace NFC string (`1..=128` chars, no control chars, no plaintext secret). |
 
 ## 3. Nested Objects
 
@@ -46,17 +46,9 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | `platforms` | string[] | Yes | Non-empty unique subset (`1..=9`) of `"android"`, `"ios"`, `"ipados"`, `"macos"`, `"tvos"`, `"visionos"`, `"watchos"`, `"windows"`, `"linux"`. |
 | `appIdentifier` | string | Yes | Non-empty NFC string (`1..=256` chars, no whitespace or control chars). Store package name, bundle ID, or app ID. |
 | `permissionTemplate` | string | Yes | Exact enum: `"android_app_release_full"`, `"apple_per_app_key_shared_org_cert"`, `"steam_depot_upload"`, or `"epic_games_build_upload"`. |
-| `credentialRef` | string | Yes | Opaque URI matching `^[a-z][a-z0-9+.-]*://[^\s@#?\u0000-\u001F\u007F-\u009F]+$` (`3..=512` chars, NFC). Userinfo (`@`), query (`?`), fragment (`#`), and control chars are rejected. |
-| `signingCertRefs` | string[] | No | Up to `16` unique opaque URIs using the same rules as `credentialRef`. |
-| `directDistribution` | boolean | No | Indicates direct outside-store distribution (for example, direct notarised macOS DMG/PKG). |
-
-### 3.2 `ApprovalRefV1` (`approvalRef`)
-
-| Field | Type | Required | Rules |
-| --- | --- | --- | --- |
-| `contractVersion` | string | Yes | MUST equal `"agent-resource.approval-contract.v1"`. |
-| `approvalId` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (`1..=128` chars, NFC). |
-| `grantScope` | string | No | Matches `^[a-z][a-z0-9_]{0,63}$` (`1..=64` chars, NFC). |
+| `credentialRef` | string | Yes | Opaque URI matching `^[a-z][a-z0-9+.-]*://[^\s@#?%\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]+$` (`3..=512` chars, NFC). Userinfo (`@`), query (`?`), fragment (`#`), percent-encoding (`%`), `/../` traversal, whitespace, zero-width chars, and control chars are rejected. |
+| `signingCertRefs` | string[] | No | Up to `16` unique shared certificate references matching `^org:[a-z0-9-]+/[a-z0-9._-]+$` (lowercase ASCII, no `..`, no trailing `/`, no query/fragment/userinfo/control/zero-width chars). |
+| `directDistribution` | boolean | No | Indicates direct outside-store distribution (for example, direct notarised macOS DMG/PKG). When `true`, `platforms` MUST include `"macos"`. |
 
 ## 4. Vendor, Platform, and Template Consistency
 
@@ -78,11 +70,12 @@ Each `DistributionTargetV1` entry MUST satisfy the vendor compatibility table:
 
 ## 6. Security Invariants
 
-1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext API keys, private keys, passwords, tokens, cookies, or PEM blocks. Validators reject secret-like property names and secret-like string prefixes (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xoxs-`, `AKIA`, `ASIA`, `Bearer `, `Basic `, `eyJ`, `-----BEGIN `) across all strings and URI segments (including percent-decoded ASCII).
+1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext API keys, private keys, passwords, tokens, cookies, or PEM blocks. Validators reject secret-like property names and secret-like string prefixes (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xoxs-`, `AKIA`, `ASIA`, `AIza`, `Bearer `, `Basic `, `eyJ`, `-----BEGIN `, `LS0tLS1CRUdJTi`) across all strings and URI segments (including percent-decoded ASCII).
 2. **Zero secret echo in errors:** Validator errors report only field paths and violated rules. Raw values, unknown field names, and invalid enum values are never echoed.
-3. **Opaque URI references only:** `credentialRef` and `signingCertRefs[]` reject userinfo (`@`), query strings (`?`), fragments (`#`), whitespace, and ASCII/C1 control characters.
+3. **Opaque URI and shared cert references only:** `credentialRef` rejects userinfo (`@`), query strings (`?`), fragments (`#`), percent-encoding (`%`), `/../` traversal, whitespace, zero-width characters, and ASCII/C1 control characters. `signingCertRefs[]` require strict `org:<org>/<name>`.
 4. **Repository/namespace binding:** `secretNamespace` MUST strictly equal `app:<repository>` so identities cannot drift across namespaces.
-5. **Unicode NFC and strict JSON:** All strings must be Unicode NFC. Duplicate JSON object keys are rejected at any nesting depth.
+5. **Direct distribution scoping:** `directDistribution: true` is permitted only when `platforms` includes `"macos"`.
+6. **Unicode NFC and strict JSON:** All strings must be Unicode NFC. Duplicate JSON object keys and duplicate `distributionTargets[]` entries are rejected.
 
 ## 7. Validation in `agent-foundry`
 

@@ -1,16 +1,16 @@
 {
   "schemaVersion": "agent-foundry.project-secret-namespace.v1",
-  "namespace": "app:acme/bad-shared-ref",
-  "repository": "acme/bad-shared-ref",
+  "namespace": "app:acme/mobile-suite",
+  "repository": "acme/mobile-suite",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-shared",
+    "orchestratorProject": "acme/mobile-suite",
     "inheritToDelegatedWorkers": true,
-    "maxDelegationDepth": 1
+    "maxDelegationDepth": 2
   },
   "sharedReadOnlyRefs": [
     "vault://user:pass@vault.example.org/shared#frag"
   ],
   "grantGeneration": 1,
-  "bootstrapApprovalId": "apr_bad_shared"
+  "bootstrapApprovalId": "apr_mobile_suite_bootstrap"
 }

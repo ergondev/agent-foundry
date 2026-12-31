@@ -249,6 +249,9 @@ GENERIC_HYGIENE_PATTERNS = [
     re.compile(r"\bt3-thread://"),
     re.compile(r"^\s*Co-Authored-By:", re.IGNORECASE),
     re.compile(r"https?://[A-Za-z0-9.-]+\.(?:internal|local)\b", re.IGNORECASE),
+    re.compile(r"\bcloudwarden\b", re.IGNORECASE),
+    re.compile(r"\bmomento\b", re.IGNORECASE),
+    re.compile(r"\bdynacom\b", re.IGNORECASE),
 ]
 
 TEXT_EXTENSIONS = {
@@ -2210,10 +2213,12 @@ CONNECTED_ACCOUNT_SECRET_PREFIXES = (
     "xoxs-",
     "AKIA",
     "ASIA",
+    "AIza",
     "Bearer ",
     "Basic ",
     "eyJ",
     "-----BEGIN ",
+    "LS0tLS1CRUdJTi",
 )
 CA_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}\Z")
 CA_PENDING_ROTATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -2682,8 +2687,11 @@ APP_IDENTITY_VENDOR_TEMPLATE = {
     "steam": "steam_depot_upload",
     "epic_games": "epic_games_build_upload",
 }
+APP_IDENTITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 APP_IDENTITY_NS_RE = re.compile(r"^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
-APP_IDENTITY_APP_ID_RE = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f]{1,256}\Z")
+SHARED_ORG_REF_RE = re.compile(r"^org:[a-z0-9-]+/[a-z0-9._-]+\Z")
+APP_IDENTITY_APP_ID_RE = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060\ufeff]{1,256}\Z")
+ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 
 
 def _is_valid_secret_namespace(ns: object) -> bool:
@@ -2697,12 +2705,52 @@ def _is_valid_secret_namespace(ns: object) -> bool:
     )
 
 
+def _is_valid_shared_org_ref(val: object) -> bool:
+    if not isinstance(val, str) or not (7 <= len(val) <= 204) or not _is_nfc(val):
+        return False
+    if ENTITY_CTRL_RE.search(val) is not None or ZERO_WIDTH_OR_BIDI_RE.search(val) is not None:
+        return False
+    if val.endswith("/") or any(ch.isspace() or ch in "@#?%" for ch in val):
+        return False
+    if not SHARED_ORG_REF_RE.match(val):
+        return False
+    org, name = val[4:].split("/", 1)
+    return not (
+        org in {".", ".."} or ".." in org or name in {".", ".."} or ".." in name
+    )
+
+
 def _is_valid_opaque_uri(val: object) -> bool:
+    if not isinstance(val, str) or not (3 <= len(val) <= 512) or not _is_nfc(val):
+        return False
+    if ENTITY_CTRL_RE.search(val) is not None or ZERO_WIDTH_OR_BIDI_RE.search(val) is not None:
+        return False
+    if "://" not in val:
+        return False
+    if ENTITY_SECRET_REF_RE.match(val) is None:
+        return False
+    _, rest = val.split("://", 1)
+    if not rest or "%" in rest:
+        return False
+    if any(seg in ("..", ".") for seg in rest.split("/")):
+        return False
+    decoded = _ca_percent_decode_ascii(rest)
+    if ENTITY_CTRL_RE.search(decoded) is not None or ZERO_WIDTH_OR_BIDI_RE.search(decoded) is not None:
+        return False
+    if any(ch.isspace() or ch in "@#?" for ch in decoded):
+        return False
+    return not any(seg in ("..", ".") for seg in decoded.split("/"))
+
+
+def _is_valid_approval_ref(val: object) -> bool:
     return (
         isinstance(val, str)
-        and 3 <= len(val) <= 512
-        and ENTITY_SECRET_REF_RE.match(val) is not None
+        and 1 <= len(val) <= 128
         and _is_nfc(val)
+        and ENTITY_CTRL_RE.search(val) is None
+        and ZERO_WIDTH_OR_BIDI_RE.search(val) is None
+        and bool(val.strip())
+        and val == val.strip()
     )
 
 
@@ -2719,8 +2767,8 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
         errors.append(f"schemaVersion must equal {APP_IDENTITY_SCHEMA_VERSION!r}")
 
     aid = data["appIdentityId"]
-    if not isinstance(aid, str) or not ENTITY_ID_RE.match(aid) or not _is_nfc(aid):
-        errors.append("appIdentityId must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ and be NFC-normalized")
+    if not isinstance(aid, str) or not APP_IDENTITY_ID_RE.match(aid) or not _is_nfc(aid):
+        errors.append("appIdentityId must match ^[a-z0-9][a-z0-9._-]{0,63}$ and be NFC-normalized")
     _ca_check_no_secret(aid, "appIdentityId", errors)
 
     repo = data["repository"]
@@ -2742,32 +2790,17 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
         errors.append("status must be one of: pending_bootstrap, active, rotating, revoked")
 
     ap = data["approvalRef"]
-    if not isinstance(ap, dict):
-        errors.append("approvalRef must be an object")
-    elif not _ca_check_keys(
-        ap,
-        frozenset({"contractVersion", "approvalId"}),
-        frozenset({"grantScope"}),
-        "approvalRef.",
-        errors,
-    ):
-        if ap["contractVersion"] != APPROVAL_CONTRACT_VERSION:
-            errors.append(f"approvalRef.contractVersion must equal {APPROVAL_CONTRACT_VERSION!r}")
-        ap_id = ap["approvalId"]
-        if not isinstance(ap_id, str) or not ENTITY_ID_RE.match(ap_id) or not _is_nfc(ap_id):
-            errors.append("approvalRef.approvalId invalid")
-        _ca_check_no_secret(ap_id, "approvalRef.approvalId", errors)
-        if "grantScope" in ap:
-            gs = ap["grantScope"]
-            if not isinstance(gs, str) or not CA_GRANT_SCOPE_RE.match(gs) or not _is_nfc(gs):
-                errors.append("approvalRef.grantScope invalid")
-            _ca_check_no_secret(gs, "approvalRef.grantScope", errors)
+    if not _is_valid_approval_ref(ap):
+        errors.append("approvalRef must be a non-empty string (1..=128 chars, NFC, no control or zero-width chars)")
+    else:
+        _ca_check_no_secret(ap, "approvalRef", errors)
 
     targets = data["distributionTargets"]
     if not isinstance(targets, list) or not (1 <= len(targets) <= 16):
         errors.append("distributionTargets must be an array with 1..=16 items")
         return errors
 
+    seen_targets: set[str] = set()
     for idx, target in enumerate(targets):
         prefix = f"distributionTargets[{idx}]."
         if not isinstance(target, dict):
@@ -2775,6 +2808,11 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
             continue
         if _ca_check_keys(target, APP_IDENTITY_TARGET_REQUIRED, APP_IDENTITY_TARGET_OPTIONAL, prefix, errors):
             continue
+        canonical = json.dumps(target, sort_keys=True, separators=(",", ":"))
+        if canonical in seen_targets:
+            errors.append(f"distributionTargets[{idx}] duplicates an earlier entry")
+        else:
+            seen_targets.add(canonical)
         vendor = target["vendor"]
         valid_vendor = isinstance(vendor, str) and vendor in APP_IDENTITY_VENDORS
         if not valid_vendor:
@@ -2785,6 +2823,7 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
         elif valid_vendor and APP_IDENTITY_VENDOR_TEMPLATE[vendor] != template:
             errors.append(f"{prefix}permissionTemplate is not compatible with vendor")
 
+        has_macos = False
         plats = target["platforms"]
         if not isinstance(plats, list) or not (1 <= len(plats) <= 9):
             errors.append(f"{prefix}platforms must be a non-empty array with at most 9 items")
@@ -2795,6 +2834,8 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
                 if not isinstance(plat, str) or plat not in APP_IDENTITY_PLATFORMS:
                     errors.append(f"{prefix}platforms[{pidx}] must be a supported platform")
                     continue
+                if plat == "macos":
+                    has_macos = True
                 if plat in seen_plats:
                     errors.append(f"{prefix}platforms[{pidx}] duplicates an earlier entry")
                 else:
@@ -2810,7 +2851,7 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
         cref = target["credentialRef"]
         if not _is_valid_opaque_uri(cref):
             errors.append(
-                f"{prefix}credentialRef must be a valid opaque URI without userinfo, query, fragment, or control chars"
+                f"{prefix}credentialRef must be a valid opaque URI without userinfo, query, fragment, percent-encoding, traversal, zero-width, or control chars"
             )
         _ca_check_uri_no_secret(cref, f"{prefix}credentialRef", errors)
 
@@ -2819,16 +2860,20 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
                 target["signingCertRefs"],
                 f"{prefix}signingCertRefs",
                 16,
-                _is_valid_opaque_uri,
-                "invalid opaque URI",
+                _is_valid_shared_org_ref,
+                "must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'",
                 errors,
             )
             if isinstance(target["signingCertRefs"], list):
-                for cidx, uri in enumerate(target["signingCertRefs"]):
-                    _ca_check_uri_no_secret(uri, f"{prefix}signingCertRefs[{cidx}]", errors)
+                for cidx, cert_ref in enumerate(target["signingCertRefs"]):
+                    _ca_check_uri_no_secret(cert_ref, f"{prefix}signingCertRefs[{cidx}]", errors)
 
-        if "directDistribution" in target and not isinstance(target["directDistribution"], bool):
-            errors.append(f"{prefix}directDistribution must be a boolean")
+        if "directDistribution" in target:
+            dd = target["directDistribution"]
+            if not isinstance(dd, bool):
+                errors.append(f"{prefix}directDistribution must be a boolean")
+            elif dd is True and not has_macos:
+                errors.append(f"{prefix}directDistribution may only be true when platforms includes 'macos'")
 
     return errors
 
@@ -2887,9 +2932,12 @@ def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
         errors,
     ):
         proj = ap["orchestratorProject"]
-        if not isinstance(proj, str) or not ENTITY_ID_RE.match(proj) or not _is_nfc(proj):
-            errors.append("allowedPrincipals.orchestratorProject invalid")
-        _ca_check_no_secret(proj, "allowedPrincipals.orchestratorProject", errors)
+        if not isinstance(proj, str) or REPO_SLUG_RE.match(proj) is None:
+            errors.append("allowedPrincipals.orchestratorProject must be a valid 'owner/repo' slug without '..'")
+        else:
+            _ca_check_no_secret(proj, "allowedPrincipals.orchestratorProject", errors)
+            if valid_repo and proj != repo:
+                errors.append("allowedPrincipals.orchestratorProject must equal repository")
         inherit = ap["inheritToDelegatedWorkers"]
         if not isinstance(inherit, bool):
             errors.append("allowedPrincipals.inheritToDelegatedWorkers must be a boolean")
@@ -2904,13 +2952,13 @@ def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
             data["sharedReadOnlyRefs"],
             "sharedReadOnlyRefs",
             32,
-            _is_valid_opaque_uri,
-            "must be a valid opaque URI without userinfo, query, fragment, or control chars",
+            _is_valid_shared_org_ref,
+            "must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'",
             errors,
         )
         if isinstance(data["sharedReadOnlyRefs"], list):
-            for idx, uri in enumerate(data["sharedReadOnlyRefs"]):
-                _ca_check_uri_no_secret(uri, f"sharedReadOnlyRefs[{idx}]", errors)
+            for idx, shared_ref in enumerate(data["sharedReadOnlyRefs"]):
+                _ca_check_uri_no_secret(shared_ref, f"sharedReadOnlyRefs[{idx}]", errors)
 
     gen = data["grantGeneration"]
     if not _is_strict_int(gen) or not (1 <= gen <= CA_MAX_SAFE_INT):
@@ -3207,7 +3255,9 @@ def main() -> int:
     for required_def in (
         "AppIdentityV1",
         "DistributionTargetV1",
-        "ApprovalRefV1",
+        "AppIdentityId",
+        "ApprovalRef",
+        "SharedCertRef",
         "Vendor",
         "Platform",
         "PermissionTemplate",
@@ -3228,6 +3278,7 @@ def main() -> int:
         "AllowedPrincipalsV1",
         "AccessPolicy",
         "SecretNamespace",
+        "SharedReadOnlyRef",
     ):
         if required_def not in psn_defs:
             failures.append(f"project-secret-namespace schema missing $defs.{required_def}")

@@ -1,14 +1,17 @@
 {
   "schemaVersion": "agent-foundry.project-secret-namespace.v1",
-  "namespace": "app:acme/unknown-field",
-  "repository": "acme/unknown-field",
-  "accessPolicy": "per_request_approval",
+  "namespace": "app:acme/mobile-suite",
+  "repository": "acme/mobile-suite",
+  "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-unknown",
-    "inheritToDelegatedWorkers": false,
-    "maxDelegationDepth": 0
+    "orchestratorProject": "acme/mobile-suite",
+    "inheritToDelegatedWorkers": true,
+    "maxDelegationDepth": 2
   },
+  "sharedReadOnlyRefs": [
+    "org:acme/apple-distribution"
+  ],
   "grantGeneration": 1,
-  "bootstrapApprovalId": "apr_unknown",
+  "bootstrapApprovalId": "apr_mobile_suite_bootstrap",
   "extraField": "nope"
 }

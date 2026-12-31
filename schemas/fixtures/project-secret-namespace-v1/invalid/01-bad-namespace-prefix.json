@@ -4,10 +4,13 @@
   "repository": "acme/bad-ns",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-bad",
+    "orchestratorProject": "acme/bad-ns",
     "inheritToDelegatedWorkers": false,
     "maxDelegationDepth": 0
   },
+  "sharedReadOnlyRefs": [
+    "org:acme/apple-distribution"
+  ],
   "grantGeneration": 1,
-  "bootstrapApprovalId": "apr_bad_ns"
+  "bootstrapApprovalId": "apr_mobile_suite_bootstrap"
 }

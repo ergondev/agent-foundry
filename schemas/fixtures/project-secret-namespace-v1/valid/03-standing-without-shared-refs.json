@@ -4,7 +4,7 @@
   "repository": "acme/starship-game",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "proj:acme-starship",
+    "orchestratorProject": "acme/starship-game",
     "inheritToDelegatedWorkers": true,
     "maxDelegationDepth": 1
   },

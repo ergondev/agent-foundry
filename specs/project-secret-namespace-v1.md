@@ -15,7 +15,7 @@ It pairs with `agent-foundry.app-identity.v1` so that after a single bootstrap a
 
 All JSON objects MUST reject unknown fields (`additionalProperties: false`) and duplicate keys at any nesting depth. Optional fields MUST be omitted rather than set to `null`.
 
-> **Important:** JSON Schema validation alone is **insufficient**. Consumers MUST run the semantic validator (`validate_project_secret_namespace_stdlib` or `foundry_validator::validate_project_secret_namespace_value`) to enforce Unicode NFC normalization, duplicate-key rejection, strict integer typing, namespace/repository equality, `..` traversal rejection, plaintext secret rejection, and no-secret-echo error reporting.
+> **Important:** JSON Schema validation alone is **insufficient**. Consumers MUST run the semantic validator (`validate_project_secret_namespace_stdlib` or `foundry_validator::validate_project_secret_namespace_value`) to enforce Unicode NFC normalization, duplicate-key rejection, strict integer typing, namespace/repository equality, `orchestratorProject`/repository equality, `..` traversal rejection, plaintext secret rejection, and no-secret-echo error reporting.
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | `repository` | string | Yes | Valid `<org>/<repo>` slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments). |
 | `accessPolicy` | string | Yes | Exact enum: `"bootstrap_once_standing_project_access"` or `"per_request_approval"`. |
 | `allowedPrincipals` | `AllowedPrincipalsV1` | Yes | Orchestrator project binding and delegation bounds. |
-| `sharedReadOnlyRefs` | string[] | No | Up to `32` unique opaque URIs (`^[a-z][a-z0-9+.-]*://[^\s@#?\u0000-\u001F\u007F-\u009F]+$`, `3..=512` chars, NFC) for shared read-only references (for example, shared organisation signing certificates). |
+| `sharedReadOnlyRefs` | string[] | No | Up to `32` unique shared read-only references matching `^org:[a-z0-9-]+/[a-z0-9._-]+$` (lowercase ASCII, no `..`, no trailing `/`, no query/fragment/userinfo/control/zero-width chars). |
 | `grantGeneration` | integer | Yes | Monotonic strict integer `>= 1` (`1..=9007199254740991`). Booleans and floats are rejected. |
 | `bootstrapApprovalId` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (`1..=128` chars, NFC). |
 
@@ -34,7 +34,7 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
-| `orchestratorProject` | string | Yes | Matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (`1..=128` chars, NFC). |
+| `orchestratorProject` | string | Yes | Valid `<org>/<repo>` repository slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments) and MUST strictly equal top-level `repository`. |
 | `inheritToDelegatedWorkers` | boolean | Yes | Whether delegated workers launched by the orchestrator inherit access to this namespace. |
 | `maxDelegationDepth` | integer | Yes | Strict integer in `0..=16`. When `inheritToDelegatedWorkers` is `false`, `maxDelegationDepth` MUST equal `0`. |
 
@@ -45,10 +45,10 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 
 ## 5. Security Invariants
 
-1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext API keys, private keys, passwords, tokens, cookies, or PEM blocks. Validators reject secret-like property names and secret-like string prefixes across all strings and URI segments (including percent-decoded ASCII).
+1. **Zero plaintext secrets:** Contract documents MUST NOT carry plaintext API keys, private keys, passwords, tokens, cookies, or PEM blocks. Validators reject secret-like property names and secret-like string prefixes (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xoxs-`, `AKIA`, `ASIA`, `AIza`, `Bearer `, `Basic `, `eyJ`, `-----BEGIN `, `LS0tLS1CRUdJTi`) across all strings and URI segments (including percent-decoded ASCII).
 2. **Zero secret echo in errors:** Validator errors report only field paths and violated rules. Raw values, unknown field names, and invalid enum values are never echoed.
-3. **Opaque URI references only:** `sharedReadOnlyRefs[]` reject userinfo (`@`), query strings (`?`), fragments (`#`), whitespace, and ASCII/C1 control characters.
-4. **Namespace/repository binding:** `namespace` MUST strictly equal `app:<repository>`, and `..` path traversal segments are rejected.
+3. **Shared org refs only:** `sharedReadOnlyRefs[]` require strict `org:<org>/<name>` (lowercase ASCII, no `..`, no trailing `/`, no userinfo/query/fragment/control/zero-width chars).
+4. **Namespace and orchestrator binding:** `namespace` MUST strictly equal `app:<repository>`, and `allowedPrincipals.orchestratorProject` MUST strictly equal `repository`. `..` path traversal segments are rejected.
 5. **Delegation bound consistency:** If `inheritToDelegatedWorkers` is `false`, `maxDelegationDepth` MUST be `0`.
 6. **Unicode NFC and strict JSON:** All strings must be Unicode NFC. Duplicate JSON object keys are rejected at any nesting depth.
 

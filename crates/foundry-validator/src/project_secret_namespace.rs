@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::app_identity::{
-    check_keys, is_valid_identifier, is_valid_opaque_uri, is_valid_secret_namespace,
+    check_keys, is_valid_identifier, is_valid_secret_namespace, is_valid_shared_org_ref,
     looks_like_plaintext_secret,
 };
 
@@ -149,7 +149,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                 &mut errors,
             ) {
                 match ap.get("orchestratorProject").and_then(Value::as_str) {
-                    Some(proj) if is_valid_identifier(proj) => {
+                    Some(proj) if crate::is_valid_repository_slug(proj) => {
                         if looks_like_plaintext_secret(proj) {
                             truncated |= !push_error(
                                 &mut errors,
@@ -157,11 +157,22 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                                     .to_string(),
                             );
                         }
+                        if let Some(repo) = repository
+                            && valid_repo
+                            && proj != repo
+                        {
+                            truncated |= !push_error(
+                                &mut errors,
+                                "allowedPrincipals.orchestratorProject must equal repository"
+                                    .to_string(),
+                            );
+                        }
                     }
                     _ => {
                         truncated |= !push_error(
                             &mut errors,
-                            "allowedPrincipals.orchestratorProject invalid".to_string(),
+                            "allowedPrincipals.orchestratorProject must be a valid 'owner/repo' slug without '..'"
+                                .to_string(),
                         );
                     }
                 }
@@ -209,8 +220,8 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                 let mut seen = BTreeSet::new();
                 for (idx, item) in refs.iter().enumerate() {
                     match item.as_str() {
-                        Some(uri) if is_valid_opaque_uri(uri) => {
-                            if !seen.insert(uri) {
+                        Some(shared_ref) if is_valid_shared_org_ref(shared_ref) => {
+                            if !seen.insert(shared_ref) {
                                 truncated |= !push_error(
                                     &mut errors,
                                     format!(
@@ -218,7 +229,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                                     ),
                                 );
                             }
-                            if looks_like_plaintext_secret(uri) {
+                            if looks_like_plaintext_secret(shared_ref) {
                                 truncated |= !push_error(
                                     &mut errors,
                                     format!(
@@ -231,7 +242,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                             truncated |= !push_error(
                                 &mut errors,
                                 format!(
-                                    "sharedReadOnlyRefs[{idx}] must be a valid opaque URI without userinfo, query, fragment, or control chars"
+                                    "sharedReadOnlyRefs[{idx}] must match ^org:[a-z0-9-]+/[a-z0-9._-]+$ without '..' or trailing '/'"
                                 ),
                             );
                         }
@@ -276,4 +287,83 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
     }
 
     finalize_errors(errors, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid_doc() -> Value {
+        json!({
+            "schemaVersion": PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION,
+            "namespace": "app:acme/mobile-suite",
+            "repository": "acme/mobile-suite",
+            "accessPolicy": "bootstrap_once_standing_project_access",
+            "allowedPrincipals": {
+                "orchestratorProject": "acme/mobile-suite",
+                "inheritToDelegatedWorkers": true,
+                "maxDelegationDepth": 2
+            },
+            "sharedReadOnlyRefs": ["org:acme/apple-distribution"],
+            "grantGeneration": 1,
+            "bootstrapApprovalId": "apr_mobile_suite_bootstrap"
+        })
+    }
+
+    #[test]
+    fn valid_namespace_passes() {
+        assert!(validate_project_secret_namespace_value(&valid_doc()).is_ok());
+    }
+
+    #[test]
+    fn rejects_orchestrator_project_mismatch_and_non_slug() {
+        let mut d = valid_doc();
+        d["allowedPrincipals"]["orchestratorProject"] = json!("acme/other-repo");
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["allowedPrincipals"]["orchestratorProject"] = json!("proj:acme-mobile");
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_shared_refs() {
+        for bad in [
+            "vault://shared/org-certs/apple-distribution",
+            "org:Acme/apple-distribution",
+            "org:acme/../escape",
+            "org:acme/trailing/",
+            "org:acme/cert?foo=bar",
+            "org:acme/cert#frag",
+            "org:acme/user@cert",
+        ] {
+            let mut d = valid_doc();
+            d["sharedReadOnlyRefs"] = json!([bad]);
+            let errs = validate_project_secret_namespace_value(&d).expect_err("must reject");
+            for err in errs {
+                assert!(!err.contains(bad), "error leaked raw ref: {err}");
+            }
+        }
+
+        let mut d = valid_doc();
+        d["sharedReadOnlyRefs"] =
+            json!(["org:acme/apple-distribution", "org:acme/apple-distribution"]);
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_bounds_and_nested_unknown_fields() {
+        let mut d = valid_doc();
+        d["allowedPrincipals"]["maxDelegationDepth"] = json!(17);
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["allowedPrincipals"]["extra"] = json!(true);
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+
+        let mut d = valid_doc();
+        d["grantGeneration"] = json!(MAX_SAFE_INT + 1);
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+    }
 }
