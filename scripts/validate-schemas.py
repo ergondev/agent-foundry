@@ -251,7 +251,7 @@ GENERIC_HYGIENE_PATTERNS = [
     re.compile(r"https?://[A-Za-z0-9.-]+\.(?:internal|local)\b", re.IGNORECASE),
     re.compile(r"\bcloudwarden\b", re.IGNORECASE),
     re.compile(r"\bmomento\b", re.IGNORECASE),
-    re.compile(r"\bdynacom\b", re.IGNORECASE),
+    re.compile(r"dynacom", re.IGNORECASE),
 ]
 
 TEXT_EXTENSIONS = {
@@ -2688,10 +2688,22 @@ APP_IDENTITY_VENDOR_TEMPLATE = {
     "epic_games": "epic_games_build_upload",
 }
 APP_IDENTITY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
-APP_IDENTITY_NS_RE = re.compile(r"^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+CANONICAL_REPO_SLUG_RE = re.compile(r"^[a-z0-9._-]+/[a-z0-9._-]+\Z")
+APP_IDENTITY_NS_RE = re.compile(r"^app:[a-z0-9._-]+/[a-z0-9._-]+\Z")
 SHARED_ORG_REF_RE = re.compile(r"^org:[a-z0-9-]+/[a-z0-9._-]+\Z")
 APP_IDENTITY_APP_ID_RE = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060\ufeff]{1,256}\Z")
 ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
+
+def _is_valid_canonical_repository_slug(repo: object) -> bool:
+    if not isinstance(repo, str) or not (3 <= len(repo) <= 200) or not _is_nfc(repo):
+        return False
+    if not CANONICAL_REPO_SLUG_RE.match(repo):
+        return False
+    org, name = repo.split("/", 1)
+    return not (
+        org in {".", ".."} or ".." in org or name in {".", ".."} or ".." in name
+    )
 
 
 def _is_valid_secret_namespace(ns: object) -> bool:
@@ -2772,19 +2784,21 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
     _ca_check_no_secret(aid, "appIdentityId", errors)
 
     repo = data["repository"]
-    valid_repo = isinstance(repo, str) and REPO_SLUG_RE.match(repo) is not None
+    valid_repo = _is_valid_canonical_repository_slug(repo)
     if not valid_repo:
-        errors.append("repository must be a valid 'owner/repo' slug without '..'")
+        errors.append("repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
 
     ns = data["secretNamespace"]
     if not _is_valid_secret_namespace(ns):
-        errors.append("secretNamespace must match ^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ without '..'")
+        errors.append("secretNamespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
     else:
         _ca_check_no_secret(ns, "secretNamespace", errors)
         if valid_repo and ns != f"app:{repo}":
             errors.append("secretNamespace must equal 'app:<repository>'")
 
-    if not isinstance(data["custodyMode"], str) or data["custodyMode"] not in APP_IDENTITY_CUSTODY_MODES:
+    custody_mode = data["custodyMode"]
+    valid_custody_mode = isinstance(custody_mode, str) and custody_mode in APP_IDENTITY_CUSTODY_MODES
+    if not valid_custody_mode:
         errors.append("custodyMode must be one of: proxy_only, short_lived_lease")
     if not isinstance(data["status"], str) or data["status"] not in APP_IDENTITY_STATUSES:
         errors.append("status must be one of: pending_bootstrap, active, rotating, revoked")
@@ -2808,7 +2822,12 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
             continue
         if _ca_check_keys(target, APP_IDENTITY_TARGET_REQUIRED, APP_IDENTITY_TARGET_OPTIONAL, prefix, errors):
             continue
-        canonical = json.dumps(target, sort_keys=True, separators=(",", ":"))
+        canon_target = dict(target)
+        if isinstance(canon_target.get("platforms"), list) and all(
+            isinstance(p, str) for p in canon_target["platforms"]
+        ):
+            canon_target["platforms"] = sorted(canon_target["platforms"])
+        canonical = json.dumps(canon_target, sort_keys=True, separators=(",", ":"))
         if canonical in seen_targets:
             errors.append(f"distributionTargets[{idx}] duplicates an earlier entry")
         else:
@@ -2817,6 +2836,8 @@ def validate_app_identity_stdlib(data: object) -> list[str]:
         valid_vendor = isinstance(vendor, str) and vendor in APP_IDENTITY_VENDORS
         if not valid_vendor:
             errors.append(f"{prefix}vendor must be a supported enum value")
+        elif vendor == "apple" and valid_custody_mode and custody_mode != "proxy_only":
+            errors.append(f"{prefix}vendor 'apple' requires top-level custodyMode 'proxy_only'")
         template = target["permissionTemplate"]
         if not isinstance(template, str) or template not in APP_IDENTITY_VENDOR_TEMPLATE.values():
             errors.append(f"{prefix}permissionTemplate must be a supported enum value")
@@ -2906,13 +2927,13 @@ def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
         errors.append(f"schemaVersion must equal {PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION!r}")
 
     repo = data["repository"]
-    valid_repo = isinstance(repo, str) and REPO_SLUG_RE.match(repo) is not None
+    valid_repo = _is_valid_canonical_repository_slug(repo)
     if not valid_repo:
-        errors.append("repository must be a valid 'owner/repo' slug without '..'")
+        errors.append("repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
 
     ns = data["namespace"]
     if not _is_valid_secret_namespace(ns):
-        errors.append("namespace must match ^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ without '..'")
+        errors.append("namespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
     else:
         _ca_check_no_secret(ns, "namespace", errors)
         if valid_repo and ns != f"app:{repo}":
@@ -2932,8 +2953,8 @@ def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
         errors,
     ):
         proj = ap["orchestratorProject"]
-        if not isinstance(proj, str) or REPO_SLUG_RE.match(proj) is None:
-            errors.append("allowedPrincipals.orchestratorProject must be a valid 'owner/repo' slug without '..'")
+        if not _is_valid_canonical_repository_slug(proj):
+            errors.append("allowedPrincipals.orchestratorProject must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'")
         else:
             _ca_check_no_secret(proj, "allowedPrincipals.orchestratorProject", errors)
             if valid_repo and proj != repo:
@@ -2942,8 +2963,8 @@ def validate_project_secret_namespace_stdlib(data: object) -> list[str]:
         if not isinstance(inherit, bool):
             errors.append("allowedPrincipals.inheritToDelegatedWorkers must be a boolean")
         depth = ap["maxDelegationDepth"]
-        if not _is_strict_int(depth) or not (0 <= depth <= 16):
-            errors.append("allowedPrincipals.maxDelegationDepth must be an integer in 0..=16")
+        if not _is_strict_int(depth) or not (0 <= depth <= 2):
+            errors.append("allowedPrincipals.maxDelegationDepth must be an integer in 0..=2")
         elif inherit is False and depth != 0:
             errors.append("allowedPrincipals.maxDelegationDepth must be 0 when inheritToDelegatedWorkers is false")
 

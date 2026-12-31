@@ -29,10 +29,10 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | --- | --- | --- | --- |
 | `schemaVersion` | string | Yes | MUST equal `"agent-foundry.app-identity.v1"`. |
 | `appIdentityId` | string | Yes | Matches `^[a-z0-9][a-z0-9._-]{0,63}$` (`1..=64` chars, lowercase ASCII, NFC). |
-| `repository` | string | Yes | Valid `<org>/<repo>` slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments). |
-| `secretNamespace` | string | Yes | Matches `^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` and MUST equal `app:<repository>`. |
-| `distributionTargets` | `DistributionTargetV1[]` | Yes | Array of `1..=16` unique composable distribution targets. |
-| `custodyMode` | string | Yes | Exact enum: `"proxy_only"` or `"short_lived_lease"`. |
+| `repository` | string | Yes | Canonical lowercase `<org>/<repo>` slug (`^[a-z0-9._-]+/[a-z0-9._-]+$`, no `..` segments). |
+| `secretNamespace` | string | Yes | Matches `^app:[a-z0-9._-]+/[a-z0-9._-]+$` and MUST equal `app:<repository>`. |
+| `distributionTargets` | `DistributionTargetV1[]` | Yes | Array of `1..=16` unique composable distribution targets (compared with sorted `platforms`). |
+| `custodyMode` | string | Yes | Exact enum: `"proxy_only"` or `"short_lived_lease"`. MUST be `"proxy_only"` if any `distributionTargets[]` entry has `vendor == "apple"`. |
 | `status` | string | Yes | Exact enum: `"pending_bootstrap"`, `"active"`, `"rotating"`, or `"revoked"`. |
 | `approvalRef` | string | Yes | Non-empty, non-whitespace NFC string (`1..=128` chars, no control chars, no plaintext secret). |
 
@@ -75,7 +75,8 @@ Each `DistributionTargetV1` entry MUST satisfy the vendor compatibility table:
 3. **Opaque URI and shared cert references only:** `credentialRef` rejects userinfo (`@`), query strings (`?`), fragments (`#`), percent-encoding (`%`), `/../` traversal, whitespace, zero-width characters, and ASCII/C1 control characters. `signingCertRefs[]` require strict `org:<org>/<name>`.
 4. **Repository/namespace binding:** `secretNamespace` MUST strictly equal `app:<repository>` so identities cannot drift across namespaces.
 5. **Direct distribution scoping:** `directDistribution: true` is permitted only when `platforms` includes `"macos"`.
-6. **Unicode NFC and strict JSON:** All strings must be Unicode NFC. Duplicate JSON object keys and duplicate `distributionTargets[]` entries are rejected.
+6. **Apple custody mode:** Any record containing a `distributionTargets[]` entry with `vendor == "apple"` MUST set top-level `custodyMode` to `"proxy_only"`.
+7. **Unicode NFC and strict JSON:** All strings must be Unicode NFC. Duplicate JSON object keys and duplicate `distributionTargets[]` entries (including reordered `platforms`) are rejected.
 
 ## 7. Validation in `agent-foundry`
 

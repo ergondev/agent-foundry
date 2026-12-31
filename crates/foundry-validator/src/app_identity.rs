@@ -281,6 +281,34 @@ pub(crate) fn is_valid_approval_ref(s: &str) -> bool {
         && s == s.trim()
 }
 
+pub(crate) fn is_valid_canonical_repository_slug(s: &str) -> bool {
+    let len = s.chars().count();
+    if !(3..=200).contains(&len) || !is_nfc(s) {
+        return false;
+    }
+    let Some((org, repo)) = s.split_once('/') else {
+        return false;
+    };
+    if org.is_empty() || repo.is_empty() || repo.contains('/') {
+        return false;
+    }
+    if org == "."
+        || org == ".."
+        || org.contains("..")
+        || repo == "."
+        || repo == ".."
+        || repo.contains("..")
+    {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        part.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    };
+    valid_part(org) && valid_part(repo)
+}
+
 pub(crate) fn is_valid_secret_namespace(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("app:") else {
         return false;
@@ -305,8 +333,9 @@ pub(crate) fn is_valid_secret_namespace(s: &str) -> bool {
         return false;
     }
     let valid_part = |part: &str| {
-        part.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        part.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
     };
     valid_part(org) && valid_part(repo)
 }
@@ -461,11 +490,11 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
     }
 
     let repository = obj.get("repository").and_then(Value::as_str);
-    let valid_repo = repository.is_some_and(crate::is_valid_repository_slug);
+    let valid_repo = repository.is_some_and(is_valid_canonical_repository_slug);
     if !valid_repo {
         truncated |= !push_error(
             &mut errors,
-            "repository must be a valid 'owner/repo' slug without '..'".to_string(),
+            "repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'".to_string(),
         );
     }
 
@@ -491,16 +520,15 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
         _ => {
             truncated |= !push_error(
                 &mut errors,
-                "secretNamespace must match ^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ without '..'"
+                "secretNamespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'"
                     .to_string(),
             );
         }
     }
 
-    if !matches!(
-        obj.get("custodyMode").and_then(Value::as_str),
-        Some(m) if CUSTODY_MODES.contains(&m)
-    ) {
+    let custody_mode = obj.get("custodyMode").and_then(Value::as_str);
+    let valid_custody_mode = custody_mode.is_some_and(|m| CUSTODY_MODES.contains(&m));
+    if !valid_custody_mode {
         truncated |= !push_error(
             &mut errors,
             "custodyMode must be one of: proxy_only, short_lived_lease".to_string(),
@@ -555,7 +583,13 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                     continue;
                 }
 
-                if let Ok(canonical) = serde_json::to_string(item)
+                let mut canonical_obj = tobj.clone();
+                if let Some(Value::Array(plats)) = canonical_obj.get_mut("platforms")
+                    && plats.iter().all(Value::is_string)
+                {
+                    plats.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                }
+                if let Ok(canonical) = serde_json::to_string(&Value::Object(canonical_obj))
                     && !seen_targets.insert(canonical)
                 {
                     truncated |= !push_error(
@@ -570,6 +604,16 @@ pub fn validate_app_identity_value(value: &Value) -> Result<(), Vec<String>> {
                     truncated |= !push_error(
                         &mut errors,
                         format!("{prefix}vendor must be a supported enum value"),
+                    );
+                } else if vendor == Some("apple")
+                    && valid_custody_mode
+                    && custody_mode != Some("proxy_only")
+                {
+                    truncated |= !push_error(
+                        &mut errors,
+                        format!(
+                            "{prefix}vendor 'apple' requires top-level custodyMode 'proxy_only'"
+                        ),
                     );
                 }
 
@@ -859,5 +903,55 @@ mod tests {
         d["distributionTargets"][0]["platforms"] = json!(["ios"]);
         d["distributionTargets"][0]["directDistribution"] = json!(true);
         assert!(validate_app_identity_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_apple_with_short_lived_lease() {
+        let mut d = valid_doc();
+        d["distributionTargets"] = json!([
+            {
+                "vendor": "google_play",
+                "platforms": ["android"],
+                "appIdentifier": "com.example.companion",
+                "permissionTemplate": "android_app_release_full",
+                "credentialRef": "vault://apps/acme/companion/google-play-key"
+            },
+            {
+                "vendor": "apple",
+                "platforms": ["ios", "tvos"],
+                "appIdentifier": "com.example.companion",
+                "permissionTemplate": "apple_per_app_key_shared_org_cert",
+                "credentialRef": "vault://apps/acme/companion/apple-key",
+                "signingCertRefs": ["org:acme/apple-distribution"]
+            }
+        ]);
+        d["custodyMode"] = json!("short_lived_lease");
+        let errs = validate_app_identity_value(&d).expect_err("must reject apple non-proxy_only");
+        assert!(
+            errs.iter().any(|e| e.contains("proxy_only")),
+            "expected proxy_only error, got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_uppercase_repository_and_namespace() {
+        let mut d = valid_doc();
+        d["repository"] = json!("Acme/Suite");
+        d["secretNamespace"] = json!("app:Acme/Suite");
+        assert!(validate_app_identity_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_targets_with_reordered_platforms() {
+        let mut d = valid_doc();
+        let t1 = d["distributionTargets"][0].clone();
+        let mut t2 = t1.clone();
+        t2["platforms"] = json!(["macos", "ios"]);
+        d["distributionTargets"] = json!([t1, t2]);
+        let errs = validate_app_identity_value(&d).expect_err("must reject reordered duplicate");
+        assert!(
+            errs.iter().any(|e| e.contains("duplicates")),
+            "expected duplicate error, got {errs:?}"
+        );
     }
 }

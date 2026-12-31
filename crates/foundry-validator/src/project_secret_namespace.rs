@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::app_identity::{
-    check_keys, is_valid_identifier, is_valid_secret_namespace, is_valid_shared_org_ref,
-    looks_like_plaintext_secret,
+    check_keys, is_valid_canonical_repository_slug, is_valid_identifier, is_valid_secret_namespace,
+    is_valid_shared_org_ref, looks_like_plaintext_secret,
 };
 
 pub const PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION: &str =
@@ -93,11 +93,11 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
     }
 
     let repository = obj.get("repository").and_then(Value::as_str);
-    let valid_repo = repository.is_some_and(crate::is_valid_repository_slug);
+    let valid_repo = repository.is_some_and(is_valid_canonical_repository_slug);
     if !valid_repo {
         truncated |= !push_error(
             &mut errors,
-            "repository must be a valid 'owner/repo' slug without '..'".to_string(),
+            "repository must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'".to_string(),
         );
     }
 
@@ -122,8 +122,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
         _ => {
             truncated |= !push_error(
                 &mut errors,
-                "namespace must match ^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ without '..'"
-                    .to_string(),
+                "namespace must match ^app:[a-z0-9._-]+/[a-z0-9._-]+$ without '..'".to_string(),
             );
         }
     }
@@ -149,7 +148,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                 &mut errors,
             ) {
                 match ap.get("orchestratorProject").and_then(Value::as_str) {
-                    Some(proj) if crate::is_valid_repository_slug(proj) => {
+                    Some(proj) if is_valid_canonical_repository_slug(proj) => {
                         if looks_like_plaintext_secret(proj) {
                             truncated |= !push_error(
                                 &mut errors,
@@ -171,7 +170,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                     _ => {
                         truncated |= !push_error(
                             &mut errors,
-                            "allowedPrincipals.orchestratorProject must be a valid 'owner/repo' slug without '..'"
+                            "allowedPrincipals.orchestratorProject must match ^[a-z0-9._-]+/[a-z0-9._-]+$ without '..'"
                                 .to_string(),
                         );
                     }
@@ -187,7 +186,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
 
                 let depth = ap.get("maxDelegationDepth").and_then(as_strict_u64);
                 match depth {
-                    Some(d) if d <= 16 => {
+                    Some(d) if d <= 2 => {
                         if inherit == Some(false) && d != 0 {
                             truncated |= !push_error(
                                 &mut errors,
@@ -199,7 +198,7 @@ pub fn validate_project_secret_namespace_value(value: &Value) -> Result<(), Vec<
                     _ => {
                         truncated |= !push_error(
                             &mut errors,
-                            "allowedPrincipals.maxDelegationDepth must be an integer in 0..=16"
+                            "allowedPrincipals.maxDelegationDepth must be an integer in 0..=2"
                                 .to_string(),
                         );
                     }
@@ -355,7 +354,7 @@ mod tests {
     #[test]
     fn rejects_bounds_and_nested_unknown_fields() {
         let mut d = valid_doc();
-        d["allowedPrincipals"]["maxDelegationDepth"] = json!(17);
+        d["allowedPrincipals"]["maxDelegationDepth"] = json!(3);
         assert!(validate_project_secret_namespace_value(&d).is_err());
 
         let mut d = valid_doc();
@@ -364,6 +363,15 @@ mod tests {
 
         let mut d = valid_doc();
         d["grantGeneration"] = json!(MAX_SAFE_INT + 1);
+        assert!(validate_project_secret_namespace_value(&d).is_err());
+    }
+
+    #[test]
+    fn rejects_uppercase_repository_and_namespace() {
+        let mut d = valid_doc();
+        d["repository"] = json!("Acme/Suite");
+        d["namespace"] = json!("app:Acme/Suite");
+        d["allowedPrincipals"]["orchestratorProject"] = json!("Acme/Suite");
         assert!(validate_project_secret_namespace_value(&d).is_err());
     }
 }

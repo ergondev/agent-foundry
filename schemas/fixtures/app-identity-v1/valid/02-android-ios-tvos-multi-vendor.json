@@ -27,7 +27,7 @@
       ]
     }
   ],
-  "custodyMode": "short_lived_lease",
+  "custodyMode": "proxy_only",
   "status": "pending_bootstrap",
   "approvalRef": "apr_companion_bootstrap"
 }

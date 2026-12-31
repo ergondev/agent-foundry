@@ -6,7 +6,7 @@
   "allowedPrincipals": {
     "orchestratorProject": "acme/mobile-suite",
     "inheritToDelegatedWorkers": true,
-    "maxDelegationDepth": 17
+    "maxDelegationDepth": 3
   },
   "sharedReadOnlyRefs": [
     "org:acme/apple-distribution"

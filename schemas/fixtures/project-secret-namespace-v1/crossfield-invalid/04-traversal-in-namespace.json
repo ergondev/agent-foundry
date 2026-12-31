@@ -1,10 +1,10 @@
 {
   "schemaVersion": "agent-foundry.project-secret-namespace.v1",
   "namespace": "app:acme/../escape",
-  "repository": "acme/mobile-suite",
+  "repository": "acme/../escape",
   "accessPolicy": "bootstrap_once_standing_project_access",
   "allowedPrincipals": {
-    "orchestratorProject": "acme/mobile-suite",
+    "orchestratorProject": "acme/../escape",
     "inheritToDelegatedWorkers": true,
     "maxDelegationDepth": 2
   },

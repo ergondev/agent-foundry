@@ -20,8 +20,8 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `schemaVersion` | string | Yes | MUST equal `"agent-foundry.project-secret-namespace.v1"`. |
-| `namespace` | string | Yes | Matches `^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` and MUST equal `app:<repository>`. |
-| `repository` | string | Yes | Valid `<org>/<repo>` slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments). |
+| `namespace` | string | Yes | Matches `^app:[a-z0-9._-]+/[a-z0-9._-]+$` and MUST equal `app:<repository>`. |
+| `repository` | string | Yes | Canonical lowercase `<org>/<repo>` slug (`^[a-z0-9._-]+/[a-z0-9._-]+$`, no `..` segments). |
 | `accessPolicy` | string | Yes | Exact enum: `"bootstrap_once_standing_project_access"` or `"per_request_approval"`. |
 | `allowedPrincipals` | `AllowedPrincipalsV1` | Yes | Orchestrator project binding and delegation bounds. |
 | `sharedReadOnlyRefs` | string[] | No | Up to `32` unique shared read-only references matching `^org:[a-z0-9-]+/[a-z0-9._-]+$` (lowercase ASCII, no `..`, no trailing `/`, no query/fragment/userinfo/control/zero-width chars). |
@@ -34,9 +34,9 @@ All JSON objects MUST reject unknown fields (`additionalProperties: false`) and 
 
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
-| `orchestratorProject` | string | Yes | Valid `<org>/<repo>` repository slug (`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`, no `..` segments) and MUST strictly equal top-level `repository`. |
+| `orchestratorProject` | string | Yes | Canonical lowercase `<org>/<repo>` repository slug (`^[a-z0-9._-]+/[a-z0-9._-]+$`, no `..` segments) and MUST strictly equal top-level `repository`. |
 | `inheritToDelegatedWorkers` | boolean | Yes | Whether delegated workers launched by the orchestrator inherit access to this namespace. |
-| `maxDelegationDepth` | integer | Yes | Strict integer in `0..=16`. When `inheritToDelegatedWorkers` is `false`, `maxDelegationDepth` MUST equal `0`. |
+| `maxDelegationDepth` | integer | Yes | Strict integer in `0..=2`. When `inheritToDelegatedWorkers` is `false`, `maxDelegationDepth` MUST equal `0`. |
 
 ## 4. Access Policies
 

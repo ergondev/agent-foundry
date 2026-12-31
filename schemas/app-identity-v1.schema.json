@@ -21,13 +21,13 @@
       "type": "string",
       "minLength": 3,
       "maxLength": 200,
-      "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$"
+      "pattern": "^[a-z0-9._-]+/[a-z0-9._-]+$"
     },
     "SecretNamespace": {
       "type": "string",
       "minLength": 7,
       "maxLength": 204,
-      "pattern": "^app:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+      "pattern": "^app:[a-z0-9._-]+/[a-z0-9._-]+$"
     },
     "SharedCertRef": {
       "type": "string",
@@ -323,7 +323,38 @@
         "approvalRef": {
           "$ref": "#/$defs/ApprovalRef"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "distributionTargets": {
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "vendor": {
+                      "const": "apple"
+                    }
+                  },
+                  "required": [
+                    "vendor"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "distributionTargets"
+            ]
+          },
+          "then": {
+            "properties": {
+              "custodyMode": {
+                "const": "proxy_only"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
