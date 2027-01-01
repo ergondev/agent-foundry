@@ -146,7 +146,8 @@ Messages in `sending`, `queued`, or `failed` are unbound. They have no `boundRun
 
 Every thread MUST serialise `steer` attempts against `run_complete` transitions under a single-owner lock (or equivalent linearisable compare-and-swap on the active run record).
 
-- If `steer` acquires the lock while the run is active and inside a safe boundary, the server assigns `boundRunId` and the next monotonic `sequenceOrdinal`, then transitions the message to `steering`.
+- If `steer` acquires the lock while the run is active and inside a safe boundary AND no requeued or held steers remain in the FIFO queue barrier, the server assigns `boundRunId` and the next monotonic `sequenceOrdinal`, then transitions the message to `steering`.
+- **Requeued-steer ordering barrier:** While any unconsumed steer requeued from an earlier run (or any subsequent steer held behind it) remains `queued`, newly arriving steers MUST be appended to `queued` (and join the barrier) rather than overtaking older waiting steers. Once every barrier entry leaves the queue (via promotion, commit, or failure), direct `sending -> steering` resumes.
 - If `run_complete` commits first, the subsequent `steer` MUST observe the closed run, keep `boundRunId` and `sequenceOrdinal` as `null`, and place or keep the message in `queued` with a `queuePosition >= 1`.
 
 ### 5.3 Zero Transcript Jumps

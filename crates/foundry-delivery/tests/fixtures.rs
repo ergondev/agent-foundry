@@ -962,3 +962,151 @@ fn commit_message_with_step_and_terminal_run_guards() {
     // Queued message remains safely queued for r2.
     assert!(coord.has_pending_follow_up());
 }
+
+#[test]
+fn held_steer_behind_requeued_steer_cannot_be_overtaken_across_runs_or_promote() {
+    let ts = "2027-01-01T12:18:00Z";
+
+    // Case A: across r2 -> r3 via begin_run_with_next_follow_up.
+    let coord = ThreadDeliveryCoordinator::new("thr_barrier_across_runs");
+    coord.begin_run("r1").expect("begin r1");
+    coord.submit_local("s1", ts).expect("submit s1");
+    coord
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    coord.submit_local("s2", ts).expect("submit s2");
+    coord
+        .acknowledge("s2", "m2", Some("r1"), ts)
+        .expect("ack s2");
+    coord.complete_run("r1", ts).expect("complete r1");
+
+    coord
+        .begin_run_with_next_follow_up("r2", ts)
+        .expect("begin r2")
+        .expect("promote s1");
+    coord.submit_local("n1", ts).expect("submit n1");
+    let (n1_env, _) = coord
+        .acknowledge("n1", "m_n1", Some("r2"), ts)
+        .expect("ack n1");
+    assert_eq!(n1_env.delivery_state, DeliveryState::Queued);
+
+    coord
+        .mark_consumed_by_model_step("s1", "r2", "step_1", ts)
+        .expect("consume s1");
+    coord.complete_run("r2", ts).expect("complete r2");
+
+    // r3 promotes s2; n1 is still queued in the barrier so n2 MUST queue behind n1.
+    coord
+        .begin_run_with_next_follow_up("r3", ts)
+        .expect("begin r3")
+        .expect("promote s2");
+    coord.submit_local("n2", ts).expect("submit n2");
+    let (n2_env, _) = coord
+        .acknowledge("n2", "m_n2", Some("r3"), ts)
+        .expect("ack n2");
+    assert_eq!(n2_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(
+        coord
+            .transcript_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1", "s2"]
+    );
+    assert_eq!(
+        coord
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["n1", "n2"]
+    );
+
+    // Case B: within a single run when s2 is promoted via promote_queued_to_steering.
+    let coord_b = ThreadDeliveryCoordinator::new("thr_barrier_single_run");
+    coord_b.begin_run("r1").expect("begin r1");
+    coord_b.submit_local("s1", ts).expect("submit s1");
+    coord_b
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    coord_b.submit_local("s2", ts).expect("submit s2");
+    coord_b
+        .acknowledge("s2", "m2", Some("r1"), ts)
+        .expect("ack s2");
+    coord_b.complete_run("r1", ts).expect("complete r1");
+
+    coord_b
+        .begin_run_with_next_follow_up("r2", ts)
+        .expect("begin r2")
+        .expect("promote s1");
+    coord_b.submit_local("n1", ts).expect("submit n1");
+    coord_b
+        .acknowledge("n1", "m_n1", Some("r2"), ts)
+        .expect("ack n1");
+    coord_b
+        .promote_queued_to_steering("s2", "r2", ts)
+        .expect("promote s2");
+    coord_b.submit_local("n2", ts).expect("submit n2");
+    let (n2_b, _) = coord_b
+        .acknowledge("n2", "m_n2", Some("r2"), ts)
+        .expect("ack n2");
+    assert_eq!(n2_b.delivery_state, DeliveryState::Queued);
+    assert_eq!(
+        coord_b
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["n1", "n2"]
+    );
+}
+
+#[test]
+fn steer_barrier_clears_after_promote_fail_and_commit() {
+    let ts = "2027-01-01T12:19:00Z";
+
+    // Path 1: promote_queued_to_steering clears the barrier.
+    let c1 = ThreadDeliveryCoordinator::new("thr_clear_promote");
+    c1.begin_run("r1").expect("begin r1");
+    c1.submit_local("s1", ts).expect("submit");
+    c1.acknowledge("s1", "m1", Some("r1"), ts).expect("ack");
+    c1.complete_run("r1", ts).expect("complete r1");
+    c1.begin_run("r2").expect("begin r2");
+    c1.promote_queued_to_steering("s1", "r2", ts)
+        .expect("promote s1");
+    c1.submit_local("after", ts).expect("submit after");
+    let (env, _) = c1
+        .acknowledge("after", "m_after", Some("r2"), ts)
+        .expect("ack after");
+    assert_eq!(env.delivery_state, DeliveryState::Steering);
+
+    // Path 2: fail_message clears the barrier.
+    let c2 = ThreadDeliveryCoordinator::new("thr_clear_fail");
+    c2.begin_run("r1").expect("begin r1");
+    c2.submit_local("s1", ts).expect("submit");
+    c2.acknowledge("s1", "m1", Some("r1"), ts).expect("ack");
+    c2.complete_run("r1", ts).expect("complete r1");
+    c2.begin_run("r2").expect("begin r2");
+    c2.fail_message("s1", "dropped by user", ts)
+        .expect("fail s1");
+    c2.submit_local("after", ts).expect("submit after");
+    let (env, _) = c2
+        .acknowledge("after", "m_after", Some("r2"), ts)
+        .expect("ack after");
+    assert_eq!(env.delivery_state, DeliveryState::Steering);
+
+    // Path 3: commit_message_with_step clears the barrier.
+    let c3 = ThreadDeliveryCoordinator::new("thr_clear_commit");
+    c3.begin_run("r1").expect("begin r1");
+    c3.submit_local("s1", ts).expect("submit");
+    c3.acknowledge("s1", "m1", Some("r1"), ts).expect("ack");
+    c3.complete_run("r1", ts).expect("complete r1");
+    c3.begin_run("r2").expect("begin r2");
+    c3.commit_message_with_step("s1", None, "r2", "step_1", ts)
+        .expect("commit s1");
+    c3.submit_local("after", ts).expect("submit after");
+    let (env, _) = c3
+        .acknowledge("after", "m_after", Some("r2"), ts)
+        .expect("ack after");
+    assert_eq!(env.delivery_state, DeliveryState::Steering);
+}

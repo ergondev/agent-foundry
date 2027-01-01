@@ -705,10 +705,12 @@ struct CoordinatorState {
     /// should drop coordinators for archived threads or prune externally.
     messages: HashMap<String, MessageDeliveryEnvelopeV1>,
     queue: VecDeque<String>,
-    /// Client message IDs currently in `queue` that were requeued from an
-    /// earlier run's unconsumed `steering` state. While non-empty, newly
-    /// arriving messages queue behind them instead of overtaking them.
-    requeued_steers: HashSet<String>,
+    /// Client message IDs currently in `queue` forming the steer-ordering
+    /// barrier: steers requeued from an earlier run's unconsumed `steering`
+    /// state, plus any later steers held behind them while the steering window
+    /// was open. While non-empty, newly arriving steers queue behind them
+    /// instead of overtaking them until all barrier entries leave the queue.
+    steer_barrier: HashSet<String>,
 }
 
 impl CoordinatorState {
@@ -737,7 +739,7 @@ impl CoordinatorState {
     }
 
     fn remove_from_queue(&mut self, client_message_id: &str) {
-        self.requeued_steers.remove(client_message_id);
+        self.steer_barrier.remove(client_message_id);
         if let Some(pos) = self.queue.iter().position(|id| id == client_message_id) {
             self.queue.remove(pos);
             self.reindex_queue();
@@ -794,7 +796,7 @@ impl ThreadDeliveryCoordinator {
                 active_run: None,
                 messages: HashMap::new(),
                 queue: VecDeque::new(),
-                requeued_steers: HashSet::new(),
+                steer_barrier: HashSet::new(),
             }),
         }
     }
@@ -867,12 +869,12 @@ impl ThreadDeliveryCoordinator {
                 }
                 let ordinal = st.alloc_ordinal()?;
                 st.queue.pop_front();
-                st.requeued_steers.remove(&front_id);
+                st.steer_barrier.remove(&front_id);
                 st.reindex_queue();
                 Some((front_id, current, ordinal))
             } else {
                 st.queue.pop_front();
-                st.requeued_steers.remove(&front_id);
+                st.steer_barrier.remove(&front_id);
                 st.reindex_queue();
                 None
             }
@@ -1043,7 +1045,7 @@ impl ThreadDeliveryCoordinator {
             if !st.queue.iter().any(|id| id == cmsg_id) {
                 st.queue.push_front(cmsg_id.clone());
             }
-            st.requeued_steers.insert(cmsg_id.clone());
+            st.steer_barrier.insert(cmsg_id.clone());
         }
         for cmsg_id in &requeue_ids {
             if let Some(env) = st.messages.get_mut(cmsg_id) {
@@ -1203,10 +1205,13 @@ impl ThreadDeliveryCoordinator {
     /// Server acknowledgement under the single-owner steering-window lock.
     ///
     /// - If the target run (or active run) is active and inside its steering
-    ///   window, allocates the next monotonic `sequenceOrdinal` and transitions
-    ///   the message to `steering`.
+    ///   window AND no requeued or held steers remain in the FIFO queue
+    ///   barrier, allocates the next monotonic `sequenceOrdinal` and
+    ///   transitions the message to `steering`.
     /// - Otherwise, appends the message to the FIFO queue lane (`queued` with
-    ///   1-based `queuePosition`).
+    ///   1-based `queuePosition`). If a steer was held back solely because the
+    ///   barrier was non-empty while the steering window was open, it joins the
+    ///   barrier until drained so later steers cannot overtake it.
     /// - Idempotent: if the message is already `queued`, `steering`, or
     ///   `committed`, returns its current snapshot with `None`.
     pub fn acknowledge(
@@ -1253,7 +1258,7 @@ impl ThreadDeliveryCoordinator {
             DeliveryState::Sending => {}
         }
 
-        let updated = if st.requeued_steers.is_empty()
+        let updated = if st.steer_barrier.is_empty()
             && let Some(run_id) = st.can_steer_into(preferred_run_id)
         {
             let ordinal = st.alloc_ordinal()?;
@@ -1270,6 +1275,9 @@ impl ThreadDeliveryCoordinator {
                 consumed_by_model_step: None,
             }
         } else {
+            if !st.steer_barrier.is_empty() && st.can_steer_into(preferred_run_id).is_some() {
+                st.steer_barrier.insert(client_message_id.to_string());
+            }
             st.queue.push_back(client_message_id.to_string());
             let queue_pos = st.queue.len() as u64;
             MessageDeliveryEnvelopeV1 {
