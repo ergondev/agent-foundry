@@ -255,8 +255,16 @@ pub fn plan_shim_invocation_with_cwd(
             .map_err(ShimError::ScrubRejected)?
     {
         // Keep the gateway bearer token strictly in the projected 0400 Secret file
-        // and prevent `AGY_LLM_GATEWAY_API_KEY` from re-enabling gateway mode.
-        secret_env.remove("AGY_LLM_GATEWAY_API_KEY");
+        // and strip all gateway token env vars so they cannot leak via container env
+        // or re-enable gateway mode.
+        for key in [
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AIS_GATEWAY_TOKEN",
+            "AGENT_GATEWAY_TOKEN",
+            "FOUNDRY_GATEWAY_TOKEN",
+        ] {
+            secret_env.remove(key);
+        }
         plain_env.insert(
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
             "1".to_string(),
@@ -636,6 +644,10 @@ mod tests {
             "AGY_LLM_GATEWAY_API_KEY".to_string(),
             "gw-agy-secret-token-42".to_string(),
         );
+        env.insert(
+            "AIS_GATEWAY_TOKEN".to_string(),
+            "ais-secondary-token-99".to_string(),
+        );
 
         let args = vec![
             "acp".to_string(),
@@ -693,12 +705,18 @@ mod tests {
                 .iter()
                 .any(|e| { e["name"] == "AGY_ACP_FORCE_FILE_STORAGE" && e["value"] == "1" })
         );
-        // AGY_LLM_GATEWAY_API_KEY must be removed from container env once projected.
-        assert!(
-            !env_list
-                .iter()
-                .any(|e| e["name"] == "AGY_LLM_GATEWAY_API_KEY")
-        );
+        // Gateway bearer token env vars must be removed from container env once projected.
+        for key in [
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AIS_GATEWAY_TOKEN",
+            "AGENT_GATEWAY_TOKEN",
+            "FOUNDRY_GATEWAY_TOKEN",
+        ] {
+            assert!(
+                !env_list.iter().any(|e| e["name"] == key),
+                "{key} must not remain in container env"
+            );
+        }
 
         // initContainer pre-creates the state directory owned by the non-root user.
         assert_eq!(

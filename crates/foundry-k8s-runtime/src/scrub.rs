@@ -396,16 +396,25 @@ pub fn resolve_agy_oauth_token_projection(
         return Ok(None);
     }
 
-    let token = secret_env
-        .get("AGY_LLM_GATEWAY_API_KEY")
-        .or_else(|| secret_env.get("AIS_GATEWAY_TOKEN"))
-        .or_else(|| secret_env.get("AGENT_GATEWAY_TOKEN"))
-        .or_else(|| secret_env.get("FOUNDRY_GATEWAY_TOKEN"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let token = [
+        "AGY_LLM_GATEWAY_API_KEY",
+        "AIS_GATEWAY_TOKEN",
+        "AGENT_GATEWAY_TOKEN",
+        "FOUNDRY_GATEWAY_TOKEN",
+    ]
+    .iter()
+    .find_map(|key| {
+        secret_env
+            .get(*key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    });
 
     let Some(access_token) = token else {
-        return Ok(None);
+        return Err(
+            "agy Google login mode requires a non-empty gateway bearer token in AGY_LLM_GATEWAY_API_KEY, AIS_GATEWAY_TOKEN, AGENT_GATEWAY_TOKEN, or FOUNDRY_GATEWAY_TOKEN"
+                .to_string(),
+        );
     };
 
     let gemini_dir = extract_any_flag_value(
@@ -706,14 +715,29 @@ mod tests {
             "/run/agy-login/antigravity-acp/antigravity-oauth-token"
         );
 
-        // Fallback to AIS_GATEWAY_TOKEN when AGY_LLM_GATEWAY_API_KEY is absent
+        // Fallback to AIS_GATEWAY_TOKEN when AGY_LLM_GATEWAY_API_KEY is absent or blank
         let mut fallback_secret = BTreeMap::new();
+        fallback_secret.insert("AGY_LLM_GATEWAY_API_KEY".to_string(), "   ".to_string());
         fallback_secret.insert("AIS_GATEWAY_TOKEN".to_string(), "ais-tok-777".to_string());
         let (_, fb_body) =
             resolve_agy_oauth_token_projection("antigravity", &args, &caller, &fallback_secret)
                 .expect("valid fallback")
                 .expect("should project");
         assert!(fb_body.contains("ais-tok-777"));
+
+        // Fail closed when Google login mode is detected but no usable gateway token is present
+        let empty_secret = BTreeMap::new();
+        assert!(
+            resolve_agy_oauth_token_projection("agy", &args, &caller, &empty_secret).is_err(),
+            "missing token in Google login mode must fail closed"
+        );
+        let mut blank_only_secret = BTreeMap::new();
+        blank_only_secret.insert("AGY_LLM_GATEWAY_API_KEY".to_string(), "  \t ".to_string());
+        blank_only_secret.insert("AIS_GATEWAY_TOKEN".to_string(), "".to_string());
+        assert!(
+            resolve_agy_oauth_token_projection("agy", &args, &caller, &blank_only_secret).is_err(),
+            "blank-only tokens in Google login mode must fail closed"
+        );
 
         // Must NOT project for gemini CLI, claude, missing endpoint, Google endpoint, or gateway URL mode
         assert!(
