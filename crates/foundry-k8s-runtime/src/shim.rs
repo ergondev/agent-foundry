@@ -22,8 +22,8 @@ use crate::config::K8sRuntimeConfig;
 use crate::k8s_client::K8sTransport;
 use crate::pod_spec::{ExecInvocation, ProjectedSecretMount};
 use crate::scrub::{
-    AGY_OAUTH_TOKEN_SECRET_KEY, classify_provider_env, extract_secret_config_args,
-    resolve_agy_oauth_token_projection,
+    AGY_BLOCKED_GOOGLE_HOSTS, AGY_OAUTH_TOKEN_SECRET_KEY, classify_provider_env,
+    extract_secret_config_args, resolve_agy_oauth_token_projection,
 };
 
 /// Supported provider binaries that can be fronted by `foundry-t3-shim`.
@@ -245,18 +245,29 @@ pub fn plan_shim_invocation_with_cwd(
 
     let (scrubbed_args, secret_files) =
         extract_secret_config_args(args).map_err(ShimError::ScrubRejected)?;
-    let (plain_env, secret_env) = classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
+    let (mut plain_env, mut secret_env) =
+        classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
 
     let mut secret_file_mounts = Vec::new();
+    let mut blocked_hostnames = Vec::new();
     if let Some((mount_path, content)) =
-        resolve_agy_oauth_token_projection(&provider, &scrubbed_args, &secret_env)
+        resolve_agy_oauth_token_projection(&provider, &scrubbed_args, env, &secret_env)
             .map_err(ShimError::ScrubRejected)?
     {
+        // Keep the gateway bearer token strictly in the projected 0400 Secret file
+        // and prevent `AGY_LLM_GATEWAY_API_KEY` from re-enabling gateway mode.
+        secret_env.remove("AGY_LLM_GATEWAY_API_KEY");
+        plain_env.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        );
+        plain_env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
         secret_file_mounts.push(ProjectedSecretMount {
             secret_key: AGY_OAUTH_TOKEN_SECRET_KEY.to_string(),
             mount_path,
             content,
         });
+        blocked_hostnames.extend(AGY_BLOCKED_GOOGLE_HOSTS.iter().map(|h| (*h).to_string()));
     }
 
     // Derive deterministic or unique session identifiers from T3 Code env vars (`T3CODE_*` first).
@@ -403,6 +414,7 @@ pub fn plan_shim_invocation_with_cwd(
         secret_env,
         secret_files,
         secret_file_mounts,
+        blocked_hostnames,
         interactive_stdin: true,
     };
 
@@ -676,11 +688,35 @@ mod tests {
                 .iter()
                 .any(|e| { e["name"] == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && e["value"] == "1" })
         );
+        assert!(
+            env_list
+                .iter()
+                .any(|e| { e["name"] == "AGY_ACP_FORCE_FILE_STORAGE" && e["value"] == "1" })
+        );
+        // AGY_LLM_GATEWAY_API_KEY must be removed from container env once projected.
+        assert!(
+            !env_list
+                .iter()
+                .any(|e| e["name"] == "AGY_LLM_GATEWAY_API_KEY")
+        );
+
+        // initContainer pre-creates the state directory owned by the non-root user.
+        assert_eq!(
+            pod["spec"]["initContainers"][0]["name"],
+            serde_json::json!("foundry-prepare-dirs")
+        );
+        // Google API hosts are sinkholed to 127.0.0.1 via hostAliases.
+        let aliases = pod["spec"]["hostAliases"][0]["hostnames"]
+            .as_array()
+            .expect("hostAliases present");
+        assert!(aliases.iter().any(|h| h == "www.googleapis.com"));
+        assert!(aliases.iter().any(|h| h == "play.googleapis.com"));
 
         let secrets = mock.deleted_secrets();
         assert_eq!(secrets.len(), 1);
         let sec = mock.created_secret(&secrets[0]).expect("secret created");
         let sec_data = sec["stringData"].as_object().unwrap();
+        assert!(!sec_data.contains_key("AGY_LLM_GATEWAY_API_KEY"));
         let raw_token_json = sec_data
             .get(AGY_OAUTH_TOKEN_SECRET_KEY)
             .and_then(|v| v.as_str())

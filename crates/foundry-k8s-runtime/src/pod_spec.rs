@@ -79,6 +79,10 @@ pub struct ExecInvocation {
     /// Read-only single-file secret projections mounted via `subPath` at validated
     /// in-pod paths (mode `0400`, `readOnly: true`) from the per-session `Secret`.
     pub secret_file_mounts: Vec<ProjectedSecretMount>,
+    /// Optional DNS hostnames sinkholed to `127.0.0.1` via Kubernetes Pod `hostAliases`
+    /// (for example blocking direct Google API/userinfo/telemetry egress when a gateway
+    /// bearer token is projected into `agy`'s Google login file).
+    pub blocked_hostnames: Vec<String>,
     /// Whether the container requires interactive stdin (`stdin: true, stdinOnce: true`).
     pub interactive_stdin: bool,
 }
@@ -99,6 +103,7 @@ impl fmt::Debug for ExecInvocation {
             .field("secret_env_keys", &secret_keys)
             .field("secret_file_names", &file_keys)
             .field("secret_file_mounts", &mount_targets)
+            .field("blocked_hostnames", &self.blocked_hostnames)
             .field("interactive_stdin", &self.interactive_stdin)
             .finish()
     }
@@ -253,6 +258,7 @@ pub fn build_session_manifests(
         &effective_secret_env,
         &invocation.secret_files,
     )?;
+    validate_blocked_hostnames(&invocation.blocked_hostnames)?;
 
     let cpu_limit_m = spec
         .resources
@@ -439,9 +445,51 @@ pub fn build_session_manifests(
     }
 
     // Mount projected read-only single-file secret mounts via subPath (mode 0400) if present.
+    // For any target under `/run/<subdir>/...`, mount a memory-backed `emptyDir` at `/run/<subdir>`
+    // so `readOnlyRootFilesystem: true` still allows state files alongside the projected Secret.
+    // Also record every parent directory so a non-root `initContainer` creates them owned by
+    // `runAsUser:runAsGroup` (mode 0700) BEFORE kubelet mounts the `subPath` Secret file
+    // (otherwise kubelet creates missing parent directories as `root:root 0755`).
+    let mut init_prepare_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut init_volume_mounts = vec![
+        json!({ "name": "tmp", "mountPath": "/tmp" }),
+        json!({ "name": "agent-home", "mountPath": "/home/agent" }),
+    ];
     if let Some(ref sec_name) = secret_name
         && !invocation.secret_file_mounts.is_empty()
     {
+        let mut run_tmpfs_roots: BTreeSet<String> = BTreeSet::new();
+        for mount in &invocation.secret_file_mounts {
+            if let Some((parent, _)) = mount.mount_path.rsplit_once('/')
+                && !parent.is_empty()
+            {
+                init_prepare_dirs.insert(parent.to_string());
+            }
+            if let Some(rest) = mount.mount_path.strip_prefix("/run/")
+                && let Some((top_subdir, _)) = rest.split_once('/')
+                && !top_subdir.is_empty()
+            {
+                run_tmpfs_roots.insert(format!("/run/{top_subdir}"));
+            }
+        }
+
+        for (idx, run_root) in run_tmpfs_roots.iter().enumerate() {
+            let vol_name = format!("foundry-run-tmpfs-{idx}");
+            volumes.push(json!({
+                "name": vol_name,
+                "emptyDir": {
+                    "medium": "Memory",
+                    "sizeLimit": "64Mi"
+                }
+            }));
+            let mount_entry = json!({
+                "name": vol_name,
+                "mountPath": run_root
+            });
+            volume_mounts.push(mount_entry.clone());
+            init_volume_mounts.push(mount_entry);
+        }
+
         let items: Vec<Value> = invocation
             .secret_file_mounts
             .iter()
@@ -643,6 +691,61 @@ pub fn build_session_manifests(
         "volumes": volumes
     });
 
+    if !init_prepare_dirs.is_empty() {
+        let mut init_args = vec![
+            "-c".to_string(),
+            "mkdir -p -m 0700 -- \"$$@\"".to_string(),
+            "--".to_string(),
+        ];
+        for dir in &init_prepare_dirs {
+            init_args.push(escape_k8s_var_expansion(dir));
+        }
+        pod_spec["initContainers"] = json!([{
+            "name": "foundry-prepare-dirs",
+            "image": image,
+            "imagePullPolicy": cfg.image_pull_policy,
+            "command": ["/bin/sh"],
+            "args": init_args,
+            "volumeMounts": init_volume_mounts,
+            "resources": {
+                "requests": {
+                    "cpu": "25m",
+                    "memory": "32Mi",
+                    "ephemeral-storage": "16Mi"
+                },
+                "limits": {
+                    "cpu": "100m",
+                    "memory": "64Mi",
+                    "ephemeral-storage": "32Mi"
+                }
+            },
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": cfg.run_as_user,
+                "runAsGroup": cfg.run_as_group,
+                "allowPrivilegeEscalation": false,
+                "readOnlyRootFilesystem": true,
+                "capabilities": {
+                    "drop": ["ALL"]
+                },
+                "seccompProfile": {
+                    "type": "RuntimeDefault"
+                }
+            }
+        }]);
+    }
+    if !invocation.blocked_hostnames.is_empty() {
+        let unique_hosts: BTreeSet<&str> = invocation
+            .blocked_hostnames
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let hosts_vec: Vec<&str> = unique_hosts.into_iter().collect();
+        pod_spec["hostAliases"] = json!([{
+            "ip": "127.0.0.1",
+            "hostnames": hosts_vec
+        }]);
+    }
     if let Some(ref sa) = cfg.agent_service_account {
         pod_spec["serviceAccountName"] = json!(sa);
     }
@@ -739,6 +842,9 @@ fn validate_projected_secret_mounts(
         }
 
         let path = mount.mount_path.as_str();
+        let secret_dir_prefix = format!("{SECRET_FILES_MOUNT_DIR}/");
+        let under_secret_dir =
+            path == SECRET_FILES_MOUNT_DIR || path.starts_with(&secret_dir_prefix);
         let under_allowed_root = path.starts_with(&home_prefix)
             || path.starts_with("/tmp/")
             || path.starts_with("/run/");
@@ -749,9 +855,11 @@ fn validate_projected_secret_mounts(
                 .split('/')
                 .skip(1)
                 .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-        if !under_allowed_root || !clean_segments {
+        // For `/run/...`, require at least `/run/<subdir>/<file>` so we never mount over `/run`.
+        let valid_run_depth = !path.starts_with("/run/") || path.split('/').count() >= 4;
+        if under_secret_dir || !under_allowed_root || !clean_segments || !valid_run_depth {
             violations.push(format!(
-                "secret_file_mounts[{idx}].mount_path `{path}` must be a clean file path under {DEFAULT_AGENT_HOME}/, /tmp/, or /run/"
+                "secret_file_mounts[{idx}].mount_path `{path}` must be a clean file path under {DEFAULT_AGENT_HOME}/, /tmp/, or /run/<subdir>/ (and never under {SECRET_FILES_MOUNT_DIR})"
             ));
         } else if !seen_paths.insert(path) {
             violations.push(format!(
@@ -760,6 +868,32 @@ fn validate_projected_secret_mounts(
         }
     }
 
+    if !violations.is_empty() {
+        return Err(SessionError::Invalid(ValidationError { violations }));
+    }
+    Ok(())
+}
+
+fn validate_blocked_hostnames(hostnames: &[String]) -> Result<(), SessionError> {
+    let mut violations = Vec::new();
+    for (idx, host) in hostnames.iter().enumerate() {
+        let valid = !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !valid {
+            violations.push(format!(
+                "blocked_hostnames[{idx}] `{host}` must be a valid DNS hostname"
+            ));
+        }
+    }
     if !violations.is_empty() {
         return Err(SessionError::Invalid(ValidationError { violations }));
     }
@@ -946,6 +1080,7 @@ mod tests {
             secret_env,
             secret_files,
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: true,
         };
 
@@ -1021,6 +1156,7 @@ mod tests {
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: true,
         };
         assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
@@ -1039,6 +1175,7 @@ mod tests {
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
@@ -1057,6 +1194,7 @@ mod tests {
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: false,
         };
 
@@ -1100,6 +1238,7 @@ mod tests {
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             secret_file_mounts: vec![good_mount],
+            blocked_hostnames: vec!["www.googleapis.com".to_string()],
             interactive_stdin: true,
         };
         let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid projected mount");
@@ -1116,17 +1255,61 @@ mod tests {
             .find(|v| v["name"] == "foundry-projected-secrets")
             .expect("projected secret volume");
         assert_eq!(vol["secret"]["defaultMode"], json!(256));
+        // initContainer pre-creates parent dir owned by non-root user
+        let init_c = &manifests.pod["spec"]["initContainers"][0];
+        assert_eq!(init_c["name"], json!("foundry-prepare-dirs"));
+        assert_eq!(init_c["securityContext"]["runAsNonRoot"], json!(true));
+        assert!(
+            init_c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == &json!(format!("{DEFAULT_AGENT_HOME}/.gemini/antigravity-cli")))
+        );
+        // hostAliases sinkholes blocked hostnames to 127.0.0.1
+        assert_eq!(
+            manifests.pod["spec"]["hostAliases"],
+            json!([{ "ip": "127.0.0.1", "hostnames": ["www.googleapis.com"] }])
+        );
 
-        // Rejects disallowed mount root (e.g., /etc/shadow)
-        let bad_inv = ExecInvocation {
+        // /run/<subdir> projected mounts get a memory-backed emptyDir on both initContainer and agent
+        let run_inv = ExecInvocation {
             secret_file_mounts: vec![ProjectedSecretMount {
                 secret_key: "antigravity-oauth-token".to_string(),
-                mount_path: "/etc/antigravity-oauth-token".to_string(),
+                mount_path: "/run/agy-login/antigravity-cli/antigravity-oauth-token".to_string(),
                 content: "secret".to_string(),
             }],
             ..inv.clone()
         };
-        assert!(build_session_manifests(&spec, &cfg, &bad_inv).is_err());
+        let run_manifests = build_session_manifests(&spec, &cfg, &run_inv).expect("valid /run");
+        assert!(
+            run_manifests.pod["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "foundry-run-tmpfs-0"
+                    && v["emptyDir"]["medium"] == json!("Memory"))
+        );
+
+        // Rejects disallowed mount root (e.g., /etc/shadow) and /run/foundry-secrets
+        for bad_path in [
+            "/etc/antigravity-oauth-token",
+            "/run/foundry-secrets/antigravity-oauth-token",
+            "/run/antigravity-oauth-token",
+        ] {
+            let bad_inv = ExecInvocation {
+                secret_file_mounts: vec![ProjectedSecretMount {
+                    secret_key: "antigravity-oauth-token".to_string(),
+                    mount_path: bad_path.to_string(),
+                    content: "secret".to_string(),
+                }],
+                ..inv.clone()
+            };
+            assert!(
+                build_session_manifests(&spec, &cfg, &bad_inv).is_err(),
+                "expected error for {bad_path}"
+            );
+        }
 
         // Rejects Secret key collision with secret_env
         let mut colliding_env = BTreeMap::new();

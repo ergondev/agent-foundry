@@ -631,6 +631,7 @@ impl<T: K8sTransport + 'static> RuntimeBackend for KubernetesPodBackend<T> {
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: false,
         };
         block_on_future(self.launch_async(spec, &invocation))
@@ -784,6 +785,7 @@ mod tests {
             secret_env,
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: true,
         };
 
@@ -824,6 +826,7 @@ mod tests {
             secret_env,
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
             interactive_stdin: true,
         };
 
