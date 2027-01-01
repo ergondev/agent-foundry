@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-cf-2",
+  "eventKind": "vendor.extension.malformed",
+  "sessionId": "sess-001",
+  "turnId": "turn-001",
+  "occurredAt": "2027-01-01T10:00:00Z",
+  "harnessName": "codex",
+  "payload": "{}",
+  "payloadTruncated": false,
+  "failure": null,
+  "telemetry": {
+    "vendorPrefix": "_vendor_acme",
+    "frameType": "_vendor_acme_bad",
+    "reason": "malformed frame missing validationError",
+    "validationError": null,
+    "harnessName": "codex",
+    "sessionId": "sess-001",
+    "byteSize": 2
+  }
+}

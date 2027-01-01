@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "runtime",
+  "stage": "mid_stream",
+  "category": "sqlite_busy",
+  "turnAccepted": true,
+  "retryable": true,
+  "exitCode": null,
+  "signal": null,
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "   ",
+  "boundedStderr": null
+}

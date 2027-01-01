@@ -8,6 +8,8 @@ members = [
     "crates/foundry-validator",
     "crates/foundry-mcp",
     "crates/foundry-k8s-runtime",
+    "crates/foundry-acp-normaliser",
+    "crates/foundry-interaction-router",
 ]
 
 [workspace.package]
@@ -23,6 +25,8 @@ foundry-encrypted-sync = { path = "crates/foundry-encrypted-sync" }
 foundry-session = { path = "crates/foundry-session" }
 foundry-stop-hook = { path = "crates/foundry-stop-hook" }
 foundry-validator = { path = "crates/foundry-validator" }
+foundry-acp-normaliser = { path = "crates/foundry-acp-normaliser" }
+foundry-interaction-router = { path = "crates/foundry-interaction-router" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

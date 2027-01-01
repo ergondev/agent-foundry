@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-004",
+  "kind": "question",
+  "routing": {
+    "defaultSink": "issue-tracker",
+    "failClosed": true,
+    "routes": []
+  },
+  "delivery": {
+    "askerThread": "thread-worker-1",
+    "ownerThread": "thread-orch-1",
+    "environment": "cluster-east",
+    "revision": 1,
+    "expiry": "2027-01-01T14:00:00Z",
+    "attempts": 1,
+    "transportAcceptedAt": "2027-01-01T10:05:00Z",
+    "handledAt": "2027-01-01T10:02:00Z",
+    "targetState": "active",
+    "settledAskerPolicy": "resume_asker"
+  }
+}

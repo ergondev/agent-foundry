@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/failure-envelope-v1.schema.json",
+  "title": "Agent Foundry Failure Envelope (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for FailureEnvelopeV1 (agent-foundry.failure-envelope.v1). Consumers MUST also run the semantic validator for duplicate-key rejection, strict integer typing, RFC 3339 calendar validation, and cross-field invariants.",
+  "$ref": "#/$defs/FailureEnvelopeV1",
+  "$defs": {
+    "FailureOrigin": {
+      "type": "string",
+      "enum": [
+        "host",
+        "runtime",
+        "launcher",
+        "transport",
+        "protocol",
+        "provider",
+        "agent",
+        "tool"
+      ]
+    },
+    "FailureStage": {
+      "type": "string",
+      "enum": [
+        "pre_start",
+        "session_resume",
+        "prompt_dispatch",
+        "mid_stream",
+        "post_output",
+        "cleanup"
+      ]
+    },
+    "FailureCategory": {
+      "type": "string",
+      "enum": [
+        "launch_failure",
+        "sqlite_busy",
+        "oom_kill",
+        "rate_limit",
+        "quota_exhausted",
+        "protocol_error",
+        "unknown_start_outcome",
+        "process_exit",
+        "tool_error"
+      ]
+    },
+    "FailureEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "origin",
+        "stage",
+        "category",
+        "turnAccepted",
+        "retryable",
+        "exitCode",
+        "signal",
+        "httpStatus",
+        "resetAt",
+        "reason",
+        "boundedStderr"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.failure-envelope.v1"
+        },
+        "origin": {
+          "$ref": "#/$defs/FailureOrigin"
+        },
+        "stage": {
+          "$ref": "#/$defs/FailureStage"
+        },
+        "category": {
+          "$ref": "#/$defs/FailureCategory"
+        },
+        "turnAccepted": {
+          "type": "boolean"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "signal": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "httpStatus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 599
+        },
+        "resetAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "pattern": "\\S"
+        },
+        "boundedStderr": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 65536
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "launch_failure"
+              },
+              "stage": {
+                "const": "pre_start"
+              },
+              "exitCode": {
+                "const": 64
+              }
+            },
+            "required": [
+              "category",
+              "stage",
+              "exitCode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "origin": {
+                "const": "launcher"
+              },
+              "turnAccepted": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "unknown_start_outcome"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "retryable": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

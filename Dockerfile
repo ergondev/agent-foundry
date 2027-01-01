@@ -8,15 +8,17 @@ WORKDIR /app
 # Copy only workspace and crate manifests first so dependency compilation is
 # cached in a BuildKit image layer exported by type=gha across CI runs.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/foundry-acp-normaliser/Cargo.toml crates/foundry-acp-normaliser/Cargo.toml
 COPY crates/foundry-delivery/Cargo.toml crates/foundry-delivery/Cargo.toml
 COPY crates/foundry-encrypted-sync/Cargo.toml crates/foundry-encrypted-sync/Cargo.toml
+COPY crates/foundry-interaction-router/Cargo.toml crates/foundry-interaction-router/Cargo.toml
 COPY crates/foundry-k8s-runtime/Cargo.toml crates/foundry-k8s-runtime/Cargo.toml
 COPY crates/foundry-mcp/Cargo.toml crates/foundry-mcp/Cargo.toml
 COPY crates/foundry-session/Cargo.toml crates/foundry-session/Cargo.toml
 COPY crates/foundry-stop-hook/Cargo.toml crates/foundry-stop-hook/Cargo.toml
 COPY crates/foundry-validator/Cargo.toml crates/foundry-validator/Cargo.toml
 
-RUN for crate in foundry-delivery foundry-encrypted-sync foundry-k8s-runtime foundry-mcp foundry-session foundry-stop-hook foundry-validator; do \
+RUN for crate in foundry-acp-normaliser foundry-delivery foundry-encrypted-sync foundry-interaction-router foundry-k8s-runtime foundry-mcp foundry-session foundry-stop-hook foundry-validator; do \
       mkdir -p "crates/${crate}/src"; \
       echo 'pub fn _stub() {}' > "crates/${crate}/src/lib.rs"; \
     done && \

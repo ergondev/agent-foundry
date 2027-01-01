@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-bad-4",
+  "kind": "question",
+  "routing": {
+    "defaultSink": "local-ui",
+    "failClosed": true,
+    "routes": []
+  },
+  "delivery": {
+    "askerThread": "thread-1",
+    "ownerThread": null,
+    "environment": "env-1",
+    "revision": 1,
+    "expiry": null,
+    "attempts": 0,
+    "transportAcceptedAt": null,
+    "handledAt": null,
+    "targetState": "active",
+    "settledAskerPolicy": "resume_asker"
+  },
+  "extra": "not-allowed"
+}

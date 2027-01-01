@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "provider",
+  "stage": "mid_stream",
+  "category": "rate_limit",
+  "turnAccepted": true,
+  "retryable": true,
+  "exitCode": null,
+  "signal": null,
+  "httpStatus": 429,
+  "resetAt": "2027-01-01T12:00:00Z",
+  "reason": "upstream provider throttled request with HTTP 429",
+  "boundedStderr": null
+}

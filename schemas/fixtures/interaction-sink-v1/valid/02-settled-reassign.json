@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-002",
+  "kind": "sign_off",
+  "routing": {
+    "defaultSink": "local-ui",
+    "failClosed": true,
+    "routes": []
+  },
+  "delivery": {
+    "askerThread": "thread-worker-2",
+    "ownerThread": "thread-orch-1",
+    "environment": "cluster-west",
+    "revision": 2,
+    "expiry": null,
+    "attempts": 1,
+    "transportAcceptedAt": "2027-01-01T10:10:00Z",
+    "handledAt": null,
+    "targetState": "settled",
+    "settledAskerPolicy": "reassign_to_owner"
+  }
+}

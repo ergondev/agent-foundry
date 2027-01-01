@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-002",
+  "eventKind": "turn.failure",
+  "sessionId": "sess-001",
+  "turnId": "turn-002",
+  "occurredAt": "2027-01-01T10:05:00Z",
+  "harnessName": "antigravity",
+  "payload": null,
+  "payloadTruncated": false,
+  "failure": {
+    "schemaVersion": "agent-foundry.failure-envelope.v1",
+    "origin": "provider",
+    "stage": "mid_stream",
+    "category": "rate_limit",
+    "turnAccepted": true,
+    "retryable": true,
+    "exitCode": null,
+    "signal": null,
+    "httpStatus": 429,
+    "resetAt": "2027-01-01T10:06:00Z",
+    "reason": "HTTP 429 rate limited",
+    "boundedStderr": null
+  },
+  "telemetry": null
+}

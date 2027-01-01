@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "launcher",
+  "stage": "pre_start",
+  "category": "launch_failure",
+  "turnAccepted": true,
+  "retryable": false,
+  "exitCode": 64,
+  "signal": null,
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "exit 64 must have turnAccepted=false",
+  "boundedStderr": null
+}

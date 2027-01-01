@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-003",
+  "kind": "adr_review",
+  "routing": {
+    "defaultSink": "issue-tracker",
+    "failClosed": false,
+    "routes": [
+      {
+        "kind": "adr_review",
+        "sink": "issue-tracker"
+      }
+    ]
+  },
+  "delivery": {
+    "askerThread": "thread-orch-2",
+    "ownerThread": null,
+    "environment": "local-dev",
+    "revision": 1,
+    "expiry": null,
+    "attempts": 0,
+    "transportAcceptedAt": null,
+    "handledAt": null,
+    "targetState": "unknown_env",
+    "settledAskerPolicy": "resume_asker"
+  }
+}

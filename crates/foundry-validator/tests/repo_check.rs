@@ -32,6 +32,14 @@ fn check_repo_passes_on_workspace_root() {
     assert!(summary.invalid_app_identities >= 10);
     assert!(summary.valid_project_secret_namespaces >= 3);
     assert!(summary.invalid_project_secret_namespaces >= 8);
+    assert!(summary.valid_failure_envelopes >= 4);
+    assert!(summary.invalid_failure_envelopes >= 8);
+    assert!(summary.valid_acp_normalised_events >= 4);
+    assert!(summary.invalid_acp_normalised_events >= 7);
+    assert!(summary.valid_interaction_sinks >= 3);
+    assert!(summary.invalid_interaction_sinks >= 7);
+    assert!(summary.valid_vendor_extension_displays >= 3);
+    assert!(summary.invalid_vendor_extension_displays >= 6);
     assert!(summary.compatibility_ok);
 }
 
@@ -113,6 +121,30 @@ fn compatibility_accepts_sibling_repo_manifest() {
                 "schemaVersion": "agent-foundry.project-secret-namespace.v1",
                 "version": "1.0.0",
                 "schemaPath": "schemas/project-secret-namespace-v1.schema.json",
+                "specPath": null
+            },
+            "failure-envelope-v1": {
+                "schemaVersion": "agent-foundry.failure-envelope.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/failure-envelope-v1.schema.json",
+                "specPath": null
+            },
+            "acp-normalised-event-v1": {
+                "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/acp-normalised-event-v1.schema.json",
+                "specPath": null
+            },
+            "interaction-sink-v1": {
+                "schemaVersion": "agent-foundry.interaction-sink.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/interaction-sink-v1.schema.json",
+                "specPath": null
+            },
+            "vendor-extension-display-v1": {
+                "schemaVersion": "agent-foundry.vendor-extension-display.v1",
+                "version": "1.0.0",
+                "schemaPath": "schemas/vendor-extension-display-v1.schema.json",
                 "specPath": null
             },
             "compatibility-v1": {

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "protocol",
+  "stage": "prompt_dispatch",
+  "category": "unknown_start_outcome",
+  "turnAccepted": false,
+  "retryable": true,
+  "exitCode": null,
+  "signal": null,
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "unknown_start_outcome must never be retryable",
+  "boundedStderr": null
+}

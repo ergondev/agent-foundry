@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-bad-3",
+  "eventKind": "turn.progress",
+  "sessionId": "sess-001",
+  "turnId": "turn-001",
+  "occurredAt": "not-a-timestamp",
+  "harnessName": "codex",
+  "payload": "working",
+  "payloadTruncated": false,
+  "failure": null,
+  "telemetry": null
+}

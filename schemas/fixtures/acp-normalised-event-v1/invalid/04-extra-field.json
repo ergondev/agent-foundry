@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-bad-4",
+  "eventKind": "session.keepalive",
+  "sessionId": "sess-001",
+  "turnId": null,
+  "occurredAt": "2027-01-01T10:00:00Z",
+  "harnessName": "generic",
+  "payload": null,
+  "payloadTruncated": false,
+  "failure": null,
+  "telemetry": null,
+  "unexpected": 123
+}

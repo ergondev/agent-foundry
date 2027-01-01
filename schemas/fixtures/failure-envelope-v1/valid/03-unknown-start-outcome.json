@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "protocol",
+  "stage": "prompt_dispatch",
+  "category": "unknown_start_outcome",
+  "turnAccepted": false,
+  "retryable": false,
+  "exitCode": null,
+  "signal": null,
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "transport closed after prompt dispatch (-32054); start outcome unknown",
+  "boundedStderr": null
+}

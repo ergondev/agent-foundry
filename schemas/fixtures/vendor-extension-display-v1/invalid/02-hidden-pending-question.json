@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "agent-foundry.vendor-extension-display.v1",
+  "vendorExtensionDisplayMode": "hidden",
+  "visibilityRules": {
+    "pending_question": "hidden",
+    "terminal_failure": "always_visible",
+    "vendor_extensions_in_progress": "hidden",
+    "vendor_extensions_after_done": "hidden"
+  }
+}

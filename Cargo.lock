@@ -456,6 +456,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "foundry-acp-normaliser"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "foundry-delivery"
 version = "0.5.0"
 dependencies = [
@@ -474,6 +483,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "foundry-interaction-router"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -531,8 +549,10 @@ dependencies = [
 name = "foundry-validator"
 version = "0.5.0"
 dependencies = [
+ "foundry-acp-normaliser",
  "foundry-delivery",
  "foundry-encrypted-sync",
+ "foundry-interaction-router",
  "foundry-session",
  "foundry-stop-hook",
  "semver",
