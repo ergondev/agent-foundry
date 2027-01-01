@@ -193,6 +193,75 @@ fn scan_token_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
+fn scan_quoted_value_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == quote {
+            j += 1;
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+fn scan_header_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len()
+        && !matches!(bytes[end], b'\r' | b'\n' | b'}' | b']')
+        && !is_escaped_delimiter_at(bytes, end)
+    {
+        end += 1;
+    }
+    // Trim trailing horizontal whitespace before a newline or brace.
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    end
+}
+
+fn scan_auth_param_pairs_end(bytes: &[u8], mut end: usize) -> usize {
+    // Consume additional comma-separated `param=value` / `param="value"` pairs
+    // (e.g. `Digest username="u", response="X"` or `OAuth oauth_token="X", nonce="n"`).
+    loop {
+        let mut p = end;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b',') {
+            break;
+        }
+        p += 1;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        let k_start = p;
+        while p < bytes.len()
+            && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'-'))
+        {
+            p += 1;
+        }
+        if p == k_start || bytes.get(p) != Some(&b'=') {
+            break;
+        }
+        p += 1;
+        if p >= bytes.len() {
+            break;
+        }
+        end = if matches!(bytes[p], b'"' | b'\'') {
+            scan_quoted_value_end(bytes, p)
+        } else {
+            scan_token_end(bytes, p)
+        };
+    }
+    end
+}
+
 fn is_sensitive_key(raw_key: &[u8]) -> bool {
     let mut norm = [0u8; 128];
     let mut len = 0usize;
@@ -467,24 +536,12 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         }
         j
     } else if matches!(bytes[val_start], b'"' | b'\'') {
-        let quote = bytes[val_start];
-        let mut j = val_start + 1;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                j += 2;
-                continue;
-            }
-            if bytes[j] == quote {
-                j += 1;
-                break;
-            }
-            j += 1;
-        }
-        j
+        scan_quoted_value_end(bytes, val_start)
     } else {
         // Consume optional auth scheme (`Bearer`, `Basic`, `Token`, `ApiKey`,
-        // `Digest`, `AWS4-HMAC-SHA256`, or any `<scheme> <credential>` pair for
-        // `Authorization`) + whitespace + credential token.
+        // `OAuth`, `Digest`, `AWS4-HMAC-SHA256`, or any `<scheme> <credential>`
+        // pair for `Authorization`) + whitespace + credential (quoted,
+        // unquoted, or comma-separated `param="value"` pairs).
         let mut j = val_start;
         let mut matched_scheme = false;
         for scheme in [
@@ -495,6 +552,7 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
             &b"apikey"[..],
             &b"api-key"[..],
             &b"api_key"[..],
+            &b"oauth"[..],
             &b"digest"[..],
         ] {
             if starts_with_ignore_ascii_case(&bytes[j..], scheme)
@@ -520,24 +578,53 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
+                matched_scheme = true;
             }
         }
         if starts_with_ignore_ascii_case(&bytes[val_start..], b"aws4-hmac-sha256") {
-            let mut end = j;
-            while end < bytes.len()
-                && !matches!(bytes[end], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
-                && !is_escaped_delimiter_at(bytes, end)
-            {
-                end += 1;
-            }
-            end
-        } else {
-            let tok_end = scan_token_end(bytes, j);
-            if tok_end == j && j > val_start {
-                scan_token_end(bytes, val_start)
+            scan_header_value_end(bytes, j)
+        } else if matched_scheme && j < bytes.len() {
+            let mut end = if matches!(bytes[j], b'"' | b'\'') {
+                scan_quoted_value_end(bytes, j)
+            } else if bytes.get(j..j + 2) == Some(b"\\\"") || bytes.get(j..j + 2) == Some(b"\\'") {
+                let esc_quote = &bytes[j..j + 2];
+                let raw_quote = esc_quote[1];
+                let mut q = j + 2;
+                while q < bytes.len() {
+                    if bytes.get(q..q + 2) == Some(esc_quote) {
+                        q += 2;
+                        break;
+                    }
+                    if bytes[q] == raw_quote {
+                        break;
+                    }
+                    q += 1;
+                }
+                q
             } else {
-                tok_end
+                let mut p = j;
+                while p < bytes.len()
+                    && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'-'))
+                {
+                    p += 1;
+                }
+                if p > j && bytes.get(p) == Some(&b'=') {
+                    p += 1;
+                    if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+                        scan_quoted_value_end(bytes, p)
+                    } else {
+                        scan_token_end(bytes, p)
+                    }
+                } else {
+                    scan_token_end(bytes, j)
+                }
+            };
+            if end == j {
+                end = scan_token_end(bytes, val_start);
             }
+            scan_auth_param_pairs_end(bytes, end)
+        } else {
+            scan_token_end(bytes, val_start)
         }
     };
     if val_end <= val_start {
@@ -711,6 +798,100 @@ fn try_match_token_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+struct DupDetectValue<'a> {
+    dup: &'a mut bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for DupDetectValue<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DupDetectValue<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut arr = Vec::new();
+        while let Some(elem) = seq.next_element_seed(DupDetectValue { dup: self.dup })? {
+            arr.push(elem);
+        }
+        Ok(serde_json::Value::Array(arr))
+    }
+
+    fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut map = serde_json::Map::new();
+        while let Some(key) = map_access.next_key::<String>()? {
+            let val = map_access.next_value_seed(DupDetectValue { dup: self.dup })?;
+            if map.contains_key(&key) {
+                *self.dup = true;
+            }
+            map.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(map))
+    }
+}
+
+fn parse_json_detect_dups(input: &str) -> Option<(serde_json::Value, bool)> {
+    use serde::de::DeserializeSeed;
+    let mut dup = false;
+    let mut de = serde_json::Deserializer::from_str(input);
+    let val = (DupDetectValue { dup: &mut dup })
+        .deserialize(&mut de)
+        .ok()?;
+    de.end().ok()?;
+    Some((val, dup))
+}
+
 const MAX_JSON_REDACT_DEPTH: usize = 32;
 
 fn redact_json_value(val: &mut serde_json::Value, depth: usize) -> bool {
@@ -766,14 +947,16 @@ fn redact_json_value(val: &mut serde_json::Value, depth: usize) -> bool {
         serde_json::Value::String(s) => {
             let trimmed = s.trim_start();
             if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(mut nested) = serde_json::from_str::<serde_json::Value>(s)
+                && let Some((mut nested, nested_has_dups)) = parse_json_detect_dups(s)
             {
                 let nested_changed = redact_json_value(&mut nested, depth + 1);
-                if nested_changed && let Ok(serialised) = serde_json::to_string(&nested) {
+                if (nested_changed || nested_has_dups)
+                    && let Ok(serialised) = serde_json::to_string(&nested)
+                {
                     *s = serialised;
                     return true;
                 }
-                return nested_changed;
+                return nested_changed || nested_has_dups;
             }
             let redacted = redact_text_secrets(s);
             if redacted != *s {
@@ -793,16 +976,18 @@ fn redact_json_value(val: &mut serde_json::Value, depth: usize) -> bool {
 ///
 /// When `input` parses as valid JSON, walks the JSON tree recursively to redact
 /// sensitive keys, object keys, nested JSON strings, and decoded string values.
-/// Clean JSON inputs with no secrets are returned verbatim to preserve
-/// whitespace, key order, and large-integer precision. Falls back to a single
-/// O(n) text scanner for non-JSON or truncated inputs.
+/// Clean JSON inputs with no secrets AND no duplicate keys at any depth are
+/// returned verbatim to preserve whitespace, key order, and large-integer
+/// precision. If any duplicate key is present, the re-serialised deduplicated
+/// tree is returned so an earlier duplicate key's secret can never leak. Falls
+/// back to a single O(n) text scanner for non-JSON or truncated inputs.
 pub fn redact_secrets(input: &str) -> String {
     let trimmed = input.trim_start();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(input)
+        && let Some((mut val, has_dups)) = parse_json_detect_dups(input)
     {
         let changed = redact_json_value(&mut val, 0);
-        if !changed {
+        if !changed && !has_dups {
             return input.to_string();
         }
         if let Ok(serialised) = serde_json::to_string(&val) {

@@ -1726,3 +1726,196 @@ fn case_28_r3_non_blocking_findings_1_to_4_regressions() {
     let long_input = format!("{long_key}=LONG_KEY_SECRET_4");
     assert!(!redact_secrets(&long_input).contains("LONG_KEY_SECRET_4"));
 }
+
+#[test]
+fn r4_blocking_1_xai_reset_at_validates_rfc3339_and_never_leaks() {
+    let mut norm = make_normaliser("grok");
+
+    for (raw, forbidden) in [
+        (
+            r#"{"stopReason":"rate_limit","agentResult":"Resets at sk-ant-api03-SECRET_VALUE_1 now"}"#,
+            "sk-ant-api03-SECRET_VALUE_1",
+        ),
+        (
+            r#"{"stopReason":"rate_limit","agentResult":"Resets at password=SECRET_VALUE_2 now"}"#,
+            "SECRET_VALUE_2",
+        ),
+        (
+            r#"{"stopReason":"rate_limit","agentResult":"Resets at https://user:SECRET_VALUE_3@host.example/x now"}"#,
+            "SECRET_VALUE_3",
+        ),
+        (
+            r#"{"stopReason":"rate_limit","agentResult":"Resets at 12:00 PM UTC"}"#,
+            "resetAt",
+        ),
+    ] {
+        let frame = RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            turn_id: Some("t-r4-b1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:00Z".to_string(),
+            raw_payload: raw.to_string(),
+        };
+        let ev = norm.ingest_vendor_frame(&frame, 1);
+        assert_eq!(ev.event_kind, AcpEventKind::TurnLimit);
+        let payload = ev.payload.as_deref().unwrap_or("");
+        assert!(
+            !payload.contains(forbidden),
+            "must not contain {forbidden} in payload: {payload}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert!(
+            parsed.get("resetAt").is_none(),
+            "non-RFC3339 resetAt must be omitted: {payload}"
+        );
+    }
+
+    // Valid RFC 3339 timestamp must still be extracted and emitted.
+    let valid_frame = RawAcpFrame {
+        method: "_x.ai/session/prompt_complete".to_string(),
+        turn_id: Some("t-r4-b1-ok".to_string()),
+        tool_call_id: None,
+        occurred_at: "2027-01-01T10:00:00Z".to_string(),
+        raw_payload:
+            r#"{"stopReason":"rate_limit","agentResult":"Resets at 2027-01-01T12:00:00Z."}"#
+                .to_string(),
+    };
+    let ev_ok = norm.ingest_vendor_frame(&valid_frame, 2);
+    assert_eq!(ev_ok.event_kind, AcpEventKind::TurnLimit);
+    let parsed_ok: serde_json::Value =
+        serde_json::from_str(ev_ok.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        parsed_ok.get("resetAt").and_then(|v| v.as_str()),
+        Some("2027-01-01T12:00:00Z")
+    );
+}
+
+#[test]
+fn r4_blocking_2_duplicate_json_keys_never_leak() {
+    let top_dup = r#"{"msg":"sk-ant-api03-DUP_SECRET_TOP","msg":"ok"}"#;
+    let out_top = redact_secrets(top_dup);
+    assert!(
+        !out_top.contains("sk-ant-api03-DUP_SECRET_TOP"),
+        "top-level duplicate key leaked: {out_top}"
+    );
+    assert!(out_top.contains(r#""msg":"ok""#), "unexpected: {out_top}");
+
+    let nested_dup = r#"{"a":{"k":"sk-ant-api03-DUP_SECRET_NESTED","k":"ok"}}"#;
+    let out_nested = redact_secrets(nested_dup);
+    assert!(
+        !out_nested.contains("sk-ant-api03-DUP_SECRET_NESTED"),
+        "nested duplicate key leaked: {out_nested}"
+    );
+    assert!(
+        out_nested.contains(r#""k":"ok""#),
+        "unexpected: {out_nested}"
+    );
+
+    // Stringified nested JSON with duplicate keys must also not leak.
+    let stringified_dup = r#"{"inner":"{\"k\":\"sk-ant-api03-DUP_STR_SECRET\",\"k\":\"ok\"}"}"#;
+    let out_str = redact_secrets(stringified_dup);
+    assert!(
+        !out_str.contains("sk-ant-api03-DUP_STR_SECRET"),
+        "stringified nested duplicate key leaked: {out_str}"
+    );
+}
+
+#[test]
+fn r4_blocking_3_authorization_params_and_quoted_credentials() {
+    let cases = [
+        (
+            r#"Authorization: OAuth oauth_token="SECRET_OAUTH_1""#,
+            "SECRET_OAUTH_1",
+        ),
+        (
+            r#"Authorization: ApiKey api_key="SECRET_APIKEY_2""#,
+            "SECRET_APIKEY_2",
+        ),
+        (
+            r#"Authorization: Bearer "SECRET_BEARER_3""#,
+            "SECRET_BEARER_3",
+        ),
+        (r#"token=Bearer 'SECRET_BEARER_4'"#, "SECRET_BEARER_4"),
+        (r#"Token token="SECRET_TOKEN_5""#, "SECRET_TOKEN_5"),
+        (
+            r#"Authorization: Token token="SECRET_TOKEN_6""#,
+            "SECRET_TOKEN_6",
+        ),
+        (
+            r#"Authorization: Digest username="u", response="SECRET_DIGEST_7""#,
+            "SECRET_DIGEST_7",
+        ),
+    ];
+    for (input, secret) in cases {
+        let out = redact_secrets(input);
+        assert!(
+            !out.contains(secret),
+            "secret {secret} leaked from {input:?} -> {out:?}"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "expected [REDACTED] for {input:?} -> {out:?}"
+        );
+        assert!(
+            !out.contains(r#"[REDACTED]""#),
+            "unexpected trailing quote fragment for {input:?} -> {out:?}"
+        );
+    }
+}
+
+#[test]
+fn r4_blocking_4_stderr_truncation_classifies_before_drop_and_never_leaks_partial_line() {
+    // >64 KiB single line ending in SQLITE_BUSY: database is locked\n
+    let pad = "x".repeat(70 * 1024);
+    let busy_line = format!("{pad} SQLITE_BUSY: database is locked\n");
+    let busy_env = classify_process_exit(Some(1), None, Some(&busy_line), false);
+    assert_eq!(
+        busy_env.category,
+        FailureCategory::SqliteBusy,
+        "must classify SQLITE_BUSY even when single line exceeds 64 KiB"
+    );
+
+    // >64 KiB single-line JSON log cut inside a "password" value (with and without trailing \n)
+    let json_pad = "a".repeat(70 * 1024);
+    let json_no_nl = format!(r#"{{"pad":"{json_pad}","password":"super-secret-value"}}"#);
+    let json_with_nl = format!("{json_no_nl}\n");
+    for input in [&json_no_nl, &json_with_nl] {
+        let mut reader = StdioFrameReader::new(4096, 65_536);
+        reader.push_stderr(input.as_bytes());
+        let drain = reader.finish_eof();
+        assert!(drain.stderr_truncated);
+        let tail = drain.bounded_stderr.unwrap_or_default();
+        assert!(
+            !tail.contains("super-secret-value"),
+            "severed stderr tail leaked secret: {tail}"
+        );
+        assert!(
+            tail.is_empty(),
+            "single oversized line with no earlier newline must be dropped entirely, got {tail:?}"
+        );
+    }
+}
+
+#[test]
+fn r4_nb1_and_nb2_quota_with_short_window_and_contextual_429() {
+    // NB1: Both "check your plan and billing details" AND "15 requests per minute. Please retry in 23s"
+    // must classify as retryable rate_limit, not non-retryable quota_exhausted.
+    let mixed = "You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15 requests per minute. Please retry in 23s.";
+    let mixed_env = classify_http_failure(429, false, None, mixed, FailureStage::MidStream, true);
+    assert_eq!(mixed_env.category, FailureCategory::RateLimit);
+    assert!(mixed_env.retryable);
+
+    // NB2: Standalone 429 in file:line:col must NOT trigger rate_limit or http_status 429.
+    let mut norm = make_normaliser("claude");
+    let panic_ev = norm.promote_jsonrpc_error(
+        -32000,
+        "panic at src/main.rs:429:12",
+        None,
+        Some("t-nb2".to_string()),
+        "2027-01-01T10:00:00Z",
+    );
+    let panic_fail = panic_ev.failure.as_ref().unwrap();
+    assert_eq!(panic_fail.category, FailureCategory::ProtocolError);
+    assert_eq!(panic_fail.http_status, None);
+    assert!(!panic_fail.retryable);
+}

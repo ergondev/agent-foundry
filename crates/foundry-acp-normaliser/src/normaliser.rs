@@ -397,6 +397,8 @@ pub struct StdioEofDrain {
     pub trailing_frame: Option<StdioFrame>,
     pub bounded_stderr: Option<String>,
     pub stderr_truncated: bool,
+    pub saw_oom_marker: bool,
+    pub saw_sqlite_busy_marker: bool,
 }
 
 /// Bounded newline-delimited stdio frame reader with OOM-safe oversized line
@@ -410,6 +412,8 @@ pub struct StdioFrameReader {
     discarded_bytes: usize,
     stderr_buf: Vec<u8>,
     stderr_truncated: bool,
+    saw_oom_marker: bool,
+    saw_sqlite_busy_marker: bool,
     eof_reached: bool,
 }
 
@@ -424,6 +428,8 @@ impl StdioFrameReader {
             discarded_bytes: 0,
             stderr_buf: Vec::new(),
             stderr_truncated: false,
+            saw_oom_marker: false,
+            saw_sqlite_busy_marker: false,
             eof_reached: false,
         }
     }
@@ -498,11 +504,24 @@ impl StdioFrameReader {
     /// Feeds a chunk of raw bytes from the harness's stderr into a bounded tail
     /// buffer, keeping the LAST `max_stderr_bytes` so late fatal markers (e.g.
     /// `SQLITE_BUSY` or `OOMKilled` after verbose output) are preserved.
-    /// When truncating, drops through the first newline `\n` (when present) so
-    /// no partial secret prefix/line is severed before redaction.
+    /// When truncating, drops through the first newline `\n` (or clears the
+    /// buffer if the retained tail has no newline) so no partial secret
+    /// prefix/line is severed before redaction.
+    ///
+    /// Also records whether fatal classification markers (`OOM`, `SQLITE_BUSY`)
+    /// appeared in the full raw stderr stream before truncation.
     pub fn push_stderr(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
+        }
+        if !self.saw_oom_marker || !self.saw_sqlite_busy_marker {
+            let chunk_lower = String::from_utf8_lossy(chunk).to_ascii_lowercase();
+            if !self.saw_oom_marker && has_oom_stderr_marker(&chunk_lower) {
+                self.saw_oom_marker = true;
+            }
+            if !self.saw_sqlite_busy_marker && has_sqlite_busy_stderr_marker(&chunk_lower) {
+                self.saw_sqlite_busy_marker = true;
+            }
         }
         if chunk.len() >= self.max_stderr_bytes {
             let start = chunk.len() - self.max_stderr_bytes;
@@ -531,6 +550,11 @@ impl StdioFrameReader {
     fn drop_partial_leading_line(buf: &mut Vec<u8>) {
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             buf.drain(..=nl);
+        } else {
+            // No newline in the retained tail means the entire buffer is a
+            // severed mid-line fragment (e.g. cut inside a JSON secret value).
+            // Never emit raw severed fragments.
+            buf.clear();
         }
     }
 
@@ -568,6 +592,8 @@ impl StdioFrameReader {
             trailing_frame,
             bounded_stderr,
             stderr_truncated: self.stderr_truncated,
+            saw_oom_marker: self.saw_oom_marker,
+            saw_sqlite_busy_marker: self.saw_sqlite_busy_marker,
         }
     }
 
@@ -888,8 +914,9 @@ impl AcpNormaliser {
                 let mut event_truncated = truncated;
                 if is_xai_prompt_complete
                     && kind == AcpEventKind::TurnLimit
-                    && let Some(reset_at) = extract_xai_reset_at(&parsed)
                     && let Ok(mut redacted_val) = serde_json::from_str::<Value>(&event_payload)
+                    && let Some(reset_at) = extract_xai_reset_at(&redacted_val)
+                    && is_valid_rfc3339(&reset_at)
                     && let Some(obj) = redacted_val.as_object_mut()
                 {
                     obj.entry("resetAt".to_string())
@@ -1253,7 +1280,7 @@ impl AcpNormaliser {
             );
             env.reset_at = reset_at;
             env
-        } else if has_ascii_word(&reason_lower, b"429") || is_rate_limit_message(&reason_lower) {
+        } else if has_http_429_marker(&reason_lower) || is_rate_limit_message(&reason_lower) {
             let (reset_at, unparseable_reset) = sanitise_reset_at(raw_reset_at);
             let final_reason = append_reset_note(&promoted_reason, unparseable_reset.as_deref());
             let mut env = FailureEnvelopeV1::new(
@@ -1264,7 +1291,7 @@ impl AcpNormaliser {
                 true,
                 final_reason,
             );
-            env.http_status = has_ascii_word(&reason_lower, b"429").then_some(429);
+            env.http_status = has_http_429_marker(&reason_lower).then_some(429);
             env.reset_at = reset_at;
             env
         } else if reason_lower.contains("sqlite_busy")
@@ -1666,6 +1693,68 @@ fn is_rate_limit_message(lower: &str) -> bool {
         || has_ascii_word(lower, b"tpm")
 }
 
+/// Checks whether `lower` mentions HTTP status 429 in an HTTP/status/error/
+/// rate-limit context, avoiding false positives on source locations such as
+/// `panic at src/main.rs:429:12`.
+fn has_http_429_marker(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = b"429";
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("429") {
+        let i = pos + rel;
+        let end = i + needle.len();
+        pos = end;
+
+        // Require non-alphanumeric boundaries around `429`.
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        let next = bytes.get(end).copied();
+        if prev.is_some_and(|b| b.is_ascii_alphanumeric())
+            || next.is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        // Reject file:line:col locations like `:429:12` or `line 429` unless preceded by status context.
+        let before =
+            lower[..i].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
+        let after = lower[end..].trim_start();
+
+        let has_context_before = [
+            "http",
+            "status",
+            "status_code",
+            "statuscode",
+            "code",
+            "error",
+            "err",
+            "response",
+            "resp",
+            "returned",
+            "got",
+            "received",
+        ]
+        .iter()
+        .any(|kw| {
+            before.ends_with(kw)
+                && before
+                    .as_bytes()
+                    .get(before.len().saturating_sub(kw.len() + 1))
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        }) || before.ends_with("http/1.1")
+            || before.ends_with("http/1.0")
+            || before.ends_with("http/2");
+
+        let has_context_after = after.starts_with("too many requests")
+            || after.starts_with("rate limit")
+            || after.starts_with("rate_limit")
+            || after.starts_with("resource_exhausted");
+
+        if has_context_before || has_context_after {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_explicit_period_quota_exhaustion(lower: &str) -> bool {
     const EXPLICIT_PERIOD_TOKENS: &[&str] = &[
         "quota exhausted",
@@ -1704,16 +1793,16 @@ fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
     if explicit_flag {
         return true;
     }
+    // Short-window wording ("15 requests per minute. Please retry in 23s")
+    // is a retryable rate limit even when the provider appends generic billing
+    // boilerplate such as "check your plan and billing details".
+    if is_short_window_rate_limit(lower) {
+        return false;
+    }
     if has_explicit_period_quota_exhaustion(lower) {
         return true;
     }
-    if lower.contains("exceeded your current quota") {
-        // Short-window wording ("15 requests per minute. Please retry in 23s")
-        // is a retryable rate limit unless an explicit period/account quota
-        // exhaustion marker is present.
-        return !is_short_window_rate_limit(lower);
-    }
-    false
+    lower.contains("exceeded your current quota")
 }
 
 fn is_recoverable_mid_stream_400(reason: &str) -> bool {
@@ -1763,6 +1852,10 @@ fn is_recoverable_mid_stream_400(reason: &str) -> bool {
         "malformed chunk",
     ];
     TRANSIENT_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn has_sqlite_busy_stderr_marker(lower: &str) -> bool {
+    lower.contains("sqlite_busy") || lower.contains("database is locked")
 }
 
 fn has_oom_stderr_marker(lower: &str) -> bool {
@@ -1832,9 +1925,12 @@ fn has_usage_metadata(val: &Value) -> bool {
         || obj.contains_key("output_tokens")
 }
 
-/// Extracts an RFC 3339 or descriptive reset timestamp from a Grok
+/// Extracts an RFC 3339 reset timestamp from a Grok
 /// `_x.ai/session/prompt_complete` `agentResult` string (e.g.
 /// `"You've hit your usage limit. Resets at 2027-01-01T12:00:00Z."`).
+///
+/// Only valid RFC 3339 timestamps are returned so secrets or malformed text
+/// following `"Resets at "` can never be emitted as `resetAt`.
 pub fn extract_xai_reset_at(payload: &Value) -> Option<String> {
     let result = payload
         .get("agentResult")
@@ -1847,10 +1943,10 @@ pub fn extract_xai_reset_at(payload: &Value) -> Option<String> {
         .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .unwrap_or(after.len());
     let candidate = after[..end].trim_end_matches('.');
-    if candidate.is_empty() {
-        None
-    } else {
+    if is_valid_rfc3339(candidate) {
         Some(candidate.to_string())
+    } else {
+        None
     }
 }
 
@@ -1956,11 +2052,12 @@ pub fn classify_process_exit_with_acceptance(
     final_answer_delivered: bool,
     turn_accepted: bool,
 ) -> FailureEnvelopeV1 {
+    // Classify failure markers against the full raw stderr BEFORE truncation
+    // so a >64 KiB single line ending in `SQLITE_BUSY: database is locked` or
+    // `OOMKilled` is still classified accurately even when the severed line is
+    // omitted from `bounded_stderr`.
+    let raw_stderr_lower = stderr.map(str::to_ascii_lowercase).unwrap_or_default();
     let bounded_stderr = sanitise_stderr(stderr);
-    let stderr_lower = bounded_stderr
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
     let safe_signal = signal.and_then(|s| {
         let (redacted, _) = redact_and_bound_chars(s, 1024, 64);
         if redacted.trim().is_empty() {
@@ -1993,7 +2090,7 @@ pub fn classify_process_exit_with_acceptance(
 
     if safe_signal.as_deref() == Some("SIGKILL")
         || exit_code == Some(137)
-        || has_oom_stderr_marker(&stderr_lower)
+        || has_oom_stderr_marker(&raw_stderr_lower)
     {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Host,
@@ -2009,7 +2106,7 @@ pub fn classify_process_exit_with_acceptance(
         return env;
     }
 
-    if stderr_lower.contains("sqlite_busy") || stderr_lower.contains("database is locked") {
+    if has_sqlite_busy_stderr_marker(&raw_stderr_lower) {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Runtime,
             stage,
