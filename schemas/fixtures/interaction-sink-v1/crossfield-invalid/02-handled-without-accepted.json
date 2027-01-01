@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-cf-2",
+  "kind": "question",
+  "routing": {
+    "defaultSink": "issue-tracker",
+    "failClosed": true,
+    "routes": []
+  },
+  "delivery": {
+    "askerThread": "thread-1",
+    "ownerThread": null,
+    "environment": "env-1",
+    "revision": 1,
+    "expiry": null,
+    "attempts": 1,
+    "transportAcceptedAt": null,
+    "handledAt": "2027-01-01T10:05:00Z",
+    "targetState": "active",
+    "settledAskerPolicy": "resume_asker"
+  }
+}

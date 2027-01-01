@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-001",
+  "eventKind": "turn.summary",
+  "sessionId": "sess-001",
+  "turnId": "turn-001",
+  "occurredAt": "2027-01-01T10:00:00Z",
+  "harnessName": "codex",
+  "payload": "Completed refactoring of module.",
+  "payloadTruncated": false,
+  "failure": null,
+  "telemetry": null
+}

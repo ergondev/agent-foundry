@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "agent-foundry.interaction-sink.v1",
+  "requestId": "req-bad-3",
+  "kind": "secret_request",
+  "routing": {
+    "defaultSink": "secret-vault",
+    "failClosed": true,
+    "routes": []
+  },
+  "delivery": {
+    "askerThread": "thread-1",
+    "ownerThread": null,
+    "environment": "env-1",
+    "revision": 1,
+    "expiry": null,
+    "attempts": 0,
+    "transportAcceptedAt": null,
+    "handledAt": null,
+    "targetState": "gone",
+    "settledAskerPolicy": "resume_asker"
+  }
+}

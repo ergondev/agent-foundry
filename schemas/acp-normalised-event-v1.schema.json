@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/acp-normalised-event-v1.schema.json",
+  "title": "Agent Foundry ACP Normalised Event (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for AcpNormalisedEventV1 (agent-foundry.acp-normalised-event.v1). Consumers MUST also run the semantic validator for UTF-8 byte-length bounds (<= 65536 bytes), RFC 3339 calendar checks, duplicate-key rejection, and cross-field invariants.",
+  "$ref": "#/$defs/AcpNormalisedEventV1",
+  "$defs": {
+    "AcpEventKind": {
+      "type": "string",
+      "enum": [
+        "turn.summary",
+        "turn.progress",
+        "tool.trace",
+        "model.usage",
+        "turn.limit",
+        "turn.failure",
+        "turn.diagnostic",
+        "vendor.extension.unrecognised",
+        "vendor.extension.malformed",
+        "session.keepalive"
+      ]
+    },
+    "FailureOrigin": {
+      "type": "string",
+      "enum": [
+        "host",
+        "runtime",
+        "launcher",
+        "transport",
+        "protocol",
+        "provider",
+        "agent",
+        "tool"
+      ]
+    },
+    "FailureStage": {
+      "type": "string",
+      "enum": [
+        "pre_start",
+        "session_resume",
+        "prompt_dispatch",
+        "mid_stream",
+        "post_output",
+        "cleanup"
+      ]
+    },
+    "FailureCategory": {
+      "type": "string",
+      "enum": [
+        "launch_failure",
+        "sqlite_busy",
+        "oom_kill",
+        "rate_limit",
+        "quota_exhausted",
+        "protocol_error",
+        "unknown_start_outcome",
+        "process_exit",
+        "tool_error"
+      ]
+    },
+    "FailureEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "origin",
+        "stage",
+        "category",
+        "turnAccepted",
+        "retryable",
+        "exitCode",
+        "signal",
+        "httpStatus",
+        "resetAt",
+        "reason",
+        "boundedStderr"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.failure-envelope.v1"
+        },
+        "origin": {
+          "$ref": "#/$defs/FailureOrigin"
+        },
+        "stage": {
+          "$ref": "#/$defs/FailureStage"
+        },
+        "category": {
+          "$ref": "#/$defs/FailureCategory"
+        },
+        "turnAccepted": {
+          "type": "boolean"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "signal": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "httpStatus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 599
+        },
+        "resetAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "pattern": "\\S"
+        },
+        "boundedStderr": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 65536
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "launch_failure"
+              },
+              "stage": {
+                "const": "pre_start"
+              },
+              "exitCode": {
+                "const": 64
+              }
+            },
+            "required": [
+              "category",
+              "stage",
+              "exitCode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "origin": {
+                "const": "launcher"
+              },
+              "turnAccepted": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "unknown_start_outcome"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "retryable": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "VendorTelemetryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vendorPrefix",
+        "frameType",
+        "reason",
+        "validationError",
+        "harnessName",
+        "sessionId",
+        "byteSize"
+      ],
+      "properties": {
+        "vendorPrefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "frameType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "validationError": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "harnessName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "byteSize": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1073741824
+        }
+      }
+    },
+    "AcpNormalisedEventV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "eventId",
+        "eventKind",
+        "sessionId",
+        "turnId",
+        "occurredAt",
+        "harnessName",
+        "payload",
+        "payloadTruncated",
+        "failure",
+        "telemetry"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.acp-normalised-event.v1"
+        },
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "eventKind": {
+          "$ref": "#/$defs/AcpEventKind"
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "harnessName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "payload": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 65536
+        },
+        "payloadTruncated": {
+          "type": "boolean"
+        },
+        "failure": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/FailureEnvelopeV1"
+            }
+          ]
+        },
+        "telemetry": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/VendorTelemetryV1"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "eventKind": {
+                "const": "turn.failure"
+              }
+            },
+            "required": [
+              "eventKind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "failure": {
+                "$ref": "#/$defs/FailureEnvelopeV1"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "failure": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "eventKind": {
+                "enum": [
+                  "vendor.extension.unrecognised",
+                  "vendor.extension.malformed"
+                ]
+              }
+            },
+            "required": [
+              "eventKind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "telemetry": {
+                "$ref": "#/$defs/VendorTelemetryV1"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

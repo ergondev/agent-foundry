@@ -1,0 +1,26 @@
+#![forbid(unsafe_code)]
+//! Canonical ACP normalisation layer, failure envelopes, versioned agent quirk
+//! profiles, and vendor extension display policies for Agent Foundry.
+
+pub mod normaliser;
+pub mod profiles;
+pub mod types;
+pub mod validate;
+
+pub use normaliser::{
+    AcpNormaliser, AgentLogEntry, AgentLogReader, BusyBackoffState, EscalationAction,
+    InvalidArgumentAction, NoopLogReader, NormaliserConfig, PromptOutcome, RawAcpFrame,
+    RecoveryOwnerGuard, ResumeAttempt, ResumeOutcome, TurnContext, ZeroOutputClassification,
+};
+pub use profiles::{AgentQuirkProfile, QuirkProfileRegistry};
+pub use types::{
+    ACP_NORMALISED_EVENT_SCHEMA_VERSION, AcpEventKind, AcpNormalisedEventV1,
+    ExtensionVisibilityState, FAILURE_ENVELOPE_SCHEMA_VERSION, FailureCategory, FailureEnvelopeV1,
+    FailureOrigin, FailureStage, MAX_BOUNDED_PAYLOAD_BYTES, MAX_BOUNDED_STDERR_CHARS,
+    RecoveryLifecycleState, VENDOR_EXTENSION_DISPLAY_SCHEMA_VERSION, VendorExtensionDisplayMode,
+    VendorExtensionDisplayV1, VendorTelemetryV1, VisibilityRulesV1,
+};
+pub use validate::{
+    ValidationError, is_valid_rfc3339, redact_secrets, truncate_utf8_bytes,
+    validate_acp_normalised_event, validate_failure_envelope, validate_vendor_extension_display,
+};

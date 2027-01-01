@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "provider",
+  "stage": "mid_stream",
+  "category": "quota_exhausted",
+  "turnAccepted": true,
+  "retryable": false,
+  "exitCode": null,
+  "signal": null,
+  "httpStatus": 429,
+  "resetAt": "2027-02-30T12:00:00Z",
+  "reason": "quota exhausted with invalid calendar resetAt",
+  "boundedStderr": null
+}

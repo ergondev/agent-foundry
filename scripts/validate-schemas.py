@@ -92,6 +92,34 @@ PROJECT_SECRET_NAMESPACE_CROSSFIELD_INVALID_DIR = (
     PROJECT_SECRET_NAMESPACE_FIXTURES_DIR / "crossfield-invalid"
 )
 
+FAILURE_ENVELOPE_SCHEMA_PATH = ROOT / "schemas" / "failure-envelope-v1.schema.json"
+FAILURE_ENVELOPE_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "failure-envelope-v1"
+FAILURE_ENVELOPE_VALID_DIR = FAILURE_ENVELOPE_FIXTURES_DIR / "valid"
+FAILURE_ENVELOPE_INVALID_DIR = FAILURE_ENVELOPE_FIXTURES_DIR / "invalid"
+FAILURE_ENVELOPE_CROSSFIELD_INVALID_DIR = FAILURE_ENVELOPE_FIXTURES_DIR / "crossfield-invalid"
+
+ACP_NORMALISED_EVENT_SCHEMA_PATH = ROOT / "schemas" / "acp-normalised-event-v1.schema.json"
+ACP_NORMALISED_EVENT_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "acp-normalised-event-v1"
+ACP_NORMALISED_EVENT_VALID_DIR = ACP_NORMALISED_EVENT_FIXTURES_DIR / "valid"
+ACP_NORMALISED_EVENT_INVALID_DIR = ACP_NORMALISED_EVENT_FIXTURES_DIR / "invalid"
+ACP_NORMALISED_EVENT_CROSSFIELD_INVALID_DIR = (
+    ACP_NORMALISED_EVENT_FIXTURES_DIR / "crossfield-invalid"
+)
+
+INTERACTION_SINK_SCHEMA_PATH = ROOT / "schemas" / "interaction-sink-v1.schema.json"
+INTERACTION_SINK_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "interaction-sink-v1"
+INTERACTION_SINK_VALID_DIR = INTERACTION_SINK_FIXTURES_DIR / "valid"
+INTERACTION_SINK_INVALID_DIR = INTERACTION_SINK_FIXTURES_DIR / "invalid"
+INTERACTION_SINK_CROSSFIELD_INVALID_DIR = INTERACTION_SINK_FIXTURES_DIR / "crossfield-invalid"
+
+VENDOR_EXTENSION_DISPLAY_SCHEMA_PATH = ROOT / "schemas" / "vendor-extension-display-v1.schema.json"
+VENDOR_EXTENSION_DISPLAY_FIXTURES_DIR = ROOT / "schemas" / "fixtures" / "vendor-extension-display-v1"
+VENDOR_EXTENSION_DISPLAY_VALID_DIR = VENDOR_EXTENSION_DISPLAY_FIXTURES_DIR / "valid"
+VENDOR_EXTENSION_DISPLAY_INVALID_DIR = VENDOR_EXTENSION_DISPLAY_FIXTURES_DIR / "invalid"
+VENDOR_EXTENSION_DISPLAY_CROSSFIELD_INVALID_DIR = (
+    VENDOR_EXTENSION_DISPLAY_FIXTURES_DIR / "crossfield-invalid"
+)
+
 SCHEMA_VERSION = "agent-foundry.message-delivery.v1"
 STOP_HOOK_SCHEMA_VERSION = "agent-foundry.stop-hook.v1"
 SESSION_LAUNCH_SCHEMA_VERSION = "agent-foundry.session-launch.v1"
@@ -102,6 +130,10 @@ ENTITY_PROFILE_SCHEMA_VERSION = "agent-foundry.entity-profile.v1"
 CONNECTED_ACCOUNT_SCHEMA_VERSION = "agent-foundry.connected-account.v1"
 APP_IDENTITY_SCHEMA_VERSION = "agent-foundry.app-identity.v1"
 PROJECT_SECRET_NAMESPACE_SCHEMA_VERSION = "agent-foundry.project-secret-namespace.v1"
+FAILURE_ENVELOPE_SCHEMA_VERSION = "agent-foundry.failure-envelope.v1"
+ACP_NORMALISED_EVENT_SCHEMA_VERSION = "agent-foundry.acp-normalised-event.v1"
+INTERACTION_SINK_SCHEMA_VERSION = "agent-foundry.interaction-sink.v1"
+VENDOR_EXTENSION_DISPLAY_SCHEMA_VERSION = "agent-foundry.vendor-extension-display.v1"
 APPROVAL_CONTRACT_VERSION = "agent-resource.approval-contract.v1"
 COMPAT_SCHEMA_VERSION = "agent-foundry.compatibility.v1"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]+\Z")
@@ -119,6 +151,10 @@ EXPECTED_COMPAT_CONTRACTS = frozenset(
         "connected-account-v1",
         "app-identity-v1",
         "project-secret-namespace-v1",
+        "failure-envelope-v1",
+        "acp-normalised-event-v1",
+        "interaction-sink-v1",
+        "vendor-extension-display-v1",
         "compatibility-v1",
     }
 )
@@ -3013,6 +3049,423 @@ def iter_repo_files() -> list[Path]:
         return sorted(p for p in ROOT.rglob("*") if p.is_file())
 
 
+FAILURE_ORIGINS = frozenset(
+    {"host", "runtime", "launcher", "transport", "protocol", "provider", "agent", "tool"}
+)
+FAILURE_STAGES = frozenset(
+    {"pre_start", "session_resume", "prompt_dispatch", "mid_stream", "post_output", "cleanup"}
+)
+FAILURE_CATEGORIES = frozenset(
+    {
+        "launch_failure",
+        "sqlite_busy",
+        "oom_kill",
+        "rate_limit",
+        "quota_exhausted",
+        "protocol_error",
+        "unknown_start_outcome",
+        "process_exit",
+        "tool_error",
+    }
+)
+FAILURE_ENVELOPE_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "origin",
+        "stage",
+        "category",
+        "turnAccepted",
+        "retryable",
+        "exitCode",
+        "signal",
+        "httpStatus",
+        "resetAt",
+        "reason",
+        "boundedStderr",
+    }
+)
+ACP_EVENT_KINDS = frozenset(
+    {
+        "turn.summary",
+        "turn.progress",
+        "tool.trace",
+        "model.usage",
+        "turn.limit",
+        "turn.failure",
+        "turn.diagnostic",
+        "vendor.extension.unrecognised",
+        "vendor.extension.malformed",
+        "session.keepalive",
+    }
+)
+ACP_EVENT_REQUIRED = frozenset(
+    {
+        "schemaVersion",
+        "eventId",
+        "eventKind",
+        "sessionId",
+        "turnId",
+        "occurredAt",
+        "harnessName",
+        "payload",
+        "payloadTruncated",
+        "failure",
+        "telemetry",
+    }
+)
+VENDOR_TELEMETRY_REQUIRED = frozenset(
+    {
+        "vendorPrefix",
+        "frameType",
+        "reason",
+        "validationError",
+        "harnessName",
+        "sessionId",
+        "byteSize",
+    }
+)
+INTERACTION_KINDS = frozenset(
+    {"question", "approval", "sign_off", "adr_review", "secret_request"}
+)
+TARGET_THREAD_STATES = frozenset(
+    {"active", "archived", "settled", "deleted", "unknown_env"}
+)
+SETTLED_ASKER_POLICIES = frozenset({"resume_asker", "reassign_to_owner"})
+VENDOR_DISPLAY_MODES = frozenset({"hidden", "collapsed_after_done", "expanded"})
+EXTENSION_VISIBILITY_STATES = frozenset({"hidden", "collapsed", "expanded"})
+
+
+def validate_failure_envelope_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing FailureEnvelopeV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["failure envelope must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = FAILURE_ENVELOPE_REQUIRED - keys
+    extra = keys - FAILURE_ENVELOPE_REQUIRED
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != FAILURE_ENVELOPE_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {FAILURE_ENVELOPE_SCHEMA_VERSION!r}")
+    origin = data["origin"]
+    if not isinstance(origin, str) or origin not in FAILURE_ORIGINS:
+        errors.append(f"invalid origin: {origin!r}")
+    stage = data["stage"]
+    if not isinstance(stage, str) or stage not in FAILURE_STAGES:
+        errors.append(f"invalid stage: {stage!r}")
+    category = data["category"]
+    if not isinstance(category, str) or category not in FAILURE_CATEGORIES:
+        errors.append(f"invalid category: {category!r}")
+    if not isinstance(data["turnAccepted"], bool):
+        errors.append("turnAccepted must be a boolean")
+    if not isinstance(data["retryable"], bool):
+        errors.append("retryable must be a boolean")
+
+    exit_code = data["exitCode"]
+    if exit_code is not None and not (is_strict_int(exit_code) and -(1 << 31) <= exit_code <= (1 << 31) - 1):
+        errors.append("exitCode must be null or a signed 32-bit integer")
+    sig = data["signal"]
+    if sig is not None and (not is_non_empty_str(sig) or len(sig) > 64):
+        errors.append("signal must be null or a non-empty string <= 64 chars")
+    http_status = data["httpStatus"]
+    if http_status is not None and not (is_strict_int(http_status) and 100 <= http_status <= 599):
+        errors.append("httpStatus must be null or an integer in 100..=599")
+    reset_at = data["resetAt"]
+    if reset_at is not None and not is_rfc3339(reset_at):
+        errors.append("resetAt must be null or a valid RFC 3339 date-time string")
+    reason = data["reason"]
+    if not is_non_empty_str(reason) or len(reason) > 8192:
+        errors.append("reason must be a non-empty non-whitespace string <= 8192 chars")
+    bounded_stderr = data["boundedStderr"]
+    if bounded_stderr is not None and (not isinstance(bounded_stderr, str) or len(bounded_stderr) > 65536):
+        errors.append("boundedStderr must be null or a string <= 65536 chars")
+
+    # Cross-field invariants
+    if category == "launch_failure" and stage == "pre_start" and exit_code == 64:
+        if origin != "launcher":
+            errors.append("launch_failure at pre_start with exitCode == 64 requires origin == 'launcher'")
+        if data["turnAccepted"] is not False:
+            errors.append("launch_failure at pre_start with exitCode == 64 requires turnAccepted == false")
+    if category == "unknown_start_outcome" and data["retryable"] is not False:
+        errors.append("unknown_start_outcome requires retryable == false")
+    if category in ("rate_limit", "quota_exhausted") and reset_at is not None and not is_rfc3339(reset_at):
+        errors.append(f"{category} resetAt must be valid RFC 3339")
+
+    return errors
+
+
+def validate_acp_normalised_event_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing AcpNormalisedEventV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["acp normalised event must be a JSON object"]
+
+    keys = set(data.keys())
+    missing = ACP_EVENT_REQUIRED - keys
+    extra = keys - ACP_EVENT_REQUIRED
+    if missing:
+        errors.append(f"missing required fields: {sorted(missing)}")
+    if extra:
+        errors.append(f"unexpected fields: {sorted(extra)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != ACP_NORMALISED_EVENT_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {ACP_NORMALISED_EVENT_SCHEMA_VERSION!r}")
+    _check_non_empty_len(errors, "eventId", data["eventId"], 256)
+    kind = data["eventKind"]
+    if not isinstance(kind, str) or kind not in ACP_EVENT_KINDS:
+        errors.append(f"invalid eventKind: {kind!r}")
+    _check_non_empty_len(errors, "sessionId", data["sessionId"], 256)
+    if data["turnId"] is not None:
+        _check_non_empty_len(errors, "turnId", data["turnId"], 256)
+    if not is_rfc3339(data["occurredAt"]):
+        errors.append("occurredAt must be a valid RFC 3339 date-time string")
+    _check_non_empty_len(errors, "harnessName", data["harnessName"], 128)
+
+    payload = data["payload"]
+    if payload is not None:
+        if not isinstance(payload, str) or len(payload.encode("utf-8")) > 65536:
+            errors.append("payload must be null or a UTF-8 string <= 65536 bytes")
+    if not isinstance(data["payloadTruncated"], bool):
+        errors.append("payloadTruncated must be a boolean")
+    elif payload is None and data["payloadTruncated"] is not False:
+        errors.append("payloadTruncated must be false when payload is null")
+
+    failure = data["failure"]
+    if kind == "turn.failure":
+        if failure is None:
+            errors.append("turn.failure requires non-null failure envelope")
+        else:
+            for fe in validate_failure_envelope_stdlib(failure):
+                errors.append(f"failure: {fe}")
+    elif failure is not None:
+        errors.append(f"eventKind {kind!r} requires failure to be null")
+
+    telemetry = data["telemetry"]
+    if kind in ("vendor.extension.unrecognised", "vendor.extension.malformed"):
+        if not isinstance(telemetry, dict):
+            errors.append(f"{kind} requires telemetry object")
+        else:
+            tkeys = set(telemetry.keys())
+            tmissing = VENDOR_TELEMETRY_REQUIRED - tkeys
+            textra = tkeys - VENDOR_TELEMETRY_REQUIRED
+            if tmissing:
+                errors.append(f"telemetry missing required fields: {sorted(tmissing)}")
+            if textra:
+                errors.append(f"telemetry has unexpected fields: {sorted(textra)}")
+            if not tmissing and not textra:
+                _check_non_empty_len(errors, "telemetry.vendorPrefix", telemetry["vendorPrefix"], 128)
+                _check_non_empty_len(errors, "telemetry.frameType", telemetry["frameType"], 128)
+                _check_non_empty_len(errors, "telemetry.reason", telemetry["reason"], 1024)
+                verr = telemetry["validationError"]
+                if verr is not None:
+                    _check_non_empty_len(errors, "telemetry.validationError", verr, 2048)
+                if kind == "vendor.extension.malformed" and verr is None:
+                    errors.append("vendor.extension.malformed requires non-null telemetry.validationError")
+                _check_non_empty_len(errors, "telemetry.harnessName", telemetry["harnessName"], 128)
+                _check_non_empty_len(errors, "telemetry.sessionId", telemetry["sessionId"], 256)
+                bsize = telemetry["byteSize"]
+                if not (is_strict_int(bsize) and 0 <= bsize <= 1_073_741_824):
+                    errors.append("telemetry.byteSize must be an integer in 0..=1073741824")
+    elif telemetry is not None:
+        if not isinstance(telemetry, dict):
+            errors.append("telemetry must be null or an object")
+
+    return errors
+
+
+def validate_interaction_sink_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing InteractionSinkV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["interaction sink contract must be a JSON object"]
+
+    req = {"schemaVersion", "requestId", "kind", "routing", "delivery"}
+    keys = set(data.keys())
+    if req - keys:
+        errors.append(f"missing required fields: {sorted(req - keys)}")
+    if keys - req:
+        errors.append(f"unexpected fields: {sorted(keys - req)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != INTERACTION_SINK_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {INTERACTION_SINK_SCHEMA_VERSION!r}")
+    _check_non_empty_len(errors, "requestId", data["requestId"], 256)
+    if not isinstance(data["kind"], str) or data["kind"] not in INTERACTION_KINDS:
+        errors.append(f"invalid kind: {data['kind']!r}")
+
+    routing = data["routing"]
+    if not isinstance(routing, dict):
+        errors.append("routing must be an object")
+    else:
+        rreq = {"defaultSink", "failClosed", "routes"}
+        rkeys = set(routing.keys())
+        if rreq - rkeys:
+            errors.append(f"routing missing required fields: {sorted(rreq - rkeys)}")
+        if rkeys - rreq:
+            errors.append(f"routing has unexpected fields: {sorted(rkeys - rreq)}")
+        if rkeys == rreq:
+            _check_non_empty_len(errors, "routing.defaultSink", routing["defaultSink"], 128)
+            if not isinstance(routing["failClosed"], bool):
+                errors.append("routing.failClosed must be a boolean")
+            routes = routing["routes"]
+            if not isinstance(routes, list) or len(routes) > 32:
+                errors.append("routing.routes must be an array with at most 32 items")
+            else:
+                seen_kinds: set[str] = set()
+                for idx, item in enumerate(routes):
+                    if not isinstance(item, dict):
+                        errors.append(f"routing.routes[{idx}] must be an object")
+                        continue
+                    ikeys = set(item.keys())
+                    if not {"kind", "sink"}.issubset(ikeys) or not ikeys.issubset({"kind", "sink", "failClosed"}):
+                        errors.append(f"routing.routes[{idx}] has invalid keys")
+                        continue
+                    rk = item["kind"]
+                    if not isinstance(rk, str) or rk not in INTERACTION_KINDS:
+                        errors.append(f"routing.routes[{idx}].kind invalid")
+                    elif rk in seen_kinds:
+                        errors.append(f"routing.routes contains duplicate kind {rk!r}")
+                    else:
+                        seen_kinds.add(rk)
+                    _check_non_empty_len(errors, f"routing.routes[{idx}].sink", item["sink"], 128)
+                    if "failClosed" in item and not isinstance(item["failClosed"], bool):
+                        errors.append(f"routing.routes[{idx}].failClosed must be a boolean")
+
+    delivery = data["delivery"]
+    if not isinstance(delivery, dict):
+        errors.append("delivery must be an object")
+    else:
+        dreq = {
+            "askerThread",
+            "ownerThread",
+            "environment",
+            "revision",
+            "expiry",
+            "attempts",
+            "transportAcceptedAt",
+            "handledAt",
+            "targetState",
+            "settledAskerPolicy",
+        }
+        dkeys = set(delivery.keys())
+        if dreq - dkeys:
+            errors.append(f"delivery missing required fields: {sorted(dreq - dkeys)}")
+        if dkeys - dreq:
+            errors.append(f"delivery has unexpected fields: {sorted(dkeys - dreq)}")
+        if dkeys == dreq:
+            _check_non_empty_len(errors, "delivery.askerThread", delivery["askerThread"], 256)
+            if delivery["ownerThread"] is not None:
+                _check_non_empty_len(errors, "delivery.ownerThread", delivery["ownerThread"], 256)
+            _check_non_empty_len(errors, "delivery.environment", delivery["environment"], 128)
+            rev = delivery["revision"]
+            if not (is_strict_int(rev) and 1 <= rev <= 9007199254740991):
+                errors.append("delivery.revision must be an integer >= 1")
+            if delivery["expiry"] is not None and not is_rfc3339(delivery["expiry"]):
+                errors.append("delivery.expiry must be null or valid RFC 3339")
+            attempts = delivery["attempts"]
+            if not (is_strict_int(attempts) and 0 <= attempts <= 1_000_000):
+                errors.append("delivery.attempts must be an integer in 0..=1000000")
+            accepted = delivery["transportAcceptedAt"]
+            handled = delivery["handledAt"]
+            if accepted is not None and not is_rfc3339(accepted):
+                errors.append("delivery.transportAcceptedAt must be null or valid RFC 3339")
+            if handled is not None and not is_rfc3339(handled):
+                errors.append("delivery.handledAt must be null or valid RFC 3339")
+            if accepted is not None and is_strict_int(attempts) and attempts < 1:
+                errors.append("delivery.attempts must be >= 1 when transportAcceptedAt is set")
+            if handled is not None and accepted is None:
+                errors.append("delivery.handledAt requires non-null transportAcceptedAt")
+            if (
+                handled is not None
+                and accepted is not None
+                and is_rfc3339(handled)
+                and is_rfc3339(accepted)
+            ):
+                t_acc = datetime.fromisoformat(accepted.replace("Z", "+00:00"))
+                t_han = datetime.fromisoformat(handled.replace("Z", "+00:00"))
+                if t_han < t_acc:
+                    errors.append("delivery.handledAt must be >= transportAcceptedAt")
+            tstate = delivery["targetState"]
+            if not isinstance(tstate, str) or tstate not in TARGET_THREAD_STATES:
+                errors.append(f"delivery.targetState invalid: {tstate!r}")
+            policy = delivery["settledAskerPolicy"]
+            if not isinstance(policy, str) or policy not in SETTLED_ASKER_POLICIES:
+                errors.append(f"delivery.settledAskerPolicy invalid: {policy!r}")
+            if tstate == "settled" and policy == "reassign_to_owner" and not is_non_empty_str(delivery["ownerThread"]):
+                errors.append("delivery.ownerThread is required when targetState == 'settled' and settledAskerPolicy == 'reassign_to_owner'")
+
+    return errors
+
+
+def validate_vendor_extension_display_stdlib(data: object) -> list[str]:
+    """Strict stdlib validator enforcing VendorExtensionDisplayV1 invariants."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["vendor extension display contract must be a JSON object"]
+
+    req = {"schemaVersion", "vendorExtensionDisplayMode", "visibilityRules"}
+    keys = set(data.keys())
+    if req - keys:
+        errors.append(f"missing required fields: {sorted(req - keys)}")
+    if keys - req:
+        errors.append(f"unexpected fields: {sorted(keys - req)}")
+    if errors:
+        return errors
+
+    if data["schemaVersion"] != VENDOR_EXTENSION_DISPLAY_SCHEMA_VERSION:
+        errors.append(f"schemaVersion must equal {VENDOR_EXTENSION_DISPLAY_SCHEMA_VERSION!r}")
+    mode = data["vendorExtensionDisplayMode"]
+    if not isinstance(mode, str) or mode not in VENDOR_DISPLAY_MODES:
+        errors.append(f"invalid vendorExtensionDisplayMode: {mode!r}")
+
+    rules = data["visibilityRules"]
+    if not isinstance(rules, dict):
+        errors.append("visibilityRules must be an object")
+    else:
+        rreq = {
+            "pending_question",
+            "terminal_failure",
+            "vendor_extensions_in_progress",
+            "vendor_extensions_after_done",
+        }
+        rkeys = set(rules.keys())
+        if rreq - rkeys:
+            errors.append(f"visibilityRules missing required fields: {sorted(rreq - rkeys)}")
+        if rkeys - rreq:
+            errors.append(f"visibilityRules has unexpected fields: {sorted(rkeys - rreq)}")
+        if rkeys == rreq:
+            if rules["pending_question"] != "always_visible":
+                errors.append("visibilityRules.pending_question must equal 'always_visible'")
+            if rules["terminal_failure"] != "always_visible":
+                errors.append("visibilityRules.terminal_failure must equal 'always_visible'")
+            in_prog = rules["vendor_extensions_in_progress"]
+            after_done = rules["vendor_extensions_after_done"]
+            if not isinstance(in_prog, str) or in_prog not in EXTENSION_VISIBILITY_STATES:
+                errors.append(f"invalid vendor_extensions_in_progress: {in_prog!r}")
+            if not isinstance(after_done, str) or after_done not in EXTENSION_VISIBILITY_STATES:
+                errors.append(f"invalid vendor_extensions_after_done: {after_done!r}")
+            if mode == "hidden":
+                if in_prog != "hidden" or after_done != "hidden":
+                    errors.append("hidden mode requires vendor_extensions_in_progress and vendor_extensions_after_done to be 'hidden'")
+            elif mode == "collapsed_after_done":
+                if after_done != "collapsed":
+                    errors.append("collapsed_after_done mode requires vendor_extensions_after_done to be 'collapsed'")
+            elif mode == "expanded":
+                if in_prog != "expanded" or after_done != "expanded":
+                    errors.append("expanded mode requires vendor_extensions_in_progress and vendor_extensions_after_done to be 'expanded'")
+
+    return errors
+
+
 def check_hygiene() -> list[str]:
     """Scan tracked repo text files for generic personal paths, internal links, or AI attribution."""
     errors: list[str] = []
@@ -3304,6 +3757,59 @@ def main() -> int:
         if required_def not in psn_defs:
             failures.append(f"project-secret-namespace schema missing $defs.{required_def}")
 
+    failure_envelope_schema = json.loads(FAILURE_ENVELOPE_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if failure_envelope_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"failure-envelope schema $schema must be {DRAFT_2020_12}")
+    fe_defs = failure_envelope_schema.get("$defs", {})
+    for required_def in ("FailureEnvelopeV1", "FailureOrigin", "FailureStage", "FailureCategory"):
+        if required_def not in fe_defs:
+            failures.append(f"failure-envelope schema missing $defs.{required_def}")
+
+    acp_normalised_event_schema = json.loads(
+        ACP_NORMALISED_EVENT_SCHEMA_PATH.read_text(encoding="utf-8")
+    )
+    if acp_normalised_event_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"acp-normalised-event schema $schema must be {DRAFT_2020_12}")
+    ane_defs = acp_normalised_event_schema.get("$defs", {})
+    for required_def in (
+        "AcpNormalisedEventV1",
+        "AcpEventKind",
+        "FailureEnvelopeV1",
+        "VendorTelemetryV1",
+    ):
+        if required_def not in ane_defs:
+            failures.append(f"acp-normalised-event schema missing $defs.{required_def}")
+
+    interaction_sink_schema = json.loads(INTERACTION_SINK_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if interaction_sink_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"interaction-sink schema $schema must be {DRAFT_2020_12}")
+    is_defs = interaction_sink_schema.get("$defs", {})
+    for required_def in (
+        "InteractionSinkV1",
+        "InteractionKind",
+        "TargetThreadState",
+        "SettledAskerPolicy",
+        "InteractionRoutingConfigV1",
+        "InteractionDeliveryRecordV1",
+    ):
+        if required_def not in is_defs:
+            failures.append(f"interaction-sink schema missing $defs.{required_def}")
+
+    vendor_extension_display_schema = json.loads(
+        VENDOR_EXTENSION_DISPLAY_SCHEMA_PATH.read_text(encoding="utf-8")
+    )
+    if vendor_extension_display_schema.get("$schema") != DRAFT_2020_12:
+        failures.append(f"vendor-extension-display schema $schema must be {DRAFT_2020_12}")
+    ved_defs = vendor_extension_display_schema.get("$defs", {})
+    for required_def in (
+        "VendorExtensionDisplayV1",
+        "VendorExtensionDisplayMode",
+        "ExtensionVisibilityState",
+        "VisibilityRulesV1",
+    ):
+        if required_def not in ved_defs:
+            failures.append(f"vendor-extension-display schema missing $defs.{required_def}")
+
     envelope_validator = None
     event_validator = None
     stop_req_validator = None
@@ -3320,6 +3826,10 @@ def main() -> int:
     connected_account_validator = None
     app_identity_validator = None
     project_secret_namespace_validator = None
+    failure_envelope_validator = None
+    acp_normalised_event_validator = None
+    interaction_sink_validator = None
+    vendor_extension_display_validator = None
     try:
         from jsonschema import Draft202012Validator, FormatChecker
 
@@ -3336,6 +3846,10 @@ def main() -> int:
         Draft202012Validator.check_schema(connected_account_schema)
         Draft202012Validator.check_schema(app_identity_schema)
         Draft202012Validator.check_schema(project_secret_namespace_schema)
+        Draft202012Validator.check_schema(failure_envelope_schema)
+        Draft202012Validator.check_schema(acp_normalised_event_schema)
+        Draft202012Validator.check_schema(interaction_sink_schema)
+        Draft202012Validator.check_schema(vendor_extension_display_schema)
         format_checker = FormatChecker()
         envelope_validator = Draft202012Validator(schema, format_checker=format_checker)
         event_schema = {
@@ -3392,6 +3906,18 @@ def main() -> int:
         )
         project_secret_namespace_validator = Draft202012Validator(
             project_secret_namespace_schema, format_checker=format_checker
+        )
+        failure_envelope_validator = Draft202012Validator(
+            failure_envelope_schema, format_checker=format_checker
+        )
+        acp_normalised_event_validator = Draft202012Validator(
+            acp_normalised_event_schema, format_checker=format_checker
+        )
+        interaction_sink_validator = Draft202012Validator(
+            interaction_sink_schema, format_checker=format_checker
+        )
+        vendor_extension_display_validator = Draft202012Validator(
+            vendor_extension_display_schema, format_checker=format_checker
         )
 
         js_version = importlib.metadata.version("jsonschema")
@@ -3574,6 +4100,90 @@ def main() -> int:
         else:
             print(f"  [project-secret-namespace:crossfield-invalid] {path.name}: rejected as expected")
 
+    fe_valid, fe_invalid = run_fixture_suite(
+        label="failure-envelope",
+        valid_dir=FAILURE_ENVELOPE_VALID_DIR,
+        invalid_dir=FAILURE_ENVELOPE_INVALID_DIR,
+        stdlib_fn=validate_failure_envelope_stdlib,
+        js_validator=failure_envelope_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+    fe_crossfield_files = sorted(FAILURE_ENVELOPE_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not fe_crossfield_files:
+        failures.append("failure-envelope-crossfield: no fixtures found")
+    for path in fe_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_failure_envelope_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID failure-envelope-crossfield passed stdlib check ({path.name})")
+            print(f"  [failure-envelope:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [failure-envelope:crossfield-invalid] {path.name}: rejected as expected")
+
+    ane_valid, ane_invalid = run_fixture_suite(
+        label="acp-normalised-event",
+        valid_dir=ACP_NORMALISED_EVENT_VALID_DIR,
+        invalid_dir=ACP_NORMALISED_EVENT_INVALID_DIR,
+        stdlib_fn=validate_acp_normalised_event_stdlib,
+        js_validator=acp_normalised_event_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+    ane_crossfield_files = sorted(ACP_NORMALISED_EVENT_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not ane_crossfield_files:
+        failures.append("acp-normalised-event-crossfield: no fixtures found")
+    for path in ane_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_acp_normalised_event_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID acp-normalised-event-crossfield passed stdlib check ({path.name})")
+            print(f"  [acp-normalised-event:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [acp-normalised-event:crossfield-invalid] {path.name}: rejected as expected")
+
+    is_valid, is_invalid = run_fixture_suite(
+        label="interaction-sink",
+        valid_dir=INTERACTION_SINK_VALID_DIR,
+        invalid_dir=INTERACTION_SINK_INVALID_DIR,
+        stdlib_fn=validate_interaction_sink_stdlib,
+        js_validator=interaction_sink_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+    is_crossfield_files = sorted(INTERACTION_SINK_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not is_crossfield_files:
+        failures.append("interaction-sink-crossfield: no fixtures found")
+    for path in is_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_interaction_sink_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID interaction-sink-crossfield passed stdlib check ({path.name})")
+            print(f"  [interaction-sink:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [interaction-sink:crossfield-invalid] {path.name}: rejected as expected")
+
+    ved_valid, ved_invalid = run_fixture_suite(
+        label="vendor-extension-display",
+        valid_dir=VENDOR_EXTENSION_DISPLAY_VALID_DIR,
+        invalid_dir=VENDOR_EXTENSION_DISPLAY_INVALID_DIR,
+        stdlib_fn=validate_vendor_extension_display_stdlib,
+        js_validator=vendor_extension_display_validator,
+        min_invalid=4,
+        failures=failures,
+    )
+    ved_crossfield_files = sorted(VENDOR_EXTENSION_DISPLAY_CROSSFIELD_INVALID_DIR.glob("*.json"))
+    if not ved_crossfield_files:
+        failures.append("vendor-extension-display-crossfield: no fixtures found")
+    for path in ved_crossfield_files:
+        payload = load_json_no_duplicates(path.read_text(encoding="utf-8"))
+        stdlib_errors = validate_vendor_extension_display_stdlib(payload)
+        if not stdlib_errors:
+            failures.append(f"INVALID vendor-extension-display-crossfield passed stdlib check ({path.name})")
+            print(f"  [vendor-extension-display:crossfield-invalid] {path.name}: FAILED (unexpectedly accepted)")
+        else:
+            print(f"  [vendor-extension-display:crossfield-invalid] {path.name}: rejected as expected")
+
     am_crossfield_files = sorted(ARTIFACT_MANIFEST_CROSSFIELD_INVALID_DIR.glob("*.json"))
     if not am_crossfield_files:
         failures.append("artifact-manifest-crossfield: no fixtures found")
@@ -3657,6 +4267,10 @@ def main() -> int:
         f"{ca_valid} valid / {ca_invalid} invalid connected accounts, "
         f"{ai_valid} valid / {ai_invalid} invalid app identities, "
         f"{psn_valid} valid / {psn_invalid} invalid project secret namespaces, "
+        f"{fe_valid} valid / {fe_invalid} invalid failure envelopes, "
+        f"{ane_valid} valid / {ane_invalid} invalid acp normalised events, "
+        f"{is_valid} valid / {is_invalid} invalid interaction sinks, "
+        f"{ved_valid} valid / {ved_invalid} invalid vendor extension displays, "
         f"compatibility.json OK)."
     )
     return 0

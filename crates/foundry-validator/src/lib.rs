@@ -21,6 +21,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use foundry_acp_normaliser::{
+    AcpNormalisedEventV1, FailureEnvelopeV1, VendorExtensionDisplayV1,
+    validate_acp_normalised_event, validate_failure_envelope, validate_vendor_extension_display,
+};
 use foundry_delivery::{
     DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, validate_envelope,
     validate_transition_event,
@@ -28,6 +32,7 @@ use foundry_delivery::{
 use foundry_encrypted_sync::{
     EncryptedEnvelopeV1, EncryptedSyncError, validate_envelope as validate_encrypted_sync_envelope,
 };
+use foundry_interaction_router::{InteractionSinkV1, validate_interaction_sink};
 use foundry_session::{
     SessionLaunchSpecV1, SessionStatusV1, validate_session_launch_spec, validate_session_status,
 };
@@ -71,6 +76,10 @@ pub const REQUIRED_CONTRACTS: &[&str] = &[
     "connected-account-v1",
     "app-identity-v1",
     "project-secret-namespace-v1",
+    "failure-envelope-v1",
+    "acp-normalised-event-v1",
+    "interaction-sink-v1",
+    "vendor-extension-display-v1",
     "compatibility-v1",
 ];
 
@@ -105,6 +114,10 @@ pub enum ContractKind {
     ConnectedAccount,
     AppIdentity,
     ProjectSecretNamespace,
+    FailureEnvelope,
+    AcpNormalisedEvent,
+    InteractionSink,
+    VendorExtensionDisplay,
     Compatibility,
 }
 
@@ -129,9 +142,15 @@ impl std::str::FromStr for ContractKind {
             "project-secret-namespace" | "project-secret-namespace-v1" => {
                 Ok(Self::ProjectSecretNamespace)
             }
+            "failure-envelope" | "failure-envelope-v1" => Ok(Self::FailureEnvelope),
+            "acp-normalised-event" | "acp-normalised-event-v1" => Ok(Self::AcpNormalisedEvent),
+            "interaction-sink" | "interaction-sink-v1" => Ok(Self::InteractionSink),
+            "vendor-extension-display" | "vendor-extension-display-v1" => {
+                Ok(Self::VendorExtensionDisplay)
+            }
             "compatibility" => Ok(Self::Compatibility),
             other => Err(format!(
-                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|connected-account|app-identity|project-secret-namespace|compatibility)"
+                "unknown kind '{other}' (expected delivery-envelope|delivery-event|stop-hook-request|stop-hook-decision|session-launch-spec|session-status|encrypted-sync|approval-contract|artifact-manifest|artifact-reference|entity-profile|connected-account|app-identity|project-secret-namespace|failure-envelope|acp-normalised-event|interaction-sink|vendor-extension-display|compatibility)"
             )),
         }
     }
@@ -468,6 +487,14 @@ pub struct RepoCheckSummary {
     pub invalid_app_identities: usize,
     pub valid_project_secret_namespaces: usize,
     pub invalid_project_secret_namespaces: usize,
+    pub valid_failure_envelopes: usize,
+    pub invalid_failure_envelopes: usize,
+    pub valid_acp_normalised_events: usize,
+    pub invalid_acp_normalised_events: usize,
+    pub valid_interaction_sinks: usize,
+    pub invalid_interaction_sinks: usize,
+    pub valid_vendor_extension_displays: usize,
+    pub invalid_vendor_extension_displays: usize,
     pub compatibility_ok: bool,
 }
 
@@ -852,6 +879,27 @@ pub fn validate_bytes(
             let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
             validate_project_secret_namespace_value(&parsed.0).map_err(ValidatorError::Invalid)
         }
+        ContractKind::FailureEnvelope => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            let env: FailureEnvelopeV1 = serde_json::from_value(parsed.0)?;
+            validate_failure_envelope(&env).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::AcpNormalisedEvent => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            let evt: AcpNormalisedEventV1 = serde_json::from_value(parsed.0)?;
+            validate_acp_normalised_event(&evt).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::InteractionSink => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            let sink: InteractionSinkV1 = serde_json::from_value(parsed.0)?;
+            validate_interaction_sink(&sink).map_err(|e| ValidatorError::Invalid(e.violations))
+        }
+        ContractKind::VendorExtensionDisplay => {
+            let parsed: approval_contract::StrictJsonValue = serde_json::from_slice(bytes)?;
+            let policy: VendorExtensionDisplayV1 = serde_json::from_value(parsed.0)?;
+            validate_vendor_extension_display(&policy)
+                .map_err(|e| ValidatorError::Invalid(e.violations))
+        }
         ContractKind::Compatibility => {
             let manifest: CompatibilityManifestV1 = serde_json::from_slice(bytes)?;
             validate_compatibility(&manifest, repo_root)
@@ -1118,6 +1166,98 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
     }
     invalid_project_secret_namespaces += psn_crossfield_files.len();
 
+    let fe_root = root.join("schemas/fixtures/failure-envelope-v1");
+    let (valid_failure_envelopes, mut invalid_failure_envelopes) = check_suite(
+        "failure-envelope",
+        &fe_root.join("valid"),
+        &fe_root.join("invalid"),
+        ContractKind::FailureEnvelope,
+        &mut failures,
+    )?;
+    let fe_cf = json_files(&fe_root.join("crossfield-invalid"))?;
+    if fe_cf.is_empty() {
+        failures.push("failure-envelope-crossfield: no fixtures found".to_string());
+    }
+    for path in &fe_cf {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::FailureEnvelope, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID failure-envelope-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_failure_envelopes += fe_cf.len();
+
+    let ane_root = root.join("schemas/fixtures/acp-normalised-event-v1");
+    let (valid_acp_normalised_events, mut invalid_acp_normalised_events) = check_suite(
+        "acp-normalised-event",
+        &ane_root.join("valid"),
+        &ane_root.join("invalid"),
+        ContractKind::AcpNormalisedEvent,
+        &mut failures,
+    )?;
+    let ane_cf = json_files(&ane_root.join("crossfield-invalid"))?;
+    if ane_cf.is_empty() {
+        failures.push("acp-normalised-event-crossfield: no fixtures found".to_string());
+    }
+    for path in &ane_cf {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::AcpNormalisedEvent, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID acp-normalised-event-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_acp_normalised_events += ane_cf.len();
+
+    let is_root = root.join("schemas/fixtures/interaction-sink-v1");
+    let (valid_interaction_sinks, mut invalid_interaction_sinks) = check_suite(
+        "interaction-sink",
+        &is_root.join("valid"),
+        &is_root.join("invalid"),
+        ContractKind::InteractionSink,
+        &mut failures,
+    )?;
+    let is_cf = json_files(&is_root.join("crossfield-invalid"))?;
+    if is_cf.is_empty() {
+        failures.push("interaction-sink-crossfield: no fixtures found".to_string());
+    }
+    for path in &is_cf {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::InteractionSink, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID interaction-sink-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_interaction_sinks += is_cf.len();
+
+    let ved_root = root.join("schemas/fixtures/vendor-extension-display-v1");
+    let (valid_vendor_extension_displays, mut invalid_vendor_extension_displays) = check_suite(
+        "vendor-extension-display",
+        &ved_root.join("valid"),
+        &ved_root.join("invalid"),
+        ContractKind::VendorExtensionDisplay,
+        &mut failures,
+    )?;
+    let ved_cf = json_files(&ved_root.join("crossfield-invalid"))?;
+    if ved_cf.is_empty() {
+        failures.push("vendor-extension-display-crossfield: no fixtures found".to_string());
+    }
+    for path in &ved_cf {
+        let bytes = read_bounded(File::open(path)?)?;
+        if validate_bytes(ContractKind::VendorExtensionDisplay, &bytes, None).is_ok() {
+            failures.push(format!(
+                "INVALID vendor-extension-display-crossfield unexpectedly passed ({})",
+                path.display()
+            ));
+        }
+    }
+    invalid_vendor_extension_displays += ved_cf.len();
+
     let compat_path = root.join("compatibility.json");
     let compat_bytes = read_bounded(File::open(&compat_path)?)?;
     let compatibility_ok =
@@ -1160,6 +1300,14 @@ pub fn check_repo(root: &Path) -> Result<RepoCheckSummary, ValidatorError> {
         invalid_app_identities,
         valid_project_secret_namespaces,
         invalid_project_secret_namespaces,
+        valid_failure_envelopes,
+        invalid_failure_envelopes,
+        valid_acp_normalised_events,
+        invalid_acp_normalised_events,
+        valid_interaction_sinks,
+        invalid_interaction_sinks,
+        valid_vendor_extension_displays,
+        invalid_vendor_extension_displays,
         compatibility_ok,
     })
 }

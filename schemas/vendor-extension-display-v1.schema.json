@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-foundry/schemas/vendor-extension-display-v1.schema.json",
+  "title": "Agent Foundry Vendor Extension Display (v1)",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for VendorExtensionDisplayV1 (agent-foundry.vendor-extension-display.v1). Encodes the non-negotiable invariant that pending_question and terminal_failure are never hidden even in hidden (Zen) mode.",
+  "$ref": "#/$defs/VendorExtensionDisplayV1",
+  "$defs": {
+    "VendorExtensionDisplayMode": {
+      "type": "string",
+      "enum": [
+        "hidden",
+        "collapsed_after_done",
+        "expanded"
+      ]
+    },
+    "ExtensionVisibilityState": {
+      "type": "string",
+      "enum": [
+        "hidden",
+        "collapsed",
+        "expanded"
+      ]
+    },
+    "VisibilityRulesV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pending_question",
+        "terminal_failure",
+        "vendor_extensions_in_progress",
+        "vendor_extensions_after_done"
+      ],
+      "properties": {
+        "pending_question": {
+          "type": "string",
+          "const": "always_visible"
+        },
+        "terminal_failure": {
+          "type": "string",
+          "const": "always_visible"
+        },
+        "vendor_extensions_in_progress": {
+          "$ref": "#/$defs/ExtensionVisibilityState"
+        },
+        "vendor_extensions_after_done": {
+          "$ref": "#/$defs/ExtensionVisibilityState"
+        }
+      }
+    },
+    "VendorExtensionDisplayV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "vendorExtensionDisplayMode",
+        "visibilityRules"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "agent-foundry.vendor-extension-display.v1"
+        },
+        "vendorExtensionDisplayMode": {
+          "$ref": "#/$defs/VendorExtensionDisplayMode"
+        },
+        "visibilityRules": {
+          "$ref": "#/$defs/VisibilityRulesV1"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "vendorExtensionDisplayMode": {
+                "const": "hidden"
+              }
+            },
+            "required": [
+              "vendorExtensionDisplayMode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "visibilityRules": {
+                "properties": {
+                  "vendor_extensions_in_progress": {
+                    "const": "hidden"
+                  },
+                  "vendor_extensions_after_done": {
+                    "const": "hidden"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "vendorExtensionDisplayMode": {
+                "const": "collapsed_after_done"
+              }
+            },
+            "required": [
+              "vendorExtensionDisplayMode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "visibilityRules": {
+                "properties": {
+                  "vendor_extensions_after_done": {
+                    "const": "collapsed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "vendorExtensionDisplayMode": {
+                "const": "expanded"
+              }
+            },
+            "required": [
+              "vendorExtensionDisplayMode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "visibilityRules": {
+                "properties": {
+                  "vendor_extensions_in_progress": {
+                    "const": "expanded"
+                  },
+                  "vendor_extensions_after_done": {
+                    "const": "expanded"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+  "eventId": "evt-003",
+  "eventKind": "vendor.extension.unrecognised",
+  "sessionId": "sess-001",
+  "turnId": "turn-003",
+  "occurredAt": "2027-01-01T10:07:00Z",
+  "harnessName": "claude",
+  "payload": "{\"_vendor_acme_ping\":true}",
+  "payloadTruncated": false,
+  "failure": null,
+  "telemetry": {
+    "vendorPrefix": "_vendor_acme",
+    "frameType": "_vendor_acme_ping",
+    "reason": "unrecognised vendor extension frame preserved as telemetry",
+    "validationError": null,
+    "harnessName": "claude",
+    "sessionId": "sess-001",
+    "byteSize": 26
+  }
+}

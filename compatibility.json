@@ -76,6 +76,30 @@
       "schemaPath": "schemas/project-secret-namespace-v1.schema.json",
       "specPath": "specs/project-secret-namespace-v1.md"
     },
+    "failure-envelope-v1": {
+      "schemaVersion": "agent-foundry.failure-envelope.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/failure-envelope-v1.schema.json",
+      "specPath": "specs/failure-envelope-v1.md"
+    },
+    "acp-normalised-event-v1": {
+      "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/acp-normalised-event-v1.schema.json",
+      "specPath": "specs/acp-normalised-event-v1.md"
+    },
+    "interaction-sink-v1": {
+      "schemaVersion": "agent-foundry.interaction-sink.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/interaction-sink-v1.schema.json",
+      "specPath": "specs/interaction-sink-v1.md"
+    },
+    "vendor-extension-display-v1": {
+      "schemaVersion": "agent-foundry.vendor-extension-display.v1",
+      "version": "1.0.0",
+      "schemaPath": "schemas/vendor-extension-display-v1.schema.json",
+      "specPath": "specs/vendor-extension-display-v1.md"
+    },
     "compatibility-v1": {
       "schemaVersion": "agent-foundry.compatibility.v1",
       "version": "1.0.0",

@@ -1,0 +1,13 @@
+[package]
+name = "foundry-acp-normaliser"
+description = "Canonical ACP normalisation layer, failure envelopes, versioned agent quirk profiles, and vendor extension display policies for Agent Foundry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "host",
+  "stage": "mid_stream",
+  "category": "oom_kill",
+  "turnAccepted": true,
+  "retryable": false,
+  "exitCode": 137,
+  "signal": "SIGKILL",
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "container memory limit exceeded; process terminated by SIGKILL",
+  "boundedStderr": "Killed"
+}

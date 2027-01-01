@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "agent-foundry.failure-envelope.v1",
+  "origin": "tool",
+  "stage": "mid_stream",
+  "category": "tool_error",
+  "turnAccepted": true,
+  "retryable": false,
+  "exitCode": 1,
+  "signal": null,
+  "httpStatus": null,
+  "resetAt": null,
+  "reason": "shell command exited with code 1",
+  "boundedStderr": null,
+  "extraField": true
+}
