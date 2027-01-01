@@ -93,7 +93,10 @@ pub const fn is_transition_allowed(from: Option<DeliveryState>, to: DeliveryStat
                 Some(DeliveryState::Queued),
                 DeliveryState::Steering | DeliveryState::Committed | DeliveryState::Failed,
             )
-            | (Some(DeliveryState::Steering), DeliveryState::Committed)
+            | (
+                Some(DeliveryState::Steering),
+                DeliveryState::Committed | DeliveryState::Queued,
+            )
             | (Some(DeliveryState::Failed), DeliveryState::Sending)
     )
 }
@@ -111,6 +114,8 @@ pub struct MessageDeliveryEnvelopeV1 {
     pub queue_position: Option<u64>,
     pub failure_reason: Option<String>,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_by_model_step: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for MessageDeliveryEnvelopeV1 {
@@ -140,6 +145,7 @@ impl<'de> Deserialize<'de> for MessageDeliveryEnvelopeV1 {
                 let mut queue_position: Option<Option<u64>> = None;
                 let mut failure_reason: Option<Option<String>> = None;
                 let mut updated_at: Option<String> = None;
+                let mut consumed_by_model_step: Option<Option<String>> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -197,6 +203,12 @@ impl<'de> Deserialize<'de> for MessageDeliveryEnvelopeV1 {
                             }
                             updated_at = Some(map.next_value()?);
                         }
+                        "consumedByModelStep" => {
+                            if consumed_by_model_step.is_some() {
+                                return Err(de::Error::duplicate_field("consumedByModelStep"));
+                            }
+                            consumed_by_model_step = Some(map.next_value()?);
+                        }
                         _ => {
                             return Err(de::Error::custom("unexpected field in envelope"));
                         }
@@ -220,6 +232,7 @@ impl<'de> Deserialize<'de> for MessageDeliveryEnvelopeV1 {
                     failure_reason: failure_reason
                         .ok_or_else(|| de::Error::missing_field("failureReason"))?,
                     updated_at: updated_at.ok_or_else(|| de::Error::missing_field("updatedAt"))?,
+                    consumed_by_model_step: consumed_by_model_step.flatten(),
                 })
             }
         }
@@ -507,6 +520,11 @@ pub fn validate_envelope(envelope: &MessageDeliveryEnvelopeV1) -> Result<(), Val
     validate_optional_non_empty(&envelope.message_id, "messageId", &mut v);
     validate_optional_non_empty(&envelope.bound_run_id, "boundRunId", &mut v);
     validate_optional_non_empty(&envelope.failure_reason, "failureReason", &mut v);
+    validate_optional_non_empty(
+        &envelope.consumed_by_model_step,
+        "consumedByModelStep",
+        &mut v,
+    );
 
     if let Some(pos) = envelope.queue_position
         && pos < 1
@@ -531,6 +549,9 @@ pub fn validate_envelope(envelope: &MessageDeliveryEnvelopeV1) -> Result<(), Val
             if envelope.failure_reason.is_some() {
                 v.push("sending requires failureReason to be null".to_string());
             }
+            if envelope.consumed_by_model_step.is_some() {
+                v.push("sending requires consumedByModelStep to be null".to_string());
+            }
         }
         DeliveryState::Queued => {
             if !envelope.message_id.as_deref().is_some_and(is_non_empty) {
@@ -547,6 +568,9 @@ pub fn validate_envelope(envelope: &MessageDeliveryEnvelopeV1) -> Result<(), Val
             }
             if envelope.failure_reason.is_some() {
                 v.push("queued requires failureReason to be null".to_string());
+            }
+            if envelope.consumed_by_model_step.is_some() {
+                v.push("queued requires consumedByModelStep to be null".to_string());
             }
         }
         DeliveryState::Steering | DeliveryState::Committed => {
@@ -579,6 +603,9 @@ pub fn validate_envelope(envelope: &MessageDeliveryEnvelopeV1) -> Result<(), Val
             }
             if !envelope.failure_reason.as_deref().is_some_and(is_non_empty) {
                 v.push("failed requires non-empty failureReason".to_string());
+            }
+            if envelope.consumed_by_model_step.is_some() {
+                v.push("failed requires consumedByModelStep to be null".to_string());
             }
         }
     }
@@ -780,8 +807,16 @@ impl ThreadDeliveryCoordinator {
         Ok(())
     }
 
-    /// Atomically closes the active run and commits every `steering` message
-    /// bound to it, preserving exact `boundRunId` and `sequenceOrdinal`.
+    /// Atomically closes the active run:
+    /// - Every `steering` message bound to `run_id` that has been acknowledged
+    ///   as consumed by a model step (`consumed_by_model_step.is_some()`) is
+    ///   transitioned to `committed`, preserving exact `boundRunId` and
+    ///   `sequenceOrdinal`.
+    /// - Every `steering` message bound to `run_id` that was NOT consumed by a
+    ///   model step (`consumed_by_model_step.is_none()`) is automatically
+    ///   requeued to the front of the FIFO queue lane (`steering -> queued`,
+    ///   clearing `boundRunId` and `sequenceOrdinal` so it will start a
+    ///   follow-up turn and never be silently dropped or falsely committed).
     pub fn complete_run(
         &self,
         run_id: &str,
@@ -804,7 +839,7 @@ impl ThreadDeliveryCoordinator {
         }
         st.active_run = None;
 
-        let mut to_commit: Vec<(u64, String)> = st
+        let mut bound_steering: Vec<(u64, String, bool)> = st
             .messages
             .values()
             .filter(|env| {
@@ -815,22 +850,124 @@ impl ThreadDeliveryCoordinator {
                 (
                     env.sequence_ordinal.unwrap_or(0),
                     env.client_message_id.clone(),
+                    env.consumed_by_model_step.is_some(),
                 )
             })
             .collect();
-        to_commit.sort_by_key(|(ord, _)| *ord);
+        bound_steering.sort_by_key(|(ord, _, _)| *ord);
 
-        let mut events = Vec::with_capacity(to_commit.len());
-        for (_, cmsg_id) in to_commit {
-            let Some(env) = st.messages.get_mut(&cmsg_id) else {
-                continue;
-            };
-            env.delivery_state = DeliveryState::Committed;
-            env.updated_at = now.clone();
-            let snapshot = env.clone();
-            events.push(st.make_event(Some(DeliveryState::Steering), snapshot, now.clone()));
+        let mut events = Vec::with_capacity(bound_steering.len());
+        let mut requeue_ids = Vec::new();
+        for (_, cmsg_id, consumed) in bound_steering {
+            if consumed {
+                let Some(env) = st.messages.get_mut(&cmsg_id) else {
+                    continue;
+                };
+                env.delivery_state = DeliveryState::Committed;
+                env.updated_at = now.clone();
+                let snapshot = env.clone();
+                events.push(st.make_event(Some(DeliveryState::Steering), snapshot, now.clone()));
+            } else {
+                requeue_ids.push(cmsg_id);
+            }
+        }
+
+        // Preserve original ordinal order at the front of the FIFO queue so
+        // unconsumed steers execute before later queued messages.
+        for cmsg_id in requeue_ids.iter().rev() {
+            if !st.queue.iter().any(|id| id == cmsg_id) {
+                st.queue.push_front(cmsg_id.clone());
+            }
+        }
+        for cmsg_id in &requeue_ids {
+            if let Some(env) = st.messages.get_mut(cmsg_id) {
+                env.delivery_state = DeliveryState::Queued;
+                env.bound_run_id = None;
+                env.sequence_ordinal = None;
+                env.consumed_by_model_step = None;
+                env.updated_at = now.clone();
+            }
+        }
+        st.reindex_queue();
+        for cmsg_id in requeue_ids {
+            if let Some(snapshot) = st.messages.get(&cmsg_id).cloned() {
+                events.push(st.make_event(Some(DeliveryState::Steering), snapshot, now.clone()));
+            }
         }
         Ok(events)
+    }
+
+    /// Marks a `steering` message bound to `run_id` as actually consumed by a
+    /// model step (`consumed_by_model_step = Some(step_id)`).
+    ///
+    /// This watermark is distinct from server acknowledgement or transcript
+    /// persistence. Only messages marked consumed will transition to
+    /// `committed` when `complete_run` executes; unconsumed steers are
+    /// automatically requeued for a follow-up turn.
+    pub fn mark_consumed_by_model_step(
+        &self,
+        client_message_id: &str,
+        run_id: &str,
+        model_step_id: impl Into<String>,
+        now_rfc3339: impl Into<String>,
+    ) -> Result<MessageDeliveryEnvelopeV1, CoordinatorError> {
+        let model_step_id = model_step_id.into();
+        let now = now_rfc3339.into();
+        if !is_non_empty(run_id) {
+            return Err(CoordinatorError::InvalidArgument(
+                "run_id must be non-empty".to_string(),
+            ));
+        }
+        if !is_non_empty(&model_step_id) {
+            return Err(CoordinatorError::InvalidArgument(
+                "model_step_id must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&now) {
+            return Err(CoordinatorError::InvalidArgument(
+                "updated_at must be valid RFC 3339".to_string(),
+            ));
+        }
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| CoordinatorError::LockPoisoned)?;
+        let env = st
+            .messages
+            .get_mut(client_message_id)
+            .ok_or_else(|| CoordinatorError::MessageNotFound(client_message_id.to_string()))?;
+
+        if env.delivery_state != DeliveryState::Steering {
+            return Err(CoordinatorError::ForbiddenTransition {
+                client_message_id: client_message_id.to_string(),
+                from: Some(env.delivery_state),
+                to: DeliveryState::Steering,
+            });
+        }
+        if env.bound_run_id.as_deref() != Some(run_id) {
+            return Err(CoordinatorError::RunNotActive {
+                run_id: run_id.to_string(),
+            });
+        }
+        env.consumed_by_model_step = Some(model_step_id);
+        env.updated_at = now;
+        Ok(env.clone())
+    }
+
+    /// Returns `true` if any `queued` message is waiting for a follow-up turn.
+    pub fn has_pending_follow_up(&self) -> bool {
+        self.state.lock().is_ok_and(|st| !st.queue.is_empty())
+    }
+
+    /// Pops the next FIFO `queued` message for starting a follow-up turn,
+    /// returning its envelope snapshot without removing it from tracking.
+    ///
+    /// Callers should start the new run via [`Self::begin_run`] and then call
+    /// [`Self::promote_queued_to_steering`] on the returned `client_message_id`.
+    pub fn next_follow_up(&self) -> Option<MessageDeliveryEnvelopeV1> {
+        let st = self.state.lock().ok()?;
+        let id = st.queue.front()?;
+        st.messages.get(id).cloned()
     }
 
     /// Optimistically submits a new message locally (`null -> sending`).
@@ -873,6 +1010,7 @@ impl ThreadDeliveryCoordinator {
             queue_position: None,
             failure_reason: None,
             updated_at: now.clone(),
+            consumed_by_model_step: None,
         };
         st.messages.insert(client_message_id, env.clone());
         let evt = st.make_event(None, env.clone(), now);
@@ -944,6 +1082,7 @@ impl ThreadDeliveryCoordinator {
                 queue_position: None,
                 failure_reason: None,
                 updated_at: now.clone(),
+                consumed_by_model_step: None,
             }
         } else {
             st.queue.push_back(client_message_id.to_string());
@@ -958,6 +1097,7 @@ impl ThreadDeliveryCoordinator {
                 queue_position: Some(queue_pos),
                 failure_reason: None,
                 updated_at: now.clone(),
+                consumed_by_model_step: None,
             }
         };
 
@@ -1018,6 +1158,7 @@ impl ThreadDeliveryCoordinator {
             queue_position: None,
             failure_reason: None,
             updated_at: now.clone(),
+            consumed_by_model_step: None,
         };
         st.messages
             .insert(client_message_id.to_string(), updated.clone());
@@ -1081,6 +1222,7 @@ impl ThreadDeliveryCoordinator {
                     queue_position: None,
                     failure_reason: None,
                     updated_at: now.clone(),
+                    consumed_by_model_step: None,
                 }
             }
             DeliveryState::Sending => {
@@ -1102,6 +1244,7 @@ impl ThreadDeliveryCoordinator {
                     queue_position: None,
                     failure_reason: None,
                     updated_at: now.clone(),
+                    consumed_by_model_step: None,
                 }
             }
             DeliveryState::Committed | DeliveryState::Failed => unreachable!(),
@@ -1163,6 +1306,7 @@ impl ThreadDeliveryCoordinator {
             queue_position: None,
             failure_reason: Some(reason),
             updated_at: now.clone(),
+            consumed_by_model_step: None,
         };
         st.messages
             .insert(client_message_id.to_string(), updated.clone());
@@ -1209,6 +1353,7 @@ impl ThreadDeliveryCoordinator {
             queue_position: None,
             failure_reason: None,
             updated_at: now.clone(),
+            consumed_by_model_step: None,
         };
         st.messages
             .insert(client_message_id.to_string(), updated.clone());

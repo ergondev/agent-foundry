@@ -234,7 +234,7 @@ ALLOWED_TRANSITIONS: dict[str | None, frozenset[str]] = {
     None: frozenset({"sending"}),
     "sending": frozenset({"queued", "steering", "committed", "failed"}),
     "queued": frozenset({"steering", "committed", "failed"}),
-    "steering": frozenset({"committed"}),
+    "steering": frozenset({"committed", "queued"}),
     "failed": frozenset({"sending"}),
     "committed": frozenset(),
 }
@@ -324,7 +324,8 @@ def validate_envelope_stdlib(data: object) -> list[str]:
 
     keys = set(data.keys())
     missing = REQUIRED_ENVELOPE_FIELDS - keys
-    extra = keys - REQUIRED_ENVELOPE_FIELDS
+    allowed_envelope_fields = REQUIRED_ENVELOPE_FIELDS | {"consumedByModelStep"}
+    extra = keys - allowed_envelope_fields
     if missing:
         errors.append(f"missing required fields: {sorted(missing)}")
     if extra:
@@ -351,6 +352,7 @@ def validate_envelope_stdlib(data: object) -> list[str]:
     seq_ord = data["sequenceOrdinal"]
     queue_pos = data["queuePosition"]
     failure_reason = data["failureReason"]
+    consumed_step = data.get("consumedByModelStep")
 
     if msg_id is not None and not is_non_empty_str(msg_id):
         errors.append("messageId must be null or a non-empty non-whitespace string")
@@ -362,11 +364,15 @@ def validate_envelope_stdlib(data: object) -> list[str]:
         errors.append("queuePosition must be null or a uint64 integer >= 1")
     if failure_reason is not None and not is_non_empty_str(failure_reason):
         errors.append("failureReason must be null or a non-empty non-whitespace string")
+    if consumed_step is not None and not is_non_empty_str(consumed_step):
+        errors.append("consumedByModelStep must be null or a non-empty non-whitespace string")
 
     if state == "sending":
         for field in ("messageId", "boundRunId", "sequenceOrdinal", "queuePosition", "failureReason"):
             if data[field] is not None:
                 errors.append(f"sending requires {field} to be null")
+        if consumed_step is not None:
+            errors.append("sending requires consumedByModelStep to be null")
     elif state == "queued":
         if not is_non_empty_str(msg_id):
             errors.append("queued requires non-empty messageId")
@@ -378,6 +384,8 @@ def validate_envelope_stdlib(data: object) -> list[str]:
             errors.append("queued requires queuePosition >= 1")
         if failure_reason is not None:
             errors.append("queued requires failureReason to be null")
+        if consumed_step is not None:
+            errors.append("queued requires consumedByModelStep to be null")
     elif state in ("steering", "committed"):
         if not is_non_empty_str(msg_id):
             errors.append(f"{state} requires non-empty messageId")
@@ -398,6 +406,8 @@ def validate_envelope_stdlib(data: object) -> list[str]:
             errors.append("failed requires queuePosition to be null")
         if not is_non_empty_str(failure_reason):
             errors.append("failed requires non-empty failureReason")
+        if consumed_step is not None:
+            errors.append("failed requires consumedByModelStep to be null")
 
     return errors
 

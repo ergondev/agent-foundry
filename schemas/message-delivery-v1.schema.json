@@ -94,6 +94,13 @@
           "type": "string",
           "format": "date-time",
           "description": "RFC 3339 timestamp of the latest state update."
+        },
+        "consumedByModelStep": {
+          "anyOf": [
+            { "$ref": "#/$defs/NonEmptyString" },
+            { "type": "null" }
+          ],
+          "description": "Optional identifier of the model step that actually consumed this message. Non-null only when deliveryState is steering or committed and a model step has acknowledged consuming the message."
         }
       },
       "allOf": [
@@ -108,7 +115,8 @@
               "boundRunId": { "type": "null" },
               "sequenceOrdinal": { "type": "null" },
               "queuePosition": { "type": "null" },
-              "failureReason": { "type": "null" }
+              "failureReason": { "type": "null" },
+              "consumedByModelStep": { "type": "null" }
             }
           }
         },
@@ -123,7 +131,8 @@
               "boundRunId": { "type": "null" },
               "sequenceOrdinal": { "type": "null" },
               "queuePosition": { "$ref": "#/$defs/QueuePosition" },
-              "failureReason": { "type": "null" }
+              "failureReason": { "type": "null" },
+              "consumedByModelStep": { "type": "null" }
             }
           }
         },
@@ -173,7 +182,8 @@
               "boundRunId": { "type": "null" },
               "sequenceOrdinal": { "type": "null" },
               "queuePosition": { "type": "null" },
-              "failureReason": { "$ref": "#/$defs/NonEmptyString" }
+              "failureReason": { "$ref": "#/$defs/NonEmptyString" },
+              "consumedByModelStep": { "type": "null" }
             }
           }
         }
@@ -268,7 +278,9 @@
           },
           "then": {
             "properties": {
-              "toState": { "const": "committed" }
+              "toState": {
+                "enum": ["committed", "queued"]
+              }
             }
           }
         },

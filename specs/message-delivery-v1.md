@@ -36,6 +36,7 @@ A user message MUST occupy exactly one of the five canonical states below.
 - `queuePosition`: One-based `uint64` integer (`1` to `18446744073709551615`) indicating FIFO position in the thread queue lane. MUST be present only in `queued`. MUST be `null` in all other states.
 - `failureReason`: Human-readable non-empty error summary (`\S`). MUST be present only in `failed`. MUST be `null` in all other states.
 - `updatedAt`: RFC 3339 date-time string with timezone designator.
+- `consumedByModelStep`: Optional identifier of the model step that actually consumed the message (non-empty string `\S` or `null`). Distinct from server acknowledgement, attachment, or transcript persistence. MAY be non-null only in `steering` and `committed`; MUST be `null` (or omitted) in `sending`, `queued`, and `failed`.
 
 ## 3. Allowed Transitions
 
@@ -51,7 +52,8 @@ stateDiagram-v2
     queued --> steering
     queued --> committed
     queued --> failed
-    steering --> committed
+    steering --> committed: consumed by model step
+    steering --> queued: unconsumed at run completion (auto-requeue)
     failed --> sending: explicit user retry
     committed --> [*]
 ```
@@ -61,7 +63,7 @@ stateDiagram-v2
 | `null` (initial) | `sending` | User submits a new message locally. |
 | `sending` | `queued`, `steering`, `committed`, `failed` | Server acknowledges, injects, commits, or rejects the submit. Transport failure produces `failed`. |
 | `queued` | `steering`, `committed`, `failed` | Scheduler promotes the queued message into a steering window, commits it to the next run, or fails it. |
-| `steering` | `committed` | Bound run finalises the turn containing the injected message. |
+| `steering` | `committed`, `queued` | Bound run finalises the turn: transitions to `committed` if consumed by a model step (`consumedByModelStep != null`), or automatically requeues to `queued` if unconsumed (`consumedByModelStep == null`). |
 | `failed` | `sending` | Explicit user retry only. Automatic silent retries MUST NOT mutate the state to `sending` without keeping idempotency semantics. |
 | `committed` | None | Terminal state. Reverse transitions are forbidden. |
 
@@ -69,7 +71,7 @@ stateDiagram-v2
 
 - Any transition out of `committed` is forbidden.
 - Direct `failed` -> `queued`, `failed` -> `steering`, or `failed` -> `committed` transitions without passing through `sending` on explicit user retry are forbidden.
-- Direct `steering` -> `queued` or `steering` -> `failed` transitions are forbidden because the message is already bound to a run and `sequenceOrdinal`.
+- Direct `steering` -> `failed` transitions are forbidden because the message is already acknowledged by the server. `steering` -> `queued` is permitted **only** when a run completes without consuming the steer (requeuing it to the front of the FIFO queue for a follow-up turn).
 
 ## 4. Wire Contracts
 
@@ -149,6 +151,16 @@ Every thread MUST serialise `steer` attempts against `run_complete` transitions 
 
 Once a message binds to `(boundRunId, sequenceOrdinal)` upon entering `steering` or `committed`:
 
-- `boundRunId` and `sequenceOrdinal` MUST NOT be rewritten, reassigned, or reused.
+- `boundRunId` and `sequenceOrdinal` MUST NOT be rewritten, reassigned, or reused while the message remains in `steering` or `committed`.
 - Clients MUST sort bound messages strictly by `sequenceOrdinal` ascending.
 - Moving a message from `steering` to `committed` MUST preserve its exact `boundRunId` and `sequenceOrdinal`, eliminating transcript reordering and scroll jumps.
+
+### 5.4 Zero-Dropped-Steer Delivery Invariant
+
+Every accepted user message or steer MUST have an explicit model-step consumption watermark (`consumedByModelStep`) distinct from server acknowledgement, attachment, or transcript persistence.
+
+- When a run completes (`complete_run`), only `steering` messages with a non-null `consumedByModelStep` transition to `committed`.
+- Any `steering` message whose `consumedByModelStep` is `null` when the run finishes MUST be automatically requeued (`steering` -> `queued`, clearing `boundRunId` and `sequenceOrdinal`) at the front of the FIFO queue lane so a follow-up turn is started. This covers all three race windows:
+  1. **Text-only model step:** steer arrives with no subsequent tool boundary in the active run.
+  2. **Final output emission:** steer arrives after final text is emitted and before post-turn hooks complete.
+  3. **Post-turn Stop hook evaluation / retry / teardown:** steer arrives during Stop-hook execution. If a Stop hook blocks and retries a new model step that *does* consume the steer (advancing `consumedByModelStep`), the message transitions to `committed` and MUST NOT be duplicated as a follow-up turn.
