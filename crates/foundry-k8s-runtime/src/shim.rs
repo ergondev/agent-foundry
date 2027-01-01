@@ -258,9 +258,10 @@ pub fn plan_shim_invocation_with_cwd(
     let (mut plain_env, mut secret_env) =
         classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
 
-    // Project `opencode` inline config JSON into `/run/foundry-secrets/opencode.json`
-    // (`0400`, read-only via the per-session Secret) and strip the raw env vars so
-    // embedded gateway tokens never appear in Pod env.
+    // Project `opencode` inline config JSON into `/etc/opencode/opencode.json`
+    // (`0400`, read-only managed config mounted from the per-session Secret, which
+    // OpenCode loads last so a repo's `opencode.json` cannot override it) and strip
+    // the raw env vars so embedded gateway tokens never appear in Pod env.
     if let Some(opencode_json) =
         resolve_opencode_config_projection(&provider, env).map_err(ShimError::ScrubRejected)?
     {
@@ -839,6 +840,19 @@ mod tests {
                 .iter()
                 .any(|e| e["name"] == "OPENCODE_CONFIG" && e["value"] == OPENCODE_CONFIG_MOUNT_PATH)
         );
+        assert_eq!(OPENCODE_CONFIG_MOUNT_PATH, "/etc/opencode/opencode.json");
+        let mounts = pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        let managed_mount = mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-opencode-config")
+            .expect("managed /etc/opencode mount present");
+        assert_eq!(
+            managed_mount["mountPath"],
+            serde_json::json!("/etc/opencode")
+        );
+        assert_eq!(managed_mount["readOnly"], serde_json::json!(true));
 
         let secrets = mock.deleted_secrets();
         assert_eq!(secrets.len(), 1);

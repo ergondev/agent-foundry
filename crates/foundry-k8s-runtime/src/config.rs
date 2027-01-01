@@ -405,7 +405,7 @@ pub(crate) fn is_dns1123_subdomain(s: &str) -> bool {
 /// - Must not contain whitespace, NUL, or shell metacharacters.
 /// - Must use `https://`, `http://` (only when `allow_insecure_http` is `true`),
 ///   or `file:///...` (for an in-pod mounted path).
-/// - Must not embed plaintext credentials (userinfo `user:pass@host`) in the URL.
+/// - Must not embed plaintext credentials (userinfo `user:pass@host` or secret query parameters) in the URL.
 pub fn validate_workspace_git_url(raw: &str, allow_insecure_http: bool) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -435,6 +435,12 @@ pub fn validate_workspace_git_url(raw: &str, allow_insecure_http: bool) -> Resul
             )
     }) {
         return Err("workspaceGitUrl contains forbidden shell or control characters".to_string());
+    }
+    if crate::scrub::value_has_embedded_credentials(trimmed) {
+        return Err(
+            "workspaceGitUrl must not embed plaintext credentials or secret query parameters; use FOUNDRY_WORKSPACE_GIT_TOKEN"
+                .to_string(),
+        );
     }
     let parsed = url::Url::parse(trimmed)
         .map_err(|e| format!("workspaceGitUrl must be a valid URL: {e}"))?;
@@ -586,6 +592,9 @@ mod tests {
         for bad in [
             "-u/bin/sh",
             "https://user:pass@github.com/org/repo.git",
+            "https://gitlab.example.com/org/repo.git?private_token=glpat-secret",
+            "https://github.com/org/repo.git?access_token=ghp_1234567890",
+            "http://git.example.com/repo.git?api_key=secret",
             "https://github.com/org/repo.git;id",
             "ssh://git@github.com/org/repo.git",
             "file:///run/../etc/passwd",
