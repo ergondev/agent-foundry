@@ -23,5 +23,6 @@ pub use backend::KubernetesPodBackend;
 pub use config::K8sRuntimeConfig;
 pub use k8s_client::{ExecOutcome, K8sTransport, LiveK8sTransport, MockK8sTransport};
 pub use pod_spec::{
-    SessionManifests, build_session_manifests, deterministic_pod_name, deterministic_secret_name,
+    ProjectedSecretMount, SessionManifests, build_session_manifests, deterministic_pod_name,
+    deterministic_secret_name,
 };
