@@ -212,7 +212,7 @@ pub fn is_blocked_env_var(name: &str) -> bool {
 /// Returns true if a URL or plain value contains embedded credentials (userinfo,
 /// sensitive query parameters, or inline credential tokens) and must therefore be
 /// routed into `secret_env` rather than plaintext `env`.
-fn value_has_embedded_credentials(val: &str) -> bool {
+pub(crate) fn value_has_embedded_credentials(val: &str) -> bool {
     if let Ok(parsed) = Url::parse(val) {
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return true;

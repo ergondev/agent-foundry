@@ -33,6 +33,8 @@ const CHANNEL_STDERR: u8 = 2;
 const CHANNEL_ERROR: u8 = 3;
 const CHANNEL_CLOSE: u8 = 255;
 
+use crate::pod_spec::LAUNCH_ID_ANNOTATION;
+
 /// Outcome of an attached interactive Pod execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
@@ -48,6 +50,14 @@ pub struct PodStatusSnapshot {
     pub container_exit_code: Option<i32>,
     pub reason: Option<String>,
     pub session_id_annotation: Option<String>,
+    pub launch_id_annotation: Option<String>,
+}
+
+/// Minimal Secret metadata snapshot used for ownership verification before deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMetaSnapshot {
+    pub uid: Option<String>,
+    pub launch_id_annotation: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -58,7 +68,13 @@ pub trait K8sTransport: Send + Sync {
         &'a self,
         namespace: &'a str,
         secret: &'a Value,
-    ) -> BoxFuture<'a, Result<(), SessionError>>;
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>>;
+
+    fn get_secret<'a>(
+        &'a self,
+        namespace: &'a str,
+        secret_name: &'a str,
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>>;
 
     fn patch_secret_owner<'a>(
         &'a self,
@@ -72,6 +88,7 @@ pub trait K8sTransport: Send + Sync {
         &'a self,
         namespace: &'a str,
         secret_name: &'a str,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>>;
 
     fn create_pod<'a>(
@@ -91,6 +108,7 @@ pub trait K8sTransport: Send + Sync {
         namespace: &'a str,
         pod_name: &'a str,
         grace_period_secs: i64,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>>;
 
     fn attach_stdio<'a>(
@@ -309,7 +327,7 @@ impl K8sTransport for LiveK8sTransport {
         &'a self,
         namespace: &'a str,
         secret: &'a Value,
-    ) -> BoxFuture<'a, Result<(), SessionError>> {
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>> {
         Box::pin(async move {
             validate_k8s_path_segment("namespace", namespace)?;
             let url = format!("{}/api/v1/namespaces/{namespace}/secrets", self.api_base);
@@ -329,7 +347,49 @@ impl K8sTransport for LiveK8sTransport {
                     truncate_err(&body)
                 )));
             }
-            Ok(())
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| SessionError::Backend(format!("invalid create_secret JSON: {e}")))?;
+            Ok(parse_secret_meta(&body))
+        })
+    }
+
+    fn get_secret<'a>(
+        &'a self,
+        namespace: &'a str,
+        secret_name: &'a str,
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>> {
+        Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
+            validate_k8s_path_segment("secret_name", secret_name)?;
+            let url = format!(
+                "{}/api/v1/namespaces/{namespace}/secrets/{secret_name}",
+                self.api_base
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .headers(self.auth_headers()?)
+                .send()
+                .await
+                .map_err(|e| SessionError::Backend(format!("K8s get_secret failed: {e}")))?;
+            if resp.status().as_u16() == 404 {
+                return Err(SessionError::NotFound(secret_name.to_string()));
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(SessionError::Backend(format!(
+                    "K8s get_secret HTTP {status}: {}",
+                    truncate_err(&body)
+                )));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| SessionError::Backend(format!("invalid get_secret JSON: {e}")))?;
+            Ok(parse_secret_meta(&body))
         })
     }
 
@@ -391,6 +451,7 @@ impl K8sTransport for LiveK8sTransport {
         &'a self,
         namespace: &'a str,
         secret_name: &'a str,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             validate_k8s_path_segment("namespace", namespace)?;
@@ -399,14 +460,23 @@ impl K8sTransport for LiveK8sTransport {
                 "{}/api/v1/namespaces/{namespace}/secrets/{secret_name}",
                 self.api_base
             );
-            let resp = self
-                .http
-                .delete(&url)
-                .headers(self.auth_headers()?)
+            let mut req = self.http.delete(&url).headers(self.auth_headers()?);
+            if let Some(uid) = uid_precondition {
+                req = req.json(&json!({
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "preconditions": { "uid": uid }
+                }));
+            }
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| SessionError::Backend(format!("K8s delete_secret failed: {e}")))?;
-            if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let code = resp.status().as_u16();
+            if !resp.status().is_success()
+                && code != 404
+                && !(uid_precondition.is_some() && matches!(code, 409 | 412))
+            {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(SessionError::Backend(format!(
@@ -493,6 +563,7 @@ impl K8sTransport for LiveK8sTransport {
         namespace: &'a str,
         pod_name: &'a str,
         grace_period_secs: i64,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             validate_k8s_path_segment("namespace", namespace)?;
@@ -501,14 +572,24 @@ impl K8sTransport for LiveK8sTransport {
                 "{}/api/v1/namespaces/{namespace}/pods/{pod_name}?gracePeriodSeconds={grace_period_secs}",
                 self.api_base
             );
-            let resp = self
-                .http
-                .delete(&url)
-                .headers(self.auth_headers()?)
+            let mut req = self.http.delete(&url).headers(self.auth_headers()?);
+            if let Some(uid) = uid_precondition {
+                req = req.json(&json!({
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "gracePeriodSeconds": grace_period_secs,
+                    "preconditions": { "uid": uid }
+                }));
+            }
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| SessionError::Backend(format!("K8s delete_pod failed: {e}")))?;
-            if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let code = resp.status().as_u16();
+            if !resp.status().is_success()
+                && code != 404
+                && !(uid_precondition.is_some() && matches!(code, 409 | 412))
+            {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(SessionError::Backend(format!(
@@ -650,9 +731,14 @@ impl K8sTransport for LiveK8sTransport {
                 match self.get_pod(namespace, pod_name).await {
                     Ok(snap) => {
                         if let Some(code) = snap.container_exit_code {
+                            let effective_code = if snap.phase == "Failed" && code == 0 {
+                                1
+                            } else {
+                                code
+                            };
                             return Ok(ExecOutcome {
-                                exit_code: code,
-                                failure_reason: if code == 0 {
+                                exit_code: effective_code,
+                                failure_reason: if effective_code == 0 {
                                     None
                                 } else {
                                     snap.reason.or(error_reason)
@@ -771,6 +857,9 @@ pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
         pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
             .as_str()
             .map(ToString::to_string);
+    let launch_id_annotation = pod["metadata"]["annotations"][LAUNCH_ID_ANNOTATION]
+        .as_str()
+        .map(ToString::to_string);
 
     PodStatusSnapshot {
         uid,
@@ -778,6 +867,18 @@ pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
         container_exit_code: exit_code,
         reason,
         session_id_annotation,
+        launch_id_annotation,
+    }
+}
+
+pub(crate) fn parse_secret_meta(secret: &Value) -> SecretMetaSnapshot {
+    let uid = secret["metadata"]["uid"].as_str().map(ToString::to_string);
+    let launch_id_annotation = secret["metadata"]["annotations"][LAUNCH_ID_ANNOTATION]
+        .as_str()
+        .map(ToString::to_string);
+    SecretMetaSnapshot {
+        uid,
+        launch_id_annotation,
     }
 }
 
@@ -866,18 +967,44 @@ impl K8sTransport for MockK8sTransport {
         &'a self,
         _namespace: &'a str,
         secret: &'a Value,
-    ) -> BoxFuture<'a, Result<(), SessionError>> {
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>> {
         Box::pin(async move {
             let name = secret["metadata"]["name"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            let launch_id_annotation = secret["metadata"]["annotations"][LAUNCH_ID_ANNOTATION]
+                .as_str()
+                .map(ToString::to_string);
+            let uid = format!("uid-sec-{name}");
+            let mut stored = secret.clone();
+            stored["metadata"]["uid"] = json!(uid);
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
-            st.secrets.insert(name, secret.clone());
-            Ok(())
+            st.secrets.insert(name, stored);
+            Ok(SecretMetaSnapshot {
+                uid: Some(uid),
+                launch_id_annotation,
+            })
+        })
+    }
+
+    fn get_secret<'a>(
+        &'a self,
+        _namespace: &'a str,
+        secret_name: &'a str,
+    ) -> BoxFuture<'a, Result<SecretMetaSnapshot, SessionError>> {
+        Box::pin(async move {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
+            let Some(secret) = st.secrets.get(secret_name) else {
+                return Err(SessionError::NotFound(secret_name.to_string()));
+            };
+            Ok(parse_secret_meta(secret))
         })
     }
 
@@ -911,12 +1038,19 @@ impl K8sTransport for MockK8sTransport {
         &'a self,
         _namespace: &'a str,
         secret_name: &'a str,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
+            if let Some(req_uid) = uid_precondition
+                && let Some(sec) = st.secrets.get(secret_name)
+                && sec["metadata"]["uid"].as_str() != Some(req_uid)
+            {
+                return Ok(());
+            }
             st.deleted_secrets.push(secret_name.to_string());
             Ok(())
         })
@@ -936,6 +1070,9 @@ impl K8sTransport for MockK8sTransport {
                 pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
                     .as_str()
                     .map(ToString::to_string);
+            let launch_id_annotation = pod["metadata"]["annotations"][LAUNCH_ID_ANNOTATION]
+                .as_str()
+                .map(ToString::to_string);
             let mut st = self
                 .state
                 .lock()
@@ -947,6 +1084,7 @@ impl K8sTransport for MockK8sTransport {
                 container_exit_code: None,
                 reason: None,
                 session_id_annotation,
+                launch_id_annotation,
             })
         })
     }
@@ -968,6 +1106,9 @@ impl K8sTransport for MockK8sTransport {
                 pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
                     .as_str()
                     .map(ToString::to_string);
+            let launch_id_annotation = pod["metadata"]["annotations"][LAUNCH_ID_ANNOTATION]
+                .as_str()
+                .map(ToString::to_string);
             if st.deleted_pods.iter().any(|p| p == pod_name) {
                 return Ok(PodStatusSnapshot {
                     uid: Some(format!("uid-{pod_name}")),
@@ -975,6 +1116,7 @@ impl K8sTransport for MockK8sTransport {
                     container_exit_code: Some(st.attach_exit_code),
                     reason: Some("Terminated".to_string()),
                     session_id_annotation,
+                    launch_id_annotation,
                 });
             }
             Ok(PodStatusSnapshot {
@@ -983,6 +1125,7 @@ impl K8sTransport for MockK8sTransport {
                 container_exit_code: None,
                 reason: None,
                 session_id_annotation,
+                launch_id_annotation,
             })
         })
     }
@@ -992,12 +1135,18 @@ impl K8sTransport for MockK8sTransport {
         _namespace: &'a str,
         pod_name: &'a str,
         _grace_period_secs: i64,
+        uid_precondition: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
+            if let Some(req_uid) = uid_precondition
+                && req_uid != format!("uid-{pod_name}")
+            {
+                return Ok(());
+            }
             st.deleted_pods.push(pod_name.to_string());
             Ok(())
         })

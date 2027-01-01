@@ -1,6 +1,7 @@
 //! Concrete [`foundry_session::RuntimeBackend`] implementation for `kubernetes_pod`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,127 +47,146 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         &self.config
     }
 
-    /// Cleans up Pod and Secret resources safely.
-    /// When `pod_confirmed` is false (e.g., ambiguous error or signal during `create_pod`),
-    /// checks `get_pod` and deletes the Pod only if its `session-id` annotation matches
-    /// this session so we never delete an unrelated Pod on a 409 name collision.
+    /// Cleans up Pod and Secret resources safely using per-launch ownership
+    /// verification and Kubernetes `DeleteOptions.preconditions.uid`.
+    ///
+    /// - If creation was confirmed (`confirmed_*_uid` is `Some`), deletes directly
+    ///   with that exact UID precondition.
+    /// - If creation was unconfirmed (ambiguous error, 409 conflict, timeout, or
+    ///   signal during create), fetches the live object and deletes it ONLY if its
+    ///   `agent-foundry.ergondev.io/launch-id` annotation matches `launch_id`, using
+    ///   the fetched UID as a delete precondition. A colliding live session's Pod or
+    ///   Secret is never touched.
     async fn cleanup_owned_resources(
         &self,
         namespace: &str,
         pod_name: &str,
         secret_name: Option<&str>,
-        session_id: &str,
-        pod_confirmed: bool,
-        secret_conflict: bool,
+        launch_id: &str,
+        confirmed_pod_uid: Option<&str>,
+        confirmed_secret_uid: Option<&str>,
     ) {
-        let should_delete_pod = if pod_confirmed {
-            true
-        } else {
-            match self.transport.get_pod(namespace, pod_name).await {
-                Ok(snap) => snap.session_id_annotation.as_deref() == Some(session_id),
-                Err(_) => false,
-            }
+        let pod_uid_to_delete: Option<String> = match confirmed_pod_uid {
+            Some(uid) => Some(uid.to_string()),
+            None => match self.transport.get_pod(namespace, pod_name).await {
+                Ok(snap) if snap.launch_id_annotation.as_deref() == Some(launch_id) => snap.uid,
+                _ => None,
+            },
         };
 
-        if should_delete_pod {
+        if let Some(ref uid) = pod_uid_to_delete {
             let _ = self
                 .transport
                 .delete_pod(
                     namespace,
                     pod_name,
                     self.config.termination_grace_period_secs,
+                    Some(uid),
                 )
                 .await;
         }
-        if !secret_conflict && let Some(sec) = secret_name {
-            let _ = self.transport.delete_secret(namespace, sec).await;
+
+        if let Some(sec) = secret_name {
+            let sec_uid_to_delete: Option<String> = match confirmed_secret_uid {
+                Some(uid) => Some(uid.to_string()),
+                None => match self.transport.get_secret(namespace, sec).await {
+                    Ok(meta) if meta.launch_id_annotation.as_deref() == Some(launch_id) => meta.uid,
+                    _ => None,
+                },
+            };
+            if let Some(ref uid) = sec_uid_to_delete {
+                let _ = self
+                    .transport
+                    .delete_secret(namespace, sec, Some(uid))
+                    .await;
+            }
         }
     }
 
     /// Creates Secret + Pod and patches Pod `ownerReferences` onto the Secret.
-    /// Returns `(PodStatusSnapshot, pod_confirmed)` on success.
+    /// Records confirmed UIDs in `progress` as each object is created so signal
+    /// interruption or rollback knows the exact UIDs owned by this launch.
     async fn provision_session_resources(
         &self,
         manifests: &SessionManifests,
-    ) -> Result<PodStatusSnapshot, ProvisionFailure> {
-        if let Some(ref secret) = manifests.secret
-            && let Err(err) = self
+        cancelled: &AtomicBool,
+        progress: &Mutex<ProvisionProgress>,
+    ) -> Result<PodStatusSnapshot, SessionError> {
+        if let Some(ref secret) = manifests.secret {
+            let sec_meta = self
                 .transport
                 .create_secret(&manifests.namespace, secret)
-                .await
-        {
-            let secret_conflict = err.to_string().contains("HTTP 409");
-            return Err(ProvisionFailure {
-                err,
-                pod_confirmed: false,
-                secret_conflict,
-            });
+                .await?;
+            if let Ok(mut p) = progress.lock() {
+                p.confirmed_secret_uid = sec_meta.uid;
+            }
         }
 
-        let created = match self
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SessionError::Backend(
+                "session launch cancelled before Pod creation".to_string(),
+            ));
+        }
+
+        let created = self
             .transport
             .create_pod(&manifests.namespace, &manifests.pod)
-            .await
-        {
-            Ok(snap) => snap,
-            Err(err) => {
-                return Err(ProvisionFailure {
-                    err,
-                    pod_confirmed: false,
-                    secret_conflict: false,
-                });
-            }
-        };
+            .await?;
+        if let Ok(mut p) = progress.lock() {
+            p.confirmed_pod_uid = created.uid.clone();
+        }
+
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SessionError::Backend(
+                "session launch cancelled after Pod creation".to_string(),
+            ));
+        }
 
         if let Some(ref sec_name) = manifests.secret_name {
             let Some(ref pod_uid) = created.uid else {
-                return Err(ProvisionFailure {
-                    err: SessionError::Backend(
-                        "created Pod response missing metadata.uid; refusing to leave orphaned session Secret".to_string(),
-                    ),
-                    pod_confirmed: true,
-                    secret_conflict: false,
-                });
+                return Err(SessionError::Backend(
+                    "created Pod response missing metadata.uid; refusing to leave orphaned session Secret".to_string(),
+                ));
             };
-            if let Err(err) = self
-                .transport
+            self.transport
                 .patch_secret_owner(&manifests.namespace, sec_name, &manifests.pod_name, pod_uid)
-                .await
-            {
-                return Err(ProvisionFailure {
-                    err,
-                    pod_confirmed: true,
-                    secret_conflict: false,
-                });
-            }
+                .await?;
         }
 
         Ok(created)
     }
 
     /// Launches a Pod and optional per-session Secret asynchronously.
-    /// Fails closed and rolls back both resources on `create_pod` ambiguous failure
-    /// or `patch_secret_owner` failure.
+    /// Fails closed and rolls back only resources owned by this launch.
     pub async fn launch_async(
         &self,
         spec: &SessionLaunchSpecV1,
         invocation: &ExecInvocation,
     ) -> Result<SessionStatusV1, SessionError> {
         let manifests = build_session_manifests(spec, &self.config, invocation)?;
+        let cancelled = AtomicBool::new(false);
+        let progress = Mutex::new(ProvisionProgress::default());
 
-        let created = match self.provision_session_resources(&manifests).await {
+        let created = match self
+            .provision_session_resources(&manifests, &cancelled, &progress)
+            .await
+        {
             Ok(snap) => snap,
-            Err(failure) => {
+            Err(err) => {
+                let (pod_uid, sec_uid) = progress
+                    .lock()
+                    .map(|p| (p.confirmed_pod_uid.clone(), p.confirmed_secret_uid.clone()))
+                    .unwrap_or((None, None));
                 self.cleanup_owned_resources(
                     &manifests.namespace,
                     &manifests.pod_name,
                     manifests.secret_name.as_deref(),
-                    &spec.session_id,
-                    failure.pod_confirmed,
-                    failure.secret_conflict,
+                    &manifests.launch_id,
+                    pod_uid.as_deref(),
+                    sec_uid.as_deref(),
                 )
                 .await;
-                return Err(failure.err);
+                return Err(err);
             }
         };
 
@@ -200,8 +220,11 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
     /// any Kubernetes resources are created:
     /// 1. Installs `SIGTERM`, `SIGINT`, and `SIGHUP` handlers.
     /// 2. Creates per-session Secret + isolated Pod (patching `ownerReferences`).
+    ///    If a signal arrives while a create request is in flight, allows a bounded
+    ///    drain window so a late API commit is caught and cleaned up.
     /// 3. Waits until the Pod reaches `Running` (or terminal state) and attaches stdio.
-    /// 4. Always cleans up owned Pod and per-session Secret before returning.
+    /// 4. Always cleans up only Pod/Secret owned by this launch (verified by `launch-id`
+    ///    and UID delete precondition) before returning.
     pub async fn run_interactive_session(
         &self,
         spec: &SessionLaunchSpecV1,
@@ -211,7 +234,7 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         let send_sync_handshake = invocation.interactive_stdin && self.config.attach_sync_handshake;
         let hard_timeout = Duration::from_secs(spec.resources.timeout_seconds.saturating_add(30));
 
-        let (outcome, pod_confirmed, secret_conflict) = self
+        let (outcome, pod_uid, sec_uid) = self
             .run_lifecycle_with_signals(&manifests, send_sync_handshake, hard_timeout)
             .await;
 
@@ -220,9 +243,9 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
             &manifests.namespace,
             &manifests.pod_name,
             manifests.secret_name.as_deref(),
-            &spec.session_id,
-            pod_confirmed,
-            secret_conflict,
+            &manifests.launch_id,
+            pod_uid.as_deref(),
+            sec_uid.as_deref(),
         )
         .await;
 
@@ -234,128 +257,90 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         manifests: &SessionManifests,
         send_sync_handshake: bool,
         hard_timeout: Duration,
-    ) -> (Result<ExecOutcome, SessionError>, bool, bool) {
-        let lifecycle_fut = async {
-            let created = match self.provision_session_resources(manifests).await {
-                Ok(snap) => snap,
-                Err(failure) => {
-                    return (
-                        Err(failure.err),
-                        failure.pod_confirmed,
-                        failure.secret_conflict,
-                    );
-                }
-            };
-            let res = self
-                .wait_and_attach(
-                    &manifests.namespace,
-                    &manifests.pod_name,
-                    created,
-                    send_sync_handshake,
-                )
-                .await;
-            (res, true, false)
+    ) -> (
+        Result<ExecOutcome, SessionError>,
+        Option<String>,
+        Option<String>,
+    ) {
+        // Bounded grace window to let an in-flight create_secret/create_pod finish
+        // committing on the API server after a signal arrives, preventing leaked objects.
+        const IN_FLIGHT_CREATE_DRAIN: Duration = Duration::from_secs(2);
+
+        let start = Instant::now();
+        let cancelled = AtomicBool::new(false);
+        let progress = Mutex::new(ProvisionProgress::default());
+
+        let extract_uids = || {
+            progress
+                .lock()
+                .map(|p| (p.confirmed_pod_uid.clone(), p.confirmed_secret_uid.clone()))
+                .unwrap_or((None, None))
         };
 
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut sigint = signal(SignalKind::interrupt()).ok();
-            let mut sighup = signal(SignalKind::hangup()).ok();
+        let sig_fut = wait_for_termination_signal();
+        tokio::pin!(sig_fut);
 
-            let term_fut = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let int_fut = async {
-                match sigint.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let hup_fut = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
+        // Phase 1: Provision resources (Secret + Pod + ownerReferences).
+        let provision_fut = self.provision_session_resources(manifests, &cancelled, &progress);
+        tokio::pin!(provision_fut);
 
-            tokio::select! {
-                res = tokio::time::timeout(hard_timeout, lifecycle_fut) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => (
+        let created = tokio::select! {
+            res = tokio::time::timeout(hard_timeout, &mut provision_fut) => {
+                match res {
+                    Ok(Ok(snap)) => snap,
+                    Ok(Err(err)) => {
+                        let (pod_uid, sec_uid) = extract_uids();
+                        return (Err(err), pod_uid, sec_uid);
+                    }
+                    Err(_) => {
+                        cancelled.store(true, Ordering::Release);
+                        let _ = tokio::time::timeout(IN_FLIGHT_CREATE_DRAIN, &mut provision_fut).await;
+                        let (pod_uid, sec_uid) = extract_uids();
+                        return (
                             Ok(ExecOutcome {
                                 exit_code: 124,
                                 failure_reason: Some("session exceeded activeDeadlineSeconds".to_string()),
                             }),
-                            false,
-                            false,
-                        ),
+                            pod_uid,
+                            sec_uid,
+                        );
                     }
                 }
-                _ = term_fut => (
-                    Ok(ExecOutcome {
-                        exit_code: 143,
-                        failure_reason: Some("terminated by SIGTERM".to_string()),
-                    }),
-                    false,
-                    false,
-                ),
-                _ = int_fut => (
-                    Ok(ExecOutcome {
-                        exit_code: 130,
-                        failure_reason: Some("interrupted by SIGINT".to_string()),
-                    }),
-                    false,
-                    false,
-                ),
-                _ = hup_fut => (
-                    Ok(ExecOutcome {
-                        exit_code: 129,
-                        failure_reason: Some("terminated by SIGHUP".to_string()),
-                    }),
-                    false,
-                    false,
-                ),
             }
-        }
+            sig_outcome = &mut sig_fut => {
+                cancelled.store(true, Ordering::Release);
+                // Let the current in-flight HTTP create settle briefly so a late commit
+                // records its UID and is cleaned up deterministically.
+                let _ = tokio::time::timeout(IN_FLIGHT_CREATE_DRAIN, &mut provision_fut).await;
+                let (pod_uid, sec_uid) = extract_uids();
+                return (Ok(sig_outcome), pod_uid, sec_uid);
+            }
+        };
 
-        #[cfg(not(unix))]
-        {
-            tokio::select! {
-                res = tokio::time::timeout(hard_timeout, lifecycle_fut) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => (
-                            Ok(ExecOutcome {
-                                exit_code: 124,
-                                failure_reason: Some("session exceeded activeDeadlineSeconds".to_string()),
-                            }),
-                            false,
-                            false,
-                        ),
-                    }
-                }
-                _ = tokio::signal::ctrl_c() => (
-                    Ok(ExecOutcome {
-                        exit_code: 130,
-                        failure_reason: Some("interrupted by Ctrl-C".to_string()),
+        // Phase 2: Wait for Running and attach stdio.
+        let remaining = hard_timeout.saturating_sub(start.elapsed());
+        let attach_fut = self.wait_and_attach(
+            &manifests.namespace,
+            &manifests.pod_name,
+            created,
+            send_sync_handshake,
+        );
+
+        let outcome = tokio::select! {
+            res = tokio::time::timeout(remaining, attach_fut) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(ExecOutcome {
+                        exit_code: 124,
+                        failure_reason: Some("session exceeded activeDeadlineSeconds".to_string()),
                     }),
-                    false,
-                    false,
-                ),
+                }
             }
-        }
+            sig_outcome = &mut sig_fut => Ok(sig_outcome),
+        };
+
+        let (pod_uid, sec_uid) = extract_uids();
+        (outcome, pod_uid, sec_uid)
     }
 
     async fn wait_and_attach(
@@ -378,8 +363,9 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
                     });
                 }
                 "Failed" => {
+                    let code = snap.container_exit_code.filter(|&c| c != 0).unwrap_or(1);
                     return Ok(ExecOutcome {
-                        exit_code: snap.container_exit_code.unwrap_or(1),
+                        exit_code: code,
                         failure_reason: snap.reason,
                     });
                 }
@@ -421,13 +407,14 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
                 if let Ok(final_snap) = self.transport.get_pod(namespace, pod_name).await
                     && matches!(final_snap.phase.as_str(), "Succeeded" | "Failed")
                 {
-                    let code = final_snap.container_exit_code.unwrap_or_else(|| {
-                        if final_snap.phase == "Succeeded" {
-                            0
-                        } else {
-                            1
-                        }
-                    });
+                    let code = if final_snap.phase == "Failed" {
+                        final_snap
+                            .container_exit_code
+                            .filter(|&c| c != 0)
+                            .unwrap_or(1)
+                    } else {
+                        final_snap.container_exit_code.unwrap_or(0)
+                    };
                     return Ok(ExecOutcome {
                         exit_code: code,
                         failure_reason: if code == 0 { None } else { final_snap.reason },
@@ -493,12 +480,13 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
                 &self.config.namespace,
                 &pod_name,
                 self.config.termination_grace_period_secs,
+                None,
             )
             .await?;
         if let Some(sec_name) = secret_name {
             let _ = self
                 .transport
-                .delete_secret(&self.config.namespace, &sec_name)
+                .delete_secret(&self.config.namespace, &sec_name, None)
                 .await;
         }
 
@@ -519,10 +507,69 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
     }
 }
 
-struct ProvisionFailure {
-    err: SessionError,
-    pod_confirmed: bool,
-    secret_conflict: bool,
+#[derive(Default)]
+struct ProvisionProgress {
+    confirmed_pod_uid: Option<String>,
+    confirmed_secret_uid: Option<String>,
+}
+
+async fn wait_for_termination_signal() -> ExecOutcome {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+
+        let term_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let int_fut = async {
+            match sigint.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let hup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            _ = term_fut => ExecOutcome {
+                exit_code: 143,
+                failure_reason: Some("terminated by SIGTERM".to_string()),
+            },
+            _ = int_fut => ExecOutcome {
+                exit_code: 130,
+                failure_reason: Some("interrupted by SIGINT".to_string()),
+            },
+            _ = hup_fut => ExecOutcome {
+                exit_code: 129,
+                failure_reason: Some("terminated by SIGHUP".to_string()),
+            },
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        ExecOutcome {
+            exit_code: 130,
+            failure_reason: Some("interrupted by Ctrl-C".to_string()),
+        }
+    }
 }
 
 impl<T: K8sTransport + 'static> RuntimeBackend for KubernetesPodBackend<T> {

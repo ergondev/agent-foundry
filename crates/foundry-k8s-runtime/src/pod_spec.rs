@@ -15,7 +15,11 @@
 //! - Spec annotations filtered strictly to `agent-foundry.ergondev.io/user-*`.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use foundry_session::{
     RuntimeBackendKind, SessionError, SessionLaunchSpecV1, ValidationError,
@@ -25,10 +29,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::K8sRuntimeConfig;
-use crate::scrub::SECRET_FILES_MOUNT_DIR;
+use crate::scrub::{SECRET_FILES_MOUNT_DIR, value_has_embedded_credentials};
 
 const AGENT_CONTAINER_NAME: &str = "agent";
 const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
+pub(crate) const LAUNCH_ID_ANNOTATION: &str = "agent-foundry.ergondev.io/launch-id";
+
+static LAUNCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Command, arguments, and classified environment to execute inside an agent Pod.
 #[derive(Clone, PartialEq, Eq)]
@@ -69,6 +76,9 @@ pub struct SessionManifests {
     pub namespace: String,
     pub pod_name: String,
     pub secret_name: Option<String>,
+    /// Unique per-launch identifier stamped on both Pod and Secret annotations so
+    /// cleanup can verify ownership and never delete a colliding live session.
+    pub launch_id: String,
     pub pod: Value,
     pub secret: Option<Value>,
 }
@@ -79,9 +89,45 @@ impl fmt::Debug for SessionManifests {
             .field("namespace", &self.namespace)
             .field("pod_name", &self.pod_name)
             .field("secret_name", &self.secret_name)
+            .field("launch_id", &self.launch_id)
             .field("has_secret", &self.secret.is_some())
             .finish()
     }
+}
+
+/// Generates a unique per-launch identifier mixing OS randomness (`/dev/urandom` on Unix),
+/// `RandomState`, process ID, wall-clock nanos, and a monotonic counter.
+fn generate_launch_id() -> String {
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                hasher.update(buf);
+            }
+        }
+    }
+    let rs = RandomState::new();
+    let mut h1 = rs.build_hasher();
+    h1.write_u64(LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.update(h1.finish().to_le_bytes());
+    let rs2 = RandomState::new();
+    let mut h2 = rs2.build_hasher();
+    h2.write_u32(std::process::id());
+    hasher.update(h2.finish().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &out[..16] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("launch-{hex}")
 }
 
 /// Deterministically derives a DNS-1123 Pod name (`<= 63` chars) from `session_id`.
@@ -147,7 +193,19 @@ pub fn build_session_manifests(
     validate_no_plaintext_secrets(invocation)?;
 
     let pod_name = deterministic_pod_name(&spec.session_id);
-    let has_secret_data = !invocation.secret_env.is_empty() || !invocation.secret_files.is_empty();
+    let launch_id = generate_launch_id();
+
+    let mut effective_secret_env = invocation.secret_env.clone();
+    let mut gateway_endpoint_plain: Option<String> = None;
+    if let Some(ref endpoint) = spec.gateway.endpoint_ref {
+        if value_has_embedded_credentials(endpoint) {
+            effective_secret_env.insert("FOUNDRY_GATEWAY_ENDPOINT".to_string(), endpoint.clone());
+        } else {
+            gateway_endpoint_plain = Some(endpoint.clone());
+        }
+    }
+
+    let has_secret_data = !effective_secret_env.is_empty() || !invocation.secret_files.is_empty();
     let secret_name = if has_secret_data {
         Some(deterministic_secret_name(&spec.session_id))
     } else {
@@ -240,8 +298,8 @@ pub fn build_session_manifests(
         "FOUNDRY_GATEWAY_MODEL".to_string(),
         spec.gateway.model.clone(),
     );
-    if let Some(ref endpoint) = spec.gateway.endpoint_ref {
-        merged_plain.insert("FOUNDRY_GATEWAY_ENDPOINT".to_string(), endpoint.clone());
+    if let Some(endpoint) = gateway_endpoint_plain {
+        merged_plain.insert("FOUNDRY_GATEWAY_ENDPOINT".to_string(), endpoint);
     }
 
     for (k, v) in &merged_plain {
@@ -249,7 +307,7 @@ pub fn build_session_manifests(
     }
 
     if let Some(ref sec_name) = secret_name {
-        for k in invocation.secret_env.keys() {
+        for k in effective_secret_env.keys() {
             env_entries.push(json!({
                 "name": k,
                 "valueFrom": {
@@ -405,6 +463,7 @@ pub fn build_session_manifests(
         "agent-foundry.ergondev.io/run-id".to_string(),
         json!(spec.run_id),
     );
+    annotations.insert(LAUNCH_ID_ANNOTATION.to_string(), json!(launch_id));
 
     let mut container = json!({
         "name": AGENT_CONTAINER_NAME,
@@ -533,7 +592,7 @@ pub fn build_session_manifests(
 
     let secret = secret_name.as_ref().map(|sec_name| {
         let mut string_data = BTreeMap::new();
-        for (k, v) in &invocation.secret_env {
+        for (k, v) in &effective_secret_env {
             string_data.insert(k.clone(), v.clone());
         }
         for (filename, content) in &invocation.secret_files {
@@ -551,7 +610,8 @@ pub fn build_session_manifests(
                     "app.kubernetes.io/component": "agent-session-secret"
                 },
                 "annotations": {
-                    "agent-foundry.ergondev.io/session-id": spec.session_id
+                    "agent-foundry.ergondev.io/session-id": spec.session_id,
+                    LAUNCH_ID_ANNOTATION: launch_id
                 }
             },
             "stringData": string_data
@@ -562,6 +622,7 @@ pub fn build_session_manifests(
         namespace: cfg.namespace.clone(),
         pod_name,
         secret_name,
+        launch_id,
         pod,
         secret,
     })
@@ -840,5 +901,39 @@ mod tests {
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
+    }
+
+    #[test]
+    fn promotes_credentialed_gateway_endpoint_to_secret_and_stamps_unique_launch_ids() {
+        let mut spec = sample_spec();
+        spec.gateway.endpoint_ref =
+            Some("https://svc:super-secret-pass@gateway.example.com:8443".to_string());
+        let cfg = K8sRuntimeConfig::default();
+        let inv = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            interactive_stdin: false,
+        };
+
+        let m1 = build_session_manifests(&spec, &cfg, &inv).expect("manifests 1");
+        let m2 = build_session_manifests(&spec, &cfg, &inv).expect("manifests 2");
+        assert_ne!(m1.launch_id, m2.launch_id);
+        assert_eq!(
+            m1.pod["metadata"]["annotations"][LAUNCH_ID_ANNOTATION],
+            json!(m1.launch_id)
+        );
+        let secret = m1.secret.expect("credentialed endpoint must create Secret");
+        assert_eq!(
+            secret["metadata"]["annotations"][LAUNCH_ID_ANNOTATION],
+            json!(m1.launch_id)
+        );
+        assert!(!m1.pod.to_string().contains("super-secret-pass"));
+        assert_eq!(
+            secret["stringData"]["FOUNDRY_GATEWAY_ENDPOINT"],
+            json!("https://svc:super-secret-pass@gateway.example.com:8443")
+        );
     }
 }
