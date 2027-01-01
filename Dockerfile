@@ -1,17 +1,36 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-# Pinned to the linux/amd64 manifest digest (Docker Hub returns 404 when pulling the index digest directly for rust:1.100.1-bookworm).
+# Pinned to the linux/amd64 manifest digest for rust:1.100.1-bookworm.
 FROM rust:1.100.1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6 AS builder
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-COPY specs/ specs/
-COPY schemas/ schemas/
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/app/target,sharing=locked \
+# Copy only workspace and crate manifests first so dependency compilation is
+# cached in a BuildKit image layer exported by type=gha across CI runs.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/foundry-delivery/Cargo.toml crates/foundry-delivery/Cargo.toml
+COPY crates/foundry-encrypted-sync/Cargo.toml crates/foundry-encrypted-sync/Cargo.toml
+COPY crates/foundry-k8s-runtime/Cargo.toml crates/foundry-k8s-runtime/Cargo.toml
+COPY crates/foundry-mcp/Cargo.toml crates/foundry-mcp/Cargo.toml
+COPY crates/foundry-session/Cargo.toml crates/foundry-session/Cargo.toml
+COPY crates/foundry-stop-hook/Cargo.toml crates/foundry-stop-hook/Cargo.toml
+COPY crates/foundry-validator/Cargo.toml crates/foundry-validator/Cargo.toml
+
+RUN for crate in foundry-delivery foundry-encrypted-sync foundry-k8s-runtime foundry-mcp foundry-session foundry-stop-hook foundry-validator; do \
+      mkdir -p "crates/${crate}/src"; \
+      echo 'pub fn _stub() {}' > "crates/${crate}/src/lib.rs"; \
+    done && \
+    mkdir -p crates/foundry-mcp/src/bin crates/foundry-k8s-runtime/src/bin && \
+    echo 'fn main() {}' > crates/foundry-mcp/src/main.rs && \
+    echo 'fn main() {}' > crates/foundry-k8s-runtime/src/bin/foundry-k8s-runtime.rs && \
+    echo 'fn main() {}' > crates/foundry-k8s-runtime/src/bin/foundry-t3-shim.rs && \
+    cargo build --release --locked --package foundry-k8s-runtime --bin foundry-k8s-runtime --bin foundry-t3-shim && \
+    rm -rf crates/*/src
+
+COPY crates/ crates/
+
+# Touch workspace source files so Cargo never treats the earlier stub artifacts as fresh.
+RUN find crates -name '*.rs' -exec touch {} + && \
     cargo build --release --locked --package foundry-k8s-runtime --bin foundry-k8s-runtime --bin foundry-t3-shim && \
     install -D -m 0755 target/release/foundry-k8s-runtime /out/foundry-k8s-runtime && \
     install -D -m 0755 target/release/foundry-t3-shim /out/foundry-t3-shim
@@ -25,8 +44,9 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /out/foundry-k8s-runtime /usr/local/bin/foundry-k8s-runtime
 COPY --from=builder /out/foundry-t3-shim /usr/local/bin/foundry-t3-shim
 
-# Pre-create T3 binaryPath provider symlinks so Kubernetes pods can either
-# run this image directly or copy /usr/local/bin/t3-providers in an initContainer.
+# Pre-create T3 binaryPath provider symlinks. When copying from an initContainer,
+# either copy both /usr/local/bin/foundry-t3-shim and /usr/local/bin/t3-providers,
+# or dereference links with `cp -L`.
 RUN mkdir -p /usr/local/bin/t3-providers && \
     for p in claude codex gemini agy antigravity opencode cursor cursor-agent; do \
       ln -s /usr/local/bin/foundry-t3-shim "/usr/local/bin/t3-providers/${p}"; \

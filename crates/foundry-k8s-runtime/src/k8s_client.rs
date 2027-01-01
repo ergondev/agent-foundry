@@ -18,6 +18,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use rustls::RootCertStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
@@ -96,6 +97,7 @@ pub trait K8sTransport: Send + Sync {
         namespace: &'a str,
         pod_name: &'a str,
         container: &'a str,
+        send_sync_handshake: bool,
     ) -> BoxFuture<'a, Result<ExecOutcome, SessionError>>;
 }
 
@@ -111,6 +113,11 @@ impl LiveK8sTransport {
     /// Builds a client from in-cluster Kubernetes environment variables and mounted
     /// ServiceAccount credentials (or `FOUNDRY_K8S_*` overrides).
     pub fn from_in_cluster_env() -> Result<Self, SessionError> {
+        let allow_insecure_http = env::var("FOUNDRY_K8S_ALLOW_INSECURE_HTTP")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         let api_base = if let Ok(url) = env::var("FOUNDRY_K8S_API_URL")
             && !url.trim().is_empty()
         {
@@ -130,6 +137,24 @@ impl LiveK8sTransport {
             format!("https://{formatted_host}:{port}")
         };
 
+        let parsed_url = url::Url::parse(&api_base).map_err(|e| {
+            SessionError::Backend(format!("invalid Kubernetes API URL `{api_base}`: {e}"))
+        })?;
+        match parsed_url.scheme() {
+            "https" => {}
+            "http" if allow_insecure_http => {}
+            "http" => {
+                return Err(SessionError::Backend(
+                    "refusing plaintext http:// Kubernetes API URL (set FOUNDRY_K8S_ALLOW_INSECURE_HTTP=true only for local tests)".to_string(),
+                ));
+            }
+            other => {
+                return Err(SessionError::Backend(format!(
+                    "unsupported Kubernetes API URL scheme `{other}`"
+                )));
+            }
+        }
+
         let token_path = env::var("FOUNDRY_K8S_TOKEN_FILE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -142,7 +167,12 @@ impl LiveK8sTransport {
 
         let ca_pem = match fs::read(&ca_path) {
             Ok(bytes) if !bytes.is_empty() => Some(bytes),
-            Ok(_) => None,
+            Ok(_) if api_base.starts_with("http://") => None,
+            Ok(_) => {
+                return Err(SessionError::Backend(format!(
+                    "Kubernetes CA certificate file at {ca_path} is empty"
+                )));
+            }
             Err(_) if api_base.starts_with("http://") => None,
             Err(err) => {
                 return Err(SessionError::Backend(format!(
@@ -159,7 +189,9 @@ impl LiveK8sTransport {
             let cert = reqwest::Certificate::from_pem(pem).map_err(|e| {
                 SessionError::Backend(format!("invalid Kubernetes CA PEM certificate: {e}"))
             })?;
-            builder = builder.add_root_certificate(cert);
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(cert);
         }
 
         let http = builder
@@ -205,6 +237,7 @@ impl LiveK8sTransport {
         };
         let mut root_store = RootCertStore::empty();
         let mut slice = pem.as_slice();
+        let mut added = 0usize;
         for cert_res in rustls_pemfile::certs(&mut slice) {
             let cert = cert_res.map_err(|e| {
                 SessionError::Backend(format!("failed parsing Kubernetes CA cert: {e}"))
@@ -212,6 +245,12 @@ impl LiveK8sTransport {
             root_store.add(cert).map_err(|e| {
                 SessionError::Backend(format!("failed adding Kubernetes CA cert: {e}"))
             })?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(SessionError::Backend(
+                "Kubernetes CA certificate PEM contained no valid certificates".to_string(),
+            ));
         }
         #[allow(deprecated)]
         let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -225,7 +264,15 @@ impl LiveK8sTransport {
         Ok(Some(Connector::Rustls(Arc::new(tls_cfg))))
     }
 
-    fn ws_attach_url(&self, namespace: &str, pod_name: &str, container: &str) -> String {
+    fn ws_attach_url(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container: &str,
+    ) -> Result<String, SessionError> {
+        validate_k8s_path_segment("namespace", namespace)?;
+        validate_k8s_path_segment("pod_name", pod_name)?;
+        validate_k8s_path_segment("container", container)?;
         let ws_base = if let Some(rest) = self.api_base.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = self.api_base.strip_prefix("http://") {
@@ -233,10 +280,25 @@ impl LiveK8sTransport {
         } else {
             self.api_base.clone()
         };
-        format!(
+        Ok(format!(
             "{ws_base}/api/v1/namespaces/{namespace}/pods/{pod_name}/attach?container={container}&stdin=true&stdout=true&stderr=true&tty=false"
-        )
+        ))
     }
+}
+
+fn validate_k8s_path_segment(field: &str, value: &str) -> Result<(), SessionError> {
+    if value.is_empty()
+        || value.len() > 253
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        || value.contains("..")
+    {
+        return Err(SessionError::Backend(format!(
+            "invalid Kubernetes {field} path segment `{value}`"
+        )));
+    }
+    Ok(())
 }
 
 impl K8sTransport for LiveK8sTransport {
@@ -246,6 +308,7 @@ impl K8sTransport for LiveK8sTransport {
         secret: &'a Value,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
             let url = format!("{}/api/v1/namespaces/{namespace}/secrets", self.api_base);
             let resp = self
                 .http
@@ -275,6 +338,9 @@ impl K8sTransport for LiveK8sTransport {
         pod_uid: &'a str,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
+            validate_k8s_path_segment("secret_name", secret_name)?;
+            validate_k8s_path_segment("pod_name", pod_name)?;
             let url = format!(
                 "{}/api/v1/namespaces/{namespace}/secrets/{secret_name}",
                 self.api_base
@@ -324,6 +390,8 @@ impl K8sTransport for LiveK8sTransport {
         secret_name: &'a str,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
+            validate_k8s_path_segment("secret_name", secret_name)?;
             let url = format!(
                 "{}/api/v1/namespaces/{namespace}/secrets/{secret_name}",
                 self.api_base
@@ -353,6 +421,7 @@ impl K8sTransport for LiveK8sTransport {
         pod: &'a Value,
     ) -> BoxFuture<'a, Result<PodStatusSnapshot, SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
             let url = format!("{}/api/v1/namespaces/{namespace}/pods", self.api_base);
             let resp = self
                 .http
@@ -384,6 +453,8 @@ impl K8sTransport for LiveK8sTransport {
         pod_name: &'a str,
     ) -> BoxFuture<'a, Result<PodStatusSnapshot, SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
+            validate_k8s_path_segment("pod_name", pod_name)?;
             let url = format!(
                 "{}/api/v1/namespaces/{namespace}/pods/{pod_name}",
                 self.api_base
@@ -421,6 +492,8 @@ impl K8sTransport for LiveK8sTransport {
         grace_period_secs: i64,
     ) -> BoxFuture<'a, Result<(), SessionError>> {
         Box::pin(async move {
+            validate_k8s_path_segment("namespace", namespace)?;
+            validate_k8s_path_segment("pod_name", pod_name)?;
             let url = format!(
                 "{}/api/v1/namespaces/{namespace}/pods/{pod_name}?gracePeriodSeconds={grace_period_secs}",
                 self.api_base
@@ -449,9 +522,10 @@ impl K8sTransport for LiveK8sTransport {
         namespace: &'a str,
         pod_name: &'a str,
         container: &'a str,
+        send_sync_handshake: bool,
     ) -> BoxFuture<'a, Result<ExecOutcome, SessionError>> {
         Box::pin(async move {
-            let url = self.ws_attach_url(namespace, pod_name, container);
+            let url = self.ws_attach_url(namespace, pod_name, container)?;
             let token = self.read_token()?;
             let mut req = url
                 .into_client_request()
@@ -472,14 +546,32 @@ impl K8sTransport for LiveK8sTransport {
                 .map_err(|e| SessionError::Backend(format!("K8s attach WebSocket failed: {e}")))?;
 
             let (mut ws_write, mut ws_read) = ws_stream.split();
+            let (tx, mut rx) = mpsc::channel::<Message>(64);
 
+            // Send the 1-byte newline handshake first so containers wrapped with
+            // `IFS= read -r _ || true; exec "$@"` start only after attach is ready.
+            if send_sync_handshake {
+                let _ = tx
+                    .send(Message::Binary(vec![CHANNEL_STDIN, b'\n'].into()))
+                    .await;
+            }
+
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if ws_write.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let stdin_tx = tx.clone();
             let stdin_task = tokio::spawn(async move {
                 let mut stdin = tokio::io::stdin();
                 let mut buf = vec![0u8; 8192];
                 loop {
                     match stdin.read(&mut buf).await {
                         Ok(0) => {
-                            let _ = ws_write
+                            let _ = stdin_tx
                                 .send(Message::Binary(vec![CHANNEL_CLOSE, CHANNEL_STDIN].into()))
                                 .await;
                             break;
@@ -488,7 +580,7 @@ impl K8sTransport for LiveK8sTransport {
                             let mut frame = Vec::with_capacity(n + 1);
                             frame.push(CHANNEL_STDIN);
                             frame.extend_from_slice(&buf[..n]);
-                            if ws_write.send(Message::Binary(frame.into())).await.is_err() {
+                            if stdin_tx.send(Message::Binary(frame.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -500,6 +592,7 @@ impl K8sTransport for LiveK8sTransport {
             let mut stdout = tokio::io::stdout();
             let mut stderr = tokio::io::stderr();
             let mut error_reason: Option<String> = None;
+            let mut channel_exit_code: Option<i32> = None;
 
             while let Some(msg_res) = ws_read.next().await {
                 match msg_res {
@@ -517,12 +610,20 @@ impl K8sTransport for LiveK8sTransport {
                             }
                             CHANNEL_ERROR => {
                                 let txt = String::from_utf8_lossy(payload).trim().to_string();
-                                if !txt.is_empty() {
+                                if let Some((code, reason)) = parse_k8s_status_error(&txt) {
+                                    channel_exit_code = code;
+                                    if reason.is_some() {
+                                        error_reason = reason;
+                                    }
+                                } else if !txt.is_empty() {
                                     error_reason = Some(txt);
                                 }
                             }
                             _ => {}
                         }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
                     }
                     Ok(Message::Close(_)) => break,
                     Ok(_) => {}
@@ -534,6 +635,8 @@ impl K8sTransport for LiveK8sTransport {
             }
 
             stdin_task.abort();
+            drop(tx);
+            let _ = writer_task.await;
             let _ = stdout.flush().await;
             let _ = stderr.flush().await;
 
@@ -552,23 +655,73 @@ impl K8sTransport for LiveK8sTransport {
                         });
                     }
                     if matches!(snap.phase.as_str(), "Succeeded" | "Failed") {
-                        let code = if snap.phase == "Succeeded" { 0 } else { 1 };
+                        let code = if snap.phase == "Succeeded" {
+                            0
+                        } else {
+                            channel_exit_code.unwrap_or(1)
+                        };
                         return Ok(ExecOutcome {
                             exit_code: code,
-                            failure_reason: snap.reason.or(error_reason),
+                            failure_reason: if code == 0 {
+                                None
+                            } else {
+                                snap.reason.or(error_reason)
+                            },
                         });
                     }
                 }
                 if Instant::now() >= deadline {
+                    if let Some(code) = channel_exit_code {
+                        return Ok(ExecOutcome {
+                            exit_code: code,
+                            failure_reason: if code == 0 { None } else { error_reason },
+                        });
+                    }
+                    // Fail closed if we cannot observe container termination.
                     return Ok(ExecOutcome {
-                        exit_code: if error_reason.is_some() { 1 } else { 0 },
-                        failure_reason: error_reason,
+                        exit_code: 1,
+                        failure_reason: Some(error_reason.unwrap_or_else(|| {
+                            "timed out waiting for container exit status after attach closed"
+                                .to_string()
+                        })),
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         })
     }
+}
+
+/// Parses a Kubernetes `v1.Status` JSON payload received on `CHANNEL_ERROR`.
+/// Returns `Some((Some(exit_code), reason))` when a valid Status JSON is parsed.
+pub(crate) fn parse_k8s_status_error(raw: &str) -> Option<(Option<i32>, Option<String>)> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let status = val.get("status").and_then(Value::as_str)?;
+    if status == "Success" {
+        return Some((Some(0), None));
+    }
+    let mut exit_code = None;
+    if let Some(causes) = val
+        .get("details")
+        .and_then(|d| d.get("causes"))
+        .and_then(Value::as_array)
+    {
+        for cause in causes {
+            if cause.get("reason").and_then(Value::as_str) == Some("ExitCode")
+                && let Some(msg) = cause.get("message").and_then(Value::as_str)
+                && let Ok(code) = msg.trim().parse::<i32>()
+            {
+                exit_code = Some(code);
+                break;
+            }
+        }
+    }
+    let reason = val
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("reason").and_then(Value::as_str))
+        .map(ToString::to_string);
+    Some((exit_code.or(Some(1)), reason))
 }
 
 pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
@@ -581,21 +734,25 @@ pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
     let mut exit_code = None;
     let mut reason = pod["status"]["reason"].as_str().map(ToString::to_string);
 
-    if let Some(statuses) = pod["status"]["containerStatuses"].as_array()
-        && let Some(first) = statuses.first()
-    {
-        if let Some(term) = first["state"]["terminated"].as_object() {
-            exit_code = term
-                .get("exitCode")
-                .and_then(Value::as_i64)
-                .map(|c| c as i32);
-            if let Some(r) = term.get("reason").and_then(Value::as_str) {
+    if let Some(statuses) = pod["status"]["containerStatuses"].as_array() {
+        let target = statuses
+            .iter()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some("agent"))
+            .or_else(|| statuses.first());
+        if let Some(first) = target {
+            if let Some(term) = first["state"]["terminated"].as_object() {
+                exit_code = term
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32);
+                if let Some(r) = term.get("reason").and_then(Value::as_str) {
+                    reason = Some(r.to_string());
+                }
+            } else if let Some(wait) = first["state"]["waiting"].as_object()
+                && let Some(r) = wait.get("reason").and_then(Value::as_str)
+            {
                 reason = Some(r.to_string());
             }
-        } else if let Some(wait) = first["state"]["waiting"].as_object()
-            && let Some(r) = wait.get("reason").and_then(Value::as_str)
-        {
-            reason = Some(r.to_string());
         }
     }
 
@@ -608,11 +765,13 @@ pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
 }
 
 fn truncate_err(body: &str) -> String {
-    const MAX: usize = 256;
-    if body.len() <= MAX {
-        body.to_string()
+    const MAX_CHARS: usize = 256;
+    let mut chars = body.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
     } else {
-        format!("{}...", &body[..MAX])
+        prefix
     }
 }
 
@@ -630,6 +789,8 @@ struct MockState {
     deleted_pods: Vec<String>,
     deleted_secrets: Vec<String>,
     attach_exit_code: i32,
+    fail_patch_secret_owner: bool,
+    last_handshake_flag: Option<bool>,
 }
 
 impl MockK8sTransport {
@@ -640,6 +801,12 @@ impl MockK8sTransport {
         };
         Self {
             state: Mutex::new(state),
+        }
+    }
+
+    pub fn set_fail_patch_secret_owner(&self, fail: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.fail_patch_secret_owner = fail;
         }
     }
 
@@ -670,6 +837,10 @@ impl MockK8sTransport {
             .lock()
             .map(|s| s.owner_patches.clone())
             .unwrap_or_default()
+    }
+
+    pub fn last_handshake_flag(&self) -> Option<bool> {
+        self.state.lock().ok()?.last_handshake_flag
     }
 }
 
@@ -705,6 +876,11 @@ impl K8sTransport for MockK8sTransport {
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
+            if st.fail_patch_secret_owner {
+                return Err(SessionError::Backend(
+                    "simulated patch_secret_owner RBAC failure".to_string(),
+                ));
+            }
             st.owner_patches.push((
                 secret_name.to_string(),
                 pod_name.to_string(),
@@ -804,20 +980,54 @@ impl K8sTransport for MockK8sTransport {
         _namespace: &'a str,
         _pod_name: &'a str,
         _container: &'a str,
+        send_sync_handshake: bool,
     ) -> BoxFuture<'a, Result<ExecOutcome, SessionError>> {
         Box::pin(async move {
-            let st = self
+            let mut st = self
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
+            st.last_handshake_flag = Some(send_sync_handshake);
+            let code = st.attach_exit_code;
             Ok(ExecOutcome {
-                exit_code: st.attach_exit_code,
-                failure_reason: if st.attach_exit_code == 0 {
+                exit_code: code,
+                failure_reason: if code == 0 {
                     None
                 } else {
-                    Some(format!("exit status {}", st.attach_exit_code))
+                    Some(format!("exited with {code}"))
                 },
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_k8s_status_error_channel() {
+        let ok = r#"{"metadata":{},"status":"Success"}"#;
+        assert_eq!(parse_k8s_status_error(ok), Some((Some(0), None)));
+
+        let fail = r#"{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}"#;
+        let (code, reason) = parse_k8s_status_error(fail).unwrap();
+        assert_eq!(code, Some(42));
+        assert!(reason.unwrap().contains("non-zero exit code"));
+    }
+
+    #[test]
+    fn truncate_err_handles_multibyte_utf8() {
+        let long = "é".repeat(300);
+        let truncated = truncate_err(&long);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 259);
+    }
+
+    #[test]
+    fn rejects_traversal_in_k8s_path_segments() {
+        assert!(validate_k8s_path_segment("namespace", "agent-dev").is_ok());
+        assert!(validate_k8s_path_segment("namespace", "../kube-system").is_err());
+        assert!(validate_k8s_path_segment("pod_name", "pod?foo=bar").is_err());
     }
 }

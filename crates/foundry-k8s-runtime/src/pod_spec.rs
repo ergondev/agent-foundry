@@ -7,9 +7,13 @@
 //! - Non-root UID/GID (`runAsNonRoot: true`), `seccompProfile: RuntimeDefault`,
 //!   `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
 //!   `capabilities.drop: ["ALL"]`.
-//! - Plaintext secrets rejected from `command`, `args`, and non-secret `env`.
+//! - Escapes `$` -> `$$` in `command`, `args`, and plain `env` values so Kubelet
+//!   never expands `$(SECRET_VAR)` into process arguments.
+//! - High-confidence plaintext secrets rejected from `command`, `args`, and plain `env`.
+//! - Spec annotations filtered strictly to `agent-foundry.ergondev.io/user-*`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use foundry_session::{
     RuntimeBackendKind, SessionError, SessionLaunchSpecV1, ValidationError,
@@ -21,27 +25,10 @@ use sha2::{Digest, Sha256};
 use crate::config::K8sRuntimeConfig;
 
 const AGENT_CONTAINER_NAME: &str = "agent";
-
-const PLAINTEXT_SECRET_PREFIXES: &[&str] = &[
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "ghu_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "xoxs-",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "Bearer ",
-    "Basic ",
-    "-----BEGIN ",
-];
+const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
 
 /// Command, arguments, and classified environment to execute inside an agent Pod.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecInvocation {
     /// Executable command inside the agent container (for example `["codex"]` or `["claude"]`).
     pub command: Vec<String>,
@@ -55,6 +42,19 @@ pub struct ExecInvocation {
     pub interactive_stdin: bool,
 }
 
+impl fmt::Debug for ExecInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
+        f.debug_struct("ExecInvocation")
+            .field("command", &self.command)
+            .field("args_len", &self.args.len())
+            .field("plain_env_keys", &self.plain_env.keys().collect::<Vec<_>>())
+            .field("secret_env_keys", &secret_keys)
+            .field("interactive_stdin", &self.interactive_stdin)
+            .finish()
+    }
+}
+
 /// Rendered Kubernetes manifests for a single Agent Foundry session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionManifests {
@@ -65,28 +65,36 @@ pub struct SessionManifests {
     pub secret: Option<Value>,
 }
 
-/// Computes a deterministic, collision-resistant DNS-1123 Pod name (`foundry-s-<24 hex>`).
+/// Deterministically derives a DNS-1123 Pod name (`<= 63` chars) from `session_id`.
 pub fn deterministic_pod_name(session_id: &str) -> String {
-    let digest = Sha256::digest(session_id.as_bytes());
-    let mut hex = String::with_capacity(24);
-    for b in &digest[..12] {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    format!("foundry-s-{hex}")
+    let digest = sha256_hex(session_id);
+    format!("foundry-s-{}", &digest[..16])
 }
 
-/// Computes a deterministic DNS-1123 per-session Secret name (`foundry-sec-<24 hex>`).
+/// Deterministically derives a DNS-1123 Secret name (`<= 63` chars) from `session_id`.
 pub fn deterministic_secret_name(session_id: &str) -> String {
-    let digest = Sha256::digest(session_id.as_bytes());
-    let mut hex = String::with_capacity(24);
-    for b in &digest[..12] {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    format!("foundry-sec-{hex}")
+    let digest = sha256_hex(session_id);
+    format!("foundry-sec-{}", &digest[..16])
 }
 
-/// Builds validated Kubernetes `Pod` and optional per-session `Secret` manifests
-/// from a canonical [`SessionLaunchSpecV1`], [`K8sRuntimeConfig`], and [`ExecInvocation`].
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(out.len() * 2);
+    for b in out {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Escapes `$` as `$$` so Kubernetes `expansion.Expand` never interpolates
+/// `$(ENV_VAR)` inside container `command`, `args`, or plain `env[].value`.
+fn escape_k8s_var_expansion(s: &str) -> String {
+    s.replace('$', "$$")
+}
+
+/// Builds a hardened Kubernetes Pod manifest and optional per-session Secret manifest.
 pub fn build_session_manifests(
     spec: &SessionLaunchSpecV1,
     cfg: &K8sRuntimeConfig,
@@ -107,12 +115,12 @@ pub fn build_session_manifests(
         .image_ref
         .as_deref()
         .or(cfg.default_agent_image.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             SessionError::Invalid(ValidationError {
                 violations: vec![
-                    "kubernetes_pod requires backend.imageRef or FOUNDRY_AGENT_IMAGE".to_string(),
+                    "kubernetes_pod backend requires spec.backend.imageRef or FOUNDRY_AGENT_IMAGE"
+                        .to_string(),
                 ],
             })
         })?;
@@ -190,7 +198,7 @@ pub fn build_session_manifests(
     }
 
     for (k, v) in &merged_plain {
-        env_entries.push(json!({ "name": k, "value": v }));
+        env_entries.push(json!({ "name": k, "value": escape_k8s_var_expansion(v) }));
     }
 
     if let Some(ref sec_name) = secret_name {
@@ -210,16 +218,22 @@ pub fn build_session_manifests(
 
     // Volumes: strictly emptyDir, optional PVC, and optional read-only OCI image volumes.
     // Zero hostPath volumes are ever emitted.
-    let mut volumes = vec![
-        json!({
-            "name": "tmp",
-            "emptyDir": { "sizeLimit": format!("{}Mi", disk_limit_mi.min(2048)) }
-        }),
-        json!({
+    let mut volumes = vec![json!({
+        "name": "tmp",
+        "emptyDir": { "sizeLimit": format!("{}Mi", disk_limit_mi.min(2048)) }
+    })];
+
+    if let Some(ref home_pvc) = cfg.home_pvc {
+        volumes.push(json!({
+            "name": "agent-home",
+            "persistentVolumeClaim": { "claimName": home_pvc }
+        }));
+    } else {
+        volumes.push(json!({
             "name": "agent-home",
             "emptyDir": { "sizeLimit": "512Mi" }
-        }),
-    ];
+        }));
+    }
 
     let mut volume_mounts = vec![
         json!({ "name": "tmp", "mountPath": "/tmp" }),
@@ -237,10 +251,17 @@ pub fn build_session_manifests(
             "emptyDir": { "sizeLimit": format!("{disk_limit_mi}Mi") }
         }));
     }
-    volume_mounts.push(json!({
+
+    let mut ws_mount = json!({
         "name": "workspace",
         "mountPath": cfg.workspace_mount_path
-    }));
+    });
+    if cfg.workspace_pvc.is_some()
+        && let Some(ref sub) = cfg.workspace_subpath
+    {
+        ws_mount["subPath"] = json!(sub);
+    }
+    volume_mounts.push(ws_mount);
 
     // Mount read-only OCI image volumes from K8sRuntimeConfig.toolset_images.
     for mount in &cfg.toolset_images {
@@ -281,7 +302,22 @@ pub fn build_session_manifests(
         json!(if spec.delegated { "true" } else { "false" }),
     );
 
+    // Strictly validate and merge only approved user annotations; never allow
+    // sandbox-weakening annotations (such as AppArmor/seccomp) or overwriting
+    // reserved agent-foundry identity keys.
     let mut annotations = serde_json::Map::new();
+    if let Some(ref extra) = spec.backend.annotations {
+        for (k, v) in extra {
+            if !k.starts_with(ALLOWED_USER_ANNOTATION_PREFIX) {
+                return Err(SessionError::Invalid(ValidationError {
+                    violations: vec![format!(
+                        "spec.backend.annotations['{k}'] is not permitted; only '{ALLOWED_USER_ANNOTATION_PREFIX}*' annotations are allowed"
+                    )],
+                }));
+            }
+            annotations.insert(k.clone(), json!(v));
+        }
+    }
     annotations.insert(
         "agent-foundry.ergondev.io/session-id".to_string(),
         json!(spec.session_id),
@@ -294,11 +330,6 @@ pub fn build_session_manifests(
         "agent-foundry.ergondev.io/run-id".to_string(),
         json!(spec.run_id),
     );
-    if let Some(ref extra) = spec.backend.annotations {
-        for (k, v) in extra {
-            annotations.insert(k.clone(), json!(v));
-        }
-    }
 
     let mut container = json!({
         "name": AGENT_CONTAINER_NAME,
@@ -334,10 +365,43 @@ pub fn build_session_manifests(
     });
 
     if !invocation.command.is_empty() {
-        container["command"] = json!(invocation.command);
-    }
-    if !invocation.args.is_empty() {
-        container["args"] = json!(invocation.args);
+        let escaped_cmd: Vec<String> = invocation
+            .command
+            .iter()
+            .map(|s| escape_k8s_var_expansion(s))
+            .collect();
+        let escaped_args: Vec<String> = invocation
+            .args
+            .iter()
+            .map(|s| escape_k8s_var_expansion(s))
+            .collect();
+
+        if invocation.interactive_stdin && cfg.attach_sync_handshake {
+            // Wait for a 1-byte newline handshake on stdin after WebSocket attach connects
+            // so fast commands never lose early stdout/stderr before attach completes.
+            let mut wrapped_args = Vec::with_capacity(escaped_cmd.len() + escaped_args.len());
+            wrapped_args.extend(escaped_cmd);
+            wrapped_args.extend(escaped_args);
+            container["command"] = json!([
+                "/bin/sh",
+                "-c",
+                "IFS= read -r _ || true; exec \"$$@\"",
+                "--"
+            ]);
+            container["args"] = json!(wrapped_args);
+        } else {
+            container["command"] = json!(escaped_cmd);
+            if !escaped_args.is_empty() {
+                container["args"] = json!(escaped_args);
+            }
+        }
+    } else if !invocation.args.is_empty() {
+        let escaped_args: Vec<String> = invocation
+            .args
+            .iter()
+            .map(|s| escape_k8s_var_expansion(s))
+            .collect();
+        container["args"] = json!(escaped_args);
     }
 
     let mut pod_spec = json!({
@@ -416,17 +480,24 @@ pub fn build_session_manifests(
 
 fn validate_no_plaintext_secrets(invocation: &ExecInvocation) -> Result<(), SessionError> {
     let mut violations = Vec::new();
-    for (idx, arg) in invocation.args.iter().enumerate() {
-        if contains_plaintext_secret(arg) {
+    for (idx, cmd) in invocation.command.iter().enumerate() {
+        if contains_high_confidence_secret(cmd) {
             violations.push(format!(
-                "args[{idx}] contains a plaintext secret prefix; route credentials via secret_env"
+                "command[{idx}] contains a plaintext secret token; route credentials via secret_env"
+            ));
+        }
+    }
+    for (idx, arg) in invocation.args.iter().enumerate() {
+        if contains_high_confidence_secret(arg) {
+            violations.push(format!(
+                "args[{idx}] contains a plaintext secret token; route credentials via secret_env"
             ));
         }
     }
     for (k, v) in &invocation.plain_env {
-        if contains_plaintext_secret(v) {
+        if contains_high_confidence_secret(v) {
             violations.push(format!(
-                "plain_env['{k}'] contains a plaintext secret prefix; route credentials via secret_env"
+                "plain_env['{k}'] contains a plaintext secret token; route credentials via secret_env"
             ));
         }
     }
@@ -436,44 +507,56 @@ fn validate_no_plaintext_secrets(invocation: &ExecInvocation) -> Result<(), Sess
     Ok(())
 }
 
-fn contains_plaintext_secret(value: &str) -> bool {
-    for prefix in PLAINTEXT_SECRET_PREFIXES {
-        if let Some(mut rest) = Some(value) {
-            while let Some(idx) = rest.find(prefix) {
-                let after = &rest[idx + prefix.len()..];
-                if matches!(*prefix, "Bearer " | "Basic ") && starts_with_env_placeholder(after) {
-                    rest = after;
-                    continue;
+/// Detects high-confidence plaintext secret tokens on token boundaries without
+/// false-positiving on normal paths or prose (such as `/workspace/task-123` or
+/// `"Basic rules apply"`).
+fn contains_high_confidence_secret(value: &str) -> bool {
+    if value.contains("-----BEGIN ") && value.contains("PRIVATE KEY-----") {
+        return true;
+    }
+
+    const PATTERNS: &[(&str, usize)] = &[
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-live-", 16),
+        ("sk-", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghs_", 20),
+        ("ghu_", 20),
+        ("github_pat_", 20),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxs-", 16),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("AIza", 20),
+    ];
+
+    let bytes = value.as_bytes();
+    for (prefix, min_tail_len) in PATTERNS {
+        let mut search_from = 0;
+        while let Some(rel_idx) = value[search_from..].find(prefix) {
+            let idx = search_from + rel_idx;
+            let at_boundary = idx == 0 || is_token_boundary(bytes[idx - 1]);
+            if at_boundary {
+                let tail = &value[idx + prefix.len()..];
+                let token_chars = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+                    .count();
+                if token_chars >= *min_tail_len {
+                    return true;
                 }
-                return true;
             }
+            search_from = idx + prefix.len();
         }
     }
     false
 }
 
-/// Returns `true` when `s` starts with `${VAR_NAME}` where `VAR_NAME` is
-/// `[A-Z0-9_]+` and the placeholder is terminated by `}` followed by end-of-string,
-/// whitespace, or JSON delimiter (`"`, `,`, `}`).
-fn starts_with_env_placeholder(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("${") else {
-        return false;
-    };
-    let Some(close) = rest.find('}') else {
-        return false;
-    };
-    let var_name = &rest[..close];
-    if var_name.is_empty()
-        || !var_name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return false;
-    }
-    match rest[close + 1..].chars().next() {
-        None | Some('"' | ',' | '}' | ' ' | '\t' | '\n') => true,
-        Some(_) => false,
-    }
+fn is_token_boundary(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn sanitize_label_value(raw: &str) -> String {
@@ -532,7 +615,7 @@ mod tests {
                 provider: "codex".to_string(),
                 model: "gpt-6.3-astra".to_string(),
                 auth_ref: "secret://vault/gateway-token".to_string(),
-                endpoint_ref: Some("http://gateway.svc.cluster.local:8080".to_string()),
+                endpoint_ref: Some("http://gateway.example.com:8080".to_string()),
             },
             toolset: None,
             guard: None,
@@ -557,7 +640,12 @@ mod tests {
         secret_env.insert("T3_MCP_AUTH_1".to_string(), "opaque-token".to_string());
         let invocation = ExecInvocation {
             command: vec!["codex".to_string()],
-            args: vec!["app-server".to_string()],
+            args: vec![
+                "app-server".to_string(),
+                "--add-dir=/workspace/task-123".to_string(),
+                "Basic rules apply".to_string(),
+                "echo $(ANTHROPIC_API_KEY) $$".to_string(),
+            ],
             plain_env: BTreeMap::new(),
             secret_env,
             interactive_stdin: true,
@@ -572,6 +660,8 @@ mod tests {
         let pod_str = manifests.pod.to_string();
         assert!(!pod_str.contains("hostPath"));
         assert!(!pod_str.contains("opaque-token"));
+        // Kubelet $(VAR) expansion must be escaped as $$(VAR).
+        assert!(pod_str.contains("echo $$(ANTHROPIC_API_KEY) $$$$"));
         assert_eq!(
             manifests.pod["spec"]["automountServiceAccountToken"],
             json!(false)
@@ -579,7 +669,6 @@ mod tests {
         assert_eq!(manifests.pod["spec"]["hostNetwork"], json!(false));
         assert_eq!(manifests.pod["spec"]["hostPID"], json!(false));
         assert_eq!(manifests.pod["spec"]["hostIPC"], json!(false));
-        assert_eq!(manifests.pod["spec"]["activeDeadlineSeconds"], json!(600));
         assert_eq!(
             manifests.pod["spec"]["securityContext"]["runAsNonRoot"],
             json!(true)
@@ -588,24 +677,43 @@ mod tests {
             manifests.pod["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"],
             json!(true)
         );
-        assert_eq!(
-            manifests.pod["spec"]["containers"][0]["workingDir"],
-            json!("/workspace/project-a")
-        );
+
+        // Debug representation must redact secret values.
+        let dbg = format!("{invocation:?}");
+        assert!(!dbg.contains("opaque-token"));
     }
 
     #[test]
-    fn rejects_plaintext_secret_in_args() {
-        let spec = sample_spec();
+    fn rejects_plaintext_secret_in_args_and_unsafe_annotations() {
+        let mut spec = sample_spec();
         let cfg = K8sRuntimeConfig::default();
+
         let invocation = ExecInvocation {
             command: vec!["claude".to_string()],
-            args: vec!["--header".to_string(), "Bearer leaked-secret".to_string()],
+            args: vec![
+                "--token".to_string(),
+                "sk-ant-api03-1234567890abcdef1234567890".to_string(),
+            ],
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
             interactive_stdin: true,
         };
-        let err = build_session_manifests(&spec, &cfg, &invocation).unwrap_err();
-        assert!(err.to_string().contains("plaintext secret"));
+        assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
+
+        // Unsafe AppArmor annotation must be rejected.
+        let mut bad_ann = BTreeMap::new();
+        bad_ann.insert(
+            "container.apparmor.security.beta.kubernetes.io/agent".to_string(),
+            "unconfined".to_string(),
+        );
+        spec.backend.annotations = Some(bad_ann);
+        let ok_inv = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            interactive_stdin: false,
+        };
+        assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
     }
 }

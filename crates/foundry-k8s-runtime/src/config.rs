@@ -31,8 +31,15 @@ pub struct K8sRuntimeConfig {
     pub node_selector: BTreeMap<String, String>,
     /// Optional PVC claim name for `/workspace`. When `None`, an isolated `emptyDir` is used.
     pub workspace_pvc: Option<String>,
+    /// Optional `subPath` inside `workspace_pvc` to isolate sessions/projects.
+    pub workspace_subpath: Option<String>,
     /// Container workspace mount path (default `/workspace`).
     pub workspace_mount_path: String,
+    /// Optional host-side workspace root used by `foundry-t3-shim` to map caller `cwd`
+    /// into `spec.backend.workspace_rel_path` (fail-closed if caller `cwd` escapes it).
+    pub workspace_host_root: Option<String>,
+    /// Optional PVC claim name for `/home/agent` so provider state and `--resume` persist.
+    pub home_pvc: Option<String>,
     /// Read-only OCI image volumes mounted at `/opt/foundry-toolsets/<name>`.
     pub toolset_images: Vec<ToolsetImageMount>,
     /// Non-root UID for spawned agent Pods (default `1000`).
@@ -49,13 +56,13 @@ pub struct K8sRuntimeConfig {
     pub default_memory_mib: u32,
     /// Default ephemeral storage limit in MiB for T3 shim sessions (default `4096`).
     pub default_disk_mib: u32,
-    /// Default session timeout in seconds for T3 shim sessions (default `1800`).
+    /// Default session timeout in seconds for T3 shim sessions (default `7200`).
     pub default_timeout_secs: u32,
-    /// Optional local CLI directory for fast `--version` / lightweight probes.
-    pub local_bin_dir: Option<String>,
-    /// Whether lightweight non-session probes may run locally when `local_bin_dir` has the binary.
-    pub allow_local_probes: bool,
-    /// Extra environment variable names allowed to pass through to agent Pods.
+    /// When true, interactive Pods wait for a 1-byte newline handshake on stdin
+    /// after WebSocket attach connects so early stdout/stderr is never lost.
+    pub attach_sync_handshake: bool,
+    /// Extra environment variable names allowed to pass through to agent Pods
+    /// (always routed into the per-session Kubernetes Secret).
     pub forward_env_allowlist: Vec<String>,
 }
 
@@ -69,7 +76,10 @@ impl Default for K8sRuntimeConfig {
             runtime_class_name: None,
             node_selector: BTreeMap::new(),
             workspace_pvc: None,
+            workspace_subpath: None,
             workspace_mount_path: "/workspace".to_string(),
+            workspace_host_root: None,
+            home_pvc: None,
             toolset_images: Vec::new(),
             run_as_user: 1000,
             run_as_group: 1000,
@@ -78,9 +88,8 @@ impl Default for K8sRuntimeConfig {
             default_cpu_millicores: 2000,
             default_memory_mib: 2048,
             default_disk_mib: 4096,
-            default_timeout_secs: 1800,
-            local_bin_dir: None,
-            allow_local_probes: false,
+            default_timeout_secs: 7200,
+            attach_sync_handshake: true,
             forward_env_allowlist: Vec::new(),
         }
     }
@@ -131,10 +140,28 @@ impl K8sRuntimeConfig {
             cfg.workspace_pvc = Some(pvc.trim().to_string());
         }
 
+        if let Ok(sub) = env::var("FOUNDRY_WORKSPACE_SUBPATH")
+            && !sub.trim().is_empty()
+        {
+            cfg.workspace_subpath = Some(sub.trim().to_string());
+        }
+
         if let Ok(mp) = env::var("FOUNDRY_WORKSPACE_MOUNT_PATH")
             && !mp.trim().is_empty()
         {
             cfg.workspace_mount_path = mp.trim().to_string();
+        }
+
+        if let Ok(root) = env::var("FOUNDRY_WORKSPACE_HOST_ROOT")
+            && !root.trim().is_empty()
+        {
+            cfg.workspace_host_root = Some(root.trim().to_string());
+        }
+
+        if let Ok(pvc) = env::var("FOUNDRY_HOME_PVC")
+            && !pvc.trim().is_empty()
+        {
+            cfg.home_pvc = Some(pvc.trim().to_string());
         }
 
         if let Ok(raw) = env::var("FOUNDRY_NODE_SELECTOR") {
@@ -188,15 +215,10 @@ impl K8sRuntimeConfig {
         if let Ok(v) = env::var("FOUNDRY_DEFAULT_TIMEOUT_SECS") {
             cfg.default_timeout_secs = parse_u32("FOUNDRY_DEFAULT_TIMEOUT_SECS", &v)?;
         }
-        if let Ok(dir) = env::var("FOUNDRY_LOCAL_BIN_DIR")
-            && !dir.trim().is_empty()
-        {
-            cfg.local_bin_dir = Some(dir.trim().to_string());
-        }
-        if let Ok(flag) = env::var("FOUNDRY_ALLOW_LOCAL_PROBES") {
-            cfg.allow_local_probes = matches!(
+        if let Ok(flag) = env::var("FOUNDRY_ATTACH_SYNC_HANDSHAKE") {
+            cfg.attach_sync_handshake = !matches!(
                 flag.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
+                "0" | "false" | "no"
             );
         }
         if let Ok(raw) = env::var("FOUNDRY_FORWARD_ENV_ALLOWLIST") {
@@ -241,6 +263,16 @@ impl K8sRuntimeConfig {
         {
             violations.push("workspacePvc must be a valid DNS-1123 subdomain".to_string());
         }
+        if let Some(ref sub) = self.workspace_subpath
+            && (sub.starts_with('/') || sub.contains("..") || sub.contains('\0'))
+        {
+            violations.push("workspaceSubpath must be a clean relative path".to_string());
+        }
+        if let Some(ref pvc) = self.home_pvc
+            && !is_dns1123_subdomain(pvc)
+        {
+            violations.push("homePvc must be a valid DNS-1123 subdomain".to_string());
+        }
         for mount in &self.toolset_images {
             if !is_dns1123_label(&mount.name) {
                 violations.push(format!(
@@ -259,8 +291,8 @@ impl K8sRuntimeConfig {
         if self.pod_start_timeout_secs == 0 || self.pod_start_timeout_secs > 600 {
             violations.push("podStartTimeoutSecs must be in 1..=600".to_string());
         }
-        if self.termination_grace_period_secs <= 0 || self.termination_grace_period_secs > 300 {
-            violations.push("terminationGracePeriodSecs must be in 1..=300".to_string());
+        if self.termination_grace_period_secs < 0 || self.termination_grace_period_secs > 300 {
+            violations.push("terminationGracePeriodSecs must be in 0..=300".to_string());
         }
         if !violations.is_empty() {
             return Err(SessionError::Invalid(ValidationError { violations }));
@@ -269,18 +301,27 @@ impl K8sRuntimeConfig {
     }
 }
 
-pub(crate) fn is_dns1123_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 63
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !value.starts_with('-')
-        && !value.ends_with('-')
+pub(crate) fn is_dns1123_label(s: &str) -> bool {
+    if s.is_empty() || s.len() > 63 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-pub(crate) fn is_dns1123_subdomain(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 253 && value.split('.').all(is_dns1123_label)
+pub(crate) fn is_dns1123_subdomain(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    s.split('.').all(is_dns1123_label)
 }
 
 fn invalid_cfg(msg: &str) -> SessionError {
@@ -293,7 +334,7 @@ fn parse_positive_i64(name: &str, raw: &str) -> Result<i64, SessionError> {
     let val = raw
         .trim()
         .parse::<i64>()
-        .map_err(|_| invalid_cfg(&format!("{name} must be an integer")))?;
+        .map_err(|_| invalid_cfg(&format!("{name} must be a positive integer")))?;
     if val <= 0 {
         return Err(invalid_cfg(&format!("{name} must be > 0")));
     }
@@ -318,8 +359,7 @@ mod tests {
 
     #[test]
     fn default_config_is_valid() {
-        let cfg = K8sRuntimeConfig::default();
-        assert!(cfg.validate().is_ok());
+        assert!(K8sRuntimeConfig::default().validate().is_ok());
     }
 
     #[test]

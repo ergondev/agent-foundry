@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use foundry_session::{
     LaunchPlanV1, RuntimeBackend, RuntimeBackendKind, RuntimeBackendTargetV1, SCHEMA_VERSION,
@@ -45,7 +45,25 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         &self.config
     }
 
+    async fn cleanup_resources(
+        &self,
+        namespace: &str,
+        pod_name: Option<&str>,
+        secret_name: Option<&str>,
+    ) {
+        if let Some(pod) = pod_name {
+            let _ = self
+                .transport
+                .delete_pod(namespace, pod, self.config.termination_grace_period_secs)
+                .await;
+        }
+        if let Some(sec) = secret_name {
+            let _ = self.transport.delete_secret(namespace, sec).await;
+        }
+    }
+
     /// Launches a Pod and optional per-session Secret asynchronously.
+    /// Fails closed and rolls back both resources if `patch_secret_owner` fails.
     pub async fn launch_async(
         &self,
         spec: &SessionLaunchSpecV1,
@@ -66,21 +84,41 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         {
             Ok(snap) => snap,
             Err(err) => {
-                if let Some(ref sec_name) = manifests.secret_name {
-                    let _ = self
-                        .transport
-                        .delete_secret(&manifests.namespace, sec_name)
-                        .await;
-                }
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    None,
+                    manifests.secret_name.as_deref(),
+                )
+                .await;
                 return Err(err);
             }
         };
 
-        if let (Some(sec_name), Some(pod_uid)) = (&manifests.secret_name, &created.uid) {
-            let _ = self
+        if let Some(ref sec_name) = manifests.secret_name {
+            let Some(ref pod_uid) = created.uid else {
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    Some(&manifests.pod_name),
+                    Some(sec_name),
+                )
+                .await;
+                return Err(SessionError::Backend(
+                    "created Pod response missing metadata.uid; refusing to leave orphaned session Secret".to_string(),
+                ));
+            };
+            if let Err(err) = self
                 .transport
                 .patch_secret_owner(&manifests.namespace, sec_name, &manifests.pod_name, pod_uid)
+                .await
+            {
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    Some(&manifests.pod_name),
+                    Some(sec_name),
+                )
                 .await;
+                return Err(err);
+            }
         }
 
         {
@@ -110,9 +148,9 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
     }
 
     /// Runs a full interactive session lifecycle:
-    /// 1. Creates per-session Secret + isolated Pod (patching ownerReference).
+    /// 1. Creates per-session Secret + isolated Pod (patching `ownerReferences`, rolling back on error).
     /// 2. Waits until the Pod reaches `Running` (or terminal state).
-    /// 3. Attaches stdio via Kubernetes `v5.channel.k8s.io` WebSocket until completion.
+    /// 3. Attaches stdio via Kubernetes `v5.channel.k8s.io` WebSocket until completion or SIGTERM/SIGINT.
     /// 4. Always cleans up the Pod and per-session Secret before returning the exit code.
     pub async fn run_interactive_session(
         &self,
@@ -134,44 +172,139 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         {
             Ok(snap) => snap,
             Err(err) => {
-                if let Some(ref sec_name) = manifests.secret_name {
-                    let _ = self
-                        .transport
-                        .delete_secret(&manifests.namespace, sec_name)
-                        .await;
-                }
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    None,
+                    manifests.secret_name.as_deref(),
+                )
+                .await;
                 return Err(err);
             }
         };
 
-        if let (Some(sec_name), Some(pod_uid)) = (&manifests.secret_name, &created.uid) {
-            let _ = self
+        if let Some(ref sec_name) = manifests.secret_name {
+            let Some(ref pod_uid) = created.uid else {
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    Some(&manifests.pod_name),
+                    Some(sec_name),
+                )
+                .await;
+                return Err(SessionError::Backend(
+                    "created Pod response missing metadata.uid; refusing to leave orphaned session Secret".to_string(),
+                ));
+            };
+            if let Err(err) = self
                 .transport
                 .patch_secret_owner(&manifests.namespace, sec_name, &manifests.pod_name, pod_uid)
+                .await
+            {
+                self.cleanup_resources(
+                    &manifests.namespace,
+                    Some(&manifests.pod_name),
+                    Some(sec_name),
+                )
                 .await;
+                return Err(err);
+            }
         }
+
+        let send_sync_handshake = invocation.interactive_stdin && self.config.attach_sync_handshake;
+        let hard_timeout = Duration::from_secs(spec.resources.timeout_seconds.saturating_add(30));
 
         let outcome = self
-            .wait_and_attach(&manifests.namespace, &manifests.pod_name, created)
-            .await;
-
-        // Always clean up Pod and Secret on exit (fail-safe zero-leak cleanup).
-        let _ = self
-            .transport
-            .delete_pod(
+            .wait_and_attach_with_signals(
                 &manifests.namespace,
                 &manifests.pod_name,
-                self.config.termination_grace_period_secs,
+                created,
+                send_sync_handshake,
+                hard_timeout,
             )
             .await;
-        if let Some(ref sec_name) = manifests.secret_name {
-            let _ = self
-                .transport
-                .delete_secret(&manifests.namespace, sec_name)
-                .await;
-        }
+
+        // Always clean up Pod and Secret on exit or signal (fail-safe zero-leak cleanup).
+        self.cleanup_resources(
+            &manifests.namespace,
+            Some(&manifests.pod_name),
+            manifests.secret_name.as_deref(),
+        )
+        .await;
 
         outcome
+    }
+
+    async fn wait_and_attach_with_signals(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        initial: PodStatusSnapshot,
+        send_sync_handshake: bool,
+        hard_timeout: Duration,
+    ) -> Result<ExecOutcome, SessionError> {
+        let session_fut = self.wait_and_attach(namespace, pod_name, initial, send_sync_handshake);
+
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+
+            let term_fut = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let int_fut = async {
+                match sigint.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                res = tokio::time::timeout(hard_timeout, session_fut) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => Ok(ExecOutcome {
+                            exit_code: 124,
+                            failure_reason: Some("session exceeded activeDeadlineSeconds".to_string()),
+                        }),
+                    }
+                }
+                _ = term_fut => Ok(ExecOutcome {
+                    exit_code: 143,
+                    failure_reason: Some("terminated by SIGTERM".to_string()),
+                }),
+                _ = int_fut => Ok(ExecOutcome {
+                    exit_code: 130,
+                    failure_reason: Some("interrupted by SIGINT".to_string()),
+                }),
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                res = tokio::time::timeout(hard_timeout, session_fut) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => Ok(ExecOutcome {
+                            exit_code: 124,
+                            failure_reason: Some("session exceeded activeDeadlineSeconds".to_string()),
+                        }),
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => Ok(ExecOutcome {
+                    exit_code: 130,
+                    failure_reason: Some("interrupted by Ctrl-C".to_string()),
+                }),
+            }
+        }
     }
 
     async fn wait_and_attach(
@@ -179,6 +312,7 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
         namespace: &str,
         pod_name: &str,
         initial: PodStatusSnapshot,
+        send_sync_handshake: bool,
     ) -> Result<ExecOutcome, SessionError> {
         let deadline = Instant::now() + Duration::from_secs(self.config.pod_start_timeout_secs);
         let mut snap = initial;
@@ -202,7 +336,10 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
                     if let Some(ref r) = snap.reason
                         && matches!(
                             r.as_str(),
-                            "ErrImagePull" | "ImagePullBackOff" | "CreateContainerConfigError"
+                            "ErrImagePull"
+                                | "ImagePullBackOff"
+                                | "CreateContainerConfigError"
+                                | "InvalidImageName"
                         )
                     {
                         return Err(SessionError::Backend(format!(
@@ -221,9 +358,33 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
             }
         }
 
-        self.transport
-            .attach_stdio(namespace, pod_name, "agent")
+        match self
+            .transport
+            .attach_stdio(namespace, pod_name, "agent", send_sync_handshake)
             .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(attach_err) => {
+                // If the container terminated between `Running` and WebSocket attach,
+                // surface its real exit code rather than masking it as an attach error.
+                if let Ok(final_snap) = self.transport.get_pod(namespace, pod_name).await
+                    && matches!(final_snap.phase.as_str(), "Succeeded" | "Failed")
+                {
+                    let code = final_snap.container_exit_code.unwrap_or_else(|| {
+                        if final_snap.phase == "Succeeded" {
+                            0
+                        } else {
+                            1
+                        }
+                    });
+                    return Ok(ExecOutcome {
+                        exit_code: code,
+                        failure_reason: if code == 0 { None } else { final_snap.reason },
+                    });
+                }
+                Err(attach_err)
+            }
+        }
     }
 
     /// Queries live Pod status asynchronously.
@@ -300,7 +461,7 @@ impl<T: K8sTransport> KubernetesPodBackend<T> {
             backend_handle: Some(format!("kubernetes_pod:{pod_name}")),
             exit_code: None,
             failure_reason: reason.map(ToString::to_string),
-            updated_at: "2027-01-01T00:00:00Z".to_string(),
+            updated_at: now_rfc3339_utc(),
         };
         validate_session_status(&status)?;
         Ok(status)
@@ -394,6 +555,31 @@ fn block_on_future<F: std::future::Future<Output = T>, T>(fut: F) -> T {
     }
 }
 
+fn now_rfc3339_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil date conversion (Howard Hinnant algorithm) to avoid pulling in chrono/time.
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
 fn snapshot_to_status(
     session_id: String,
     thread_id: String,
@@ -418,7 +604,7 @@ fn snapshot_to_status(
         backend_handle: Some(format!("kubernetes_pod:{pod_name}")),
         exit_code: snap.container_exit_code,
         failure_reason: snap.reason.clone(),
-        updated_at: "2027-01-01T00:00:00Z".to_string(),
+        updated_at: now_rfc3339_utc(),
     };
     validate_session_status(&status)?;
     Ok(status)
@@ -498,6 +684,7 @@ mod tests {
             .await
             .expect("interactive run");
         assert_eq!(outcome.exit_code, 0);
+        assert_eq!(mock.last_handshake_flag(), Some(true));
 
         let pod_name = deterministic_pod_name(&spec.session_id);
         let sec_name = deterministic_secret_name(&spec.session_id);
@@ -505,6 +692,39 @@ mod tests {
         assert!(mock.created_pod(&pod_name).is_some());
         assert!(mock.created_secret(&sec_name).is_some());
         assert_eq!(mock.owner_patches().len(), 1);
+        assert_eq!(mock.deleted_pods(), vec![pod_name]);
+        assert_eq!(mock.deleted_secrets(), vec![sec_name]);
+    }
+
+    #[tokio::test]
+    async fn rolls_back_pod_and_secret_when_owner_patch_fails() {
+        let mock = Arc::new(MockK8sTransport::with_exit_code(0));
+        mock.set_fail_patch_secret_owner(true);
+        let cfg = K8sRuntimeConfig {
+            namespace: "agent-dev".to_string(),
+            ..K8sRuntimeConfig::default()
+        };
+        let backend = KubernetesPodBackend::new(cfg, mock.clone()).expect("backend");
+        let spec = sample_spec();
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert("ANTHROPIC_API_KEY".to_string(), "test-key-val".to_string());
+        let inv = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env,
+            interactive_stdin: true,
+        };
+
+        let err = backend
+            .run_interactive_session(&spec, &inv)
+            .await
+            .expect_err("must fail closed when owner patch fails");
+        assert!(err.to_string().contains("patch_secret_owner"));
+
+        let pod_name = deterministic_pod_name(&spec.session_id);
+        let sec_name = deterministic_secret_name(&spec.session_id);
         assert_eq!(mock.deleted_pods(), vec![pod_name]);
         assert_eq!(mock.deleted_secrets(), vec![sec_name]);
     }
