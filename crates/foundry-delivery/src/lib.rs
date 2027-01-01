@@ -1,7 +1,7 @@
 //! Canonical `agent-foundry.message-delivery.v1` types, validators, and
 //! race-free per-thread delivery coordinator.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -705,6 +705,10 @@ struct CoordinatorState {
     /// should drop coordinators for archived threads or prune externally.
     messages: HashMap<String, MessageDeliveryEnvelopeV1>,
     queue: VecDeque<String>,
+    /// Client message IDs currently in `queue` that were requeued from an
+    /// earlier run's unconsumed `steering` state. While non-empty, newly
+    /// arriving messages queue behind them instead of overtaking them.
+    requeued_steers: HashSet<String>,
 }
 
 impl CoordinatorState {
@@ -733,6 +737,7 @@ impl CoordinatorState {
     }
 
     fn remove_from_queue(&mut self, client_message_id: &str) {
+        self.requeued_steers.remove(client_message_id);
         if let Some(pos) = self.queue.iter().position(|id| id == client_message_id) {
             self.queue.remove(pos);
             self.reindex_queue();
@@ -789,6 +794,7 @@ impl ThreadDeliveryCoordinator {
                 active_run: None,
                 messages: HashMap::new(),
                 queue: VecDeque::new(),
+                requeued_steers: HashSet::new(),
             }),
         }
     }
@@ -849,30 +855,39 @@ impl ThreadDeliveryCoordinator {
                 run_id: active.run_id.clone(),
             });
         }
+
+        let promoted = if let Some(front_id) = st.queue.front().cloned() {
+            if let Some(current) = st.messages.get(&front_id).cloned() {
+                if current.delivery_state != DeliveryState::Queued {
+                    return Err(CoordinatorError::ForbiddenTransition {
+                        client_message_id: front_id,
+                        from: Some(current.delivery_state),
+                        to: DeliveryState::Steering,
+                    });
+                }
+                let ordinal = st.alloc_ordinal()?;
+                st.queue.pop_front();
+                st.requeued_steers.remove(&front_id);
+                st.reindex_queue();
+                Some((front_id, current, ordinal))
+            } else {
+                st.queue.pop_front();
+                st.requeued_steers.remove(&front_id);
+                st.reindex_queue();
+                None
+            }
+        } else {
+            None
+        };
+
         st.active_run = Some(ActiveRun {
             run_id: run_id.clone(),
             steering_window_open: true,
         });
 
-        let Some(front_id) = st.queue.front().cloned() else {
+        let Some((front_id, current, ordinal)) = promoted else {
             return Ok(None);
         };
-        let Some(current) = st.messages.get(&front_id).cloned() else {
-            st.queue.pop_front();
-            st.reindex_queue();
-            return Ok(None);
-        };
-        if current.delivery_state != DeliveryState::Queued {
-            return Err(CoordinatorError::ForbiddenTransition {
-                client_message_id: front_id,
-                from: Some(current.delivery_state),
-                to: DeliveryState::Steering,
-            });
-        }
-
-        let ordinal = st.alloc_ordinal()?;
-        st.queue.pop_front();
-        st.reindex_queue();
 
         let updated = MessageDeliveryEnvelopeV1 {
             schema_version: SCHEMA_VERSION.to_string(),
@@ -1028,6 +1043,7 @@ impl ThreadDeliveryCoordinator {
             if !st.queue.iter().any(|id| id == cmsg_id) {
                 st.queue.push_front(cmsg_id.clone());
             }
+            st.requeued_steers.insert(cmsg_id.clone());
         }
         for cmsg_id in &requeue_ids {
             if let Some(env) = st.messages.get_mut(cmsg_id) {
@@ -1237,7 +1253,9 @@ impl ThreadDeliveryCoordinator {
             DeliveryState::Sending => {}
         }
 
-        let updated = if let Some(run_id) = st.can_steer_into(preferred_run_id) {
+        let updated = if st.requeued_steers.is_empty()
+            && let Some(run_id) = st.can_steer_into(preferred_run_id)
+        {
             let ordinal = st.alloc_ordinal()?;
             MessageDeliveryEnvelopeV1 {
                 schema_version: SCHEMA_VERSION.to_string(),
@@ -1482,6 +1500,11 @@ impl ThreadDeliveryCoordinator {
                 }
             }
             DeliveryState::Queued => {
+                if st.active_run.as_ref().map(|r| r.run_id.as_str()) != Some(run_id) {
+                    return Err(CoordinatorError::RunNotActive {
+                        run_id: run_id.to_string(),
+                    });
+                }
                 st.remove_from_queue(client_message_id);
                 let ordinal = st.alloc_ordinal()?;
                 MessageDeliveryEnvelopeV1 {
@@ -1498,6 +1521,11 @@ impl ThreadDeliveryCoordinator {
                 }
             }
             DeliveryState::Sending => {
+                if st.active_run.as_ref().map(|r| r.run_id.as_str()) != Some(run_id) {
+                    return Err(CoordinatorError::RunNotActive {
+                        run_id: run_id.to_string(),
+                    });
+                }
                 let msg_id = message_id_if_sending
                     .filter(|s| is_non_empty(s))
                     .ok_or_else(|| {
@@ -1634,19 +1662,13 @@ impl ThreadDeliveryCoordinator {
 
     /// Returns a snapshot of the envelope for `client_message_id`, if known.
     pub fn get_envelope(&self, client_message_id: &str) -> Option<MessageDeliveryEnvelopeV1> {
-        self.state
-            .lock()
-            .ok()?
-            .messages
-            .get(client_message_id)
-            .cloned()
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.messages.get(client_message_id).cloned()
     }
 
     /// Returns all currently `queued` messages in strict FIFO order.
     pub fn queue_snapshot(&self) -> Vec<MessageDeliveryEnvelopeV1> {
-        let Ok(st) = self.state.lock() else {
-            return Vec::new();
-        };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.queue
             .iter()
             .filter_map(|id| st.messages.get(id).cloned())
@@ -1656,9 +1678,7 @@ impl ThreadDeliveryCoordinator {
     /// Returns all bound (`steering` or `committed`) messages sorted strictly
     /// by `sequenceOrdinal` ascending.
     pub fn transcript_snapshot(&self) -> Vec<MessageDeliveryEnvelopeV1> {
-        let Ok(st) = self.state.lock() else {
-            return Vec::new();
-        };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut bound: Vec<MessageDeliveryEnvelopeV1> = st
             .messages
             .values()

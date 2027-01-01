@@ -823,4 +823,142 @@ fn begin_run_with_next_follow_up_prevents_new_steer_overtaking_requeued_steer() 
     assert_eq!(new_env.delivery_state, DeliveryState::Steering);
     assert_eq!(new_env.sequence_ordinal, Some(2));
     assert!(prom.envelope.sequence_ordinal < new_env.sequence_ordinal);
+    // Promoted message must no longer remain in the FIFO queue.
+    assert!(coord.queue_snapshot().is_empty());
+    // Starting another run while active must fail with RunAlreadyActive.
+    assert!(matches!(
+        coord.begin_run_with_next_follow_up("run_3", ts),
+        Err(CoordinatorError::RunAlreadyActive { .. })
+    ));
+}
+
+#[test]
+fn multiple_requeued_steers_cannot_be_overtaken_by_new_steer() {
+    let coord = ThreadDeliveryCoordinator::new("thr_multi_requeue_order");
+    let ts = "2027-01-01T12:16:00Z";
+
+    coord.begin_run("r1").expect("begin r1");
+    coord.submit_local("s1", ts).expect("submit s1");
+    coord
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    coord.submit_local("s2", ts).expect("submit s2");
+    coord
+        .acknowledge("s2", "m2", Some("r1"), ts)
+        .expect("ack s2");
+    coord.complete_run("r1", ts).expect("complete r1");
+
+    // Both s1 and s2 are queued in order [s1, s2].
+    let prom1 = coord
+        .begin_run_with_next_follow_up("r2", ts)
+        .expect("begin r2")
+        .expect("promoted s1");
+    assert_eq!(prom1.client_message_id, "s1");
+    assert_eq!(
+        coord
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s2"]
+    );
+
+    // New steer arrives while s2 is still queued -> MUST queue behind s2, not overtake it.
+    coord.submit_local("new", ts).expect("submit new");
+    let (new_env, _) = coord
+        .acknowledge("new", "m_new", Some("r2"), ts)
+        .expect("ack new");
+    assert_eq!(new_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(new_env.queue_position, Some(2));
+    assert_eq!(
+        coord
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s2", "new"]
+    );
+
+    // Promoting s2 then new yields strict FIFO order ["s1", "s2", "new"].
+    coord
+        .promote_queued_to_steering("s2", "r2", ts)
+        .expect("promote s2");
+    coord
+        .promote_queued_to_steering("new", "r2", ts)
+        .expect("promote new");
+    assert_eq!(
+        coord
+            .transcript_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1", "s2", "new"]
+    );
+}
+
+#[test]
+fn commit_message_with_step_and_terminal_run_guards() {
+    let coord = ThreadDeliveryCoordinator::new("thr_commit_step_guards");
+    let ts = "2027-01-01T12:17:00Z";
+
+    // Blank reason rejected on fail_run and cancel_run.
+    coord.begin_run("r1").expect("begin r1");
+    assert!(matches!(
+        coord.fail_run("r1", "   ", ts),
+        Err(CoordinatorError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        coord.cancel_run("r1", "", ts),
+        Err(CoordinatorError::InvalidArgument(_))
+    ));
+
+    // Steering guards in commit_message_with_step: blank step, wrong run, different watermark.
+    coord.submit_local("s1", ts).expect("submit s1");
+    coord
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    assert!(matches!(
+        coord.commit_message_with_step("s1", None, "r1", "   ", ts),
+        Err(CoordinatorError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        coord.commit_message_with_step("s1", None, "r_other", "step_1", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+    coord
+        .mark_consumed_by_model_step("s1", "r1", "step_1", ts)
+        .expect("mark step_1");
+    assert!(matches!(
+        coord.commit_message_with_step("s1", None, "r1", "step_2", ts),
+        Err(CoordinatorError::WatermarkAlreadySet { .. })
+    ));
+
+    // Requeue an unconsumed steer s2 when r1 ends.
+    coord.submit_local("s2", ts).expect("submit s2");
+    coord
+        .acknowledge("s2", "m2", Some("r1"), ts)
+        .expect("ack s2");
+    coord.complete_run("r1", ts).expect("complete r1");
+
+    // R2-2: queued message cannot be committed to ended run r1.
+    assert!(matches!(
+        coord.commit_message_with_step("s2", None, "r1", "step_9", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+
+    // R2-2: sending message cannot be committed to a ghost run that never started.
+    coord.submit_local("s_ghost", ts).expect("submit ghost");
+    assert!(matches!(
+        coord.commit_message_with_step("s_ghost", Some("m_ghost"), "ghost", "step_9", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+
+    // R2-2: queued message cannot be committed to r1 while r2 is active.
+    coord.begin_run("r2").expect("begin r2");
+    assert!(matches!(
+        coord.commit_message_with_step("s2", None, "r1", "step_9", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+    // Queued message remains safely queued for r2.
+    assert!(coord.has_pending_follow_up());
 }
