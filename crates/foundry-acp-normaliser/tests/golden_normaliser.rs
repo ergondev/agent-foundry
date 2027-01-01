@@ -2224,3 +2224,54 @@ fn r7_blocking_1_to_3_doubly_escaped_keys_non_auth_escaped_params_and_rfc7616() 
         "over-redacted non-sensitive field: {out_py:?}"
     );
 }
+
+#[test]
+fn r8_blocking_1_to_3_ext_value_percent_backslash_linear_time_and_doubly_escaped_bearer() {
+    let cases = [
+        // R8-1: RFC 5987/7616 ext-values starting with %, punctuation, language tag, or empty
+        r#"Authorization: Digest username*=UTF-8''%C3%84, realm="r", response="S3CRETX""#,
+        r#"Proxy-Authorization: Digest username*=UTF-8''%C3%84, realm="r", response="S3CRETX""#,
+        r#"x-api-key: Digest username*=UTF-8''%C3%84, realm="r", response="S3CRETX""#,
+        r#"Authorization: Digest username*=UTF-8'en'%C3%84, realm="r", response="S3CRETX""#,
+        r#"Authorization: Digest username*=UTF-8''-user_1.~, realm="r", response="S3CRETX""#,
+        r#"Authorization: Digest username*=UTF-8'', realm="r", response="S3CRETX""#,
+        r#"{"msg":"Authorization: Digest username*=UTF-8''%C3%84, realm=\"r\", response=\"S3CRETX\""}"#,
+        // R8-3: Authorization: Bearer with doubly-escaped quote
+        r#"ERROR body="{\"b\":\"Authorization: Bearer \\\"S3CRETX\\\"\"}"#,
+        // NB-1: RFC 6265 quoted cookie value
+        r#"Cookie: sid="S3CRETX""#,
+        r#"Set-Cookie: session="S3CRETX"; HttpOnly"#,
+    ];
+
+    for input in cases {
+        let out = foundry_acp_normaliser::redact_secrets(input);
+        assert!(
+            !out.contains("S3CRETX"),
+            "R8 secret leaked for input {input:?} -> {out:?}"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "R8 expected [REDACTED] for input {input:?} -> {out:?}"
+        );
+    }
+
+    // NB-4: doubly-escaped JSON field preserves matching closing `\\\"` so nested JSON stays balanced
+    let nested = r#"ERROR body="{\"b\":\"{\\\"password\\\":\\\"S3CRETX\\\"}\"}""#;
+    let nested_out = foundry_acp_normaliser::redact_secrets(nested);
+    assert!(!nested_out.contains("S3CRETX"));
+    assert!(
+        nested_out.contains(r#"\\\"password\\\":\\\"[REDACTED]\\\""#),
+        "expected matching closing escaped quote: {nested_out:?}"
+    );
+
+    // R8-2: linear-time check on 64 KiB backslash run (must complete well under 100ms even in debug)
+    let backslash_run = "\\".repeat(65_536);
+    let started = std::time::Instant::now();
+    let redacted = foundry_acp_normaliser::redact_secrets(&backslash_run);
+    let elapsed = started.elapsed();
+    assert_eq!(redacted.len(), 65_536);
+    assert!(
+        elapsed.as_millis() < 250,
+        "backslash run redaction took {elapsed:?} (expected linear time)"
+    );
+}

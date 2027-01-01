@@ -214,11 +214,14 @@ fn scan_authorization_value_end(bytes: &[u8], start: usize, cred_start: usize) -
     // Redact an `Authorization` header value to end-of-line, end-of-string,
     // escaped newline (`\r`/`\n`), or an unescaped closing quote (`"` or `'`)
     // that closes an enclosing JSON/log string.
-    // Escaped quotes (`\"`, `\'`) stay inside the value, and quotes that open
+    // Escaped quotes (`\"`, `\'`) stay inside the value, quotes that open
     // a credential/parameter (`Bearer "X"`, `oauth_token="X"`, `a = "u"`)
-    // are tracked as paired quotes so trailing parameters never leak.
+    // are tracked as paired quotes, and RFC 5987/7616 `ext-value` parameters
+    // (`name*=charset'lang'value`) skip their two `'` delimiters so trailing
+    // parameters never leak.
     let mut end = start;
     let mut in_param_quote: Option<u8> = None;
+    let mut ext_value_quotes_remaining: u8 = 0;
     while end < bytes.len() {
         let b = bytes[end];
         if let Some(q) = in_param_quote {
@@ -243,18 +246,30 @@ fn scan_authorization_value_end(bytes: &[u8], start: usize, cred_start: usize) -
         if matches!(b, b'\r' | b'\n') {
             break;
         }
+        if b == b'=' {
+            let mut prev = end;
+            while prev > start && matches!(bytes[prev - 1], b' ' | b'\t') {
+                prev -= 1;
+            }
+            if prev > start && bytes[prev - 1] == b'*' {
+                ext_value_quotes_remaining = 2;
+            } else {
+                ext_value_quotes_remaining = 0;
+            }
+            end += 1;
+            continue;
+        }
+        if matches!(b, b',' | b';') {
+            ext_value_quotes_remaining = 0;
+            end += 1;
+            continue;
+        }
         if matches!(b, b'"' | b'\'') {
-            // RFC 7616 / RFC 5987 ext-value parameters (e.g. `username*=UTF-8''J`
-            // or `username*=UTF-8'en'J`) contain single quotes inside an unquoted
-            // parameter token; do not treat them as an enclosing closing quote.
-            if b == b'\''
-                && end > start
-                && !matches!(bytes[end - 1], b' ' | b'\t' | b'=' | b':' | b',')
-                && matches!(
-                    bytes.get(end + 1),
-                    Some(b'\'') | Some(b'0'..=b'9') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
-                )
-            {
+            // RFC 7616 / RFC 5987 ext-value parameters (e.g. `username*=UTF-8''%C3%84`,
+            // `username*=UTF-8'en'%C3%84`, or `username*=UTF-8'',`) contain exactly two
+            // `'` delimiters regardless of what character follows.
+            if b == b'\'' && ext_value_quotes_remaining > 0 {
+                ext_value_quotes_remaining -= 1;
                 end += 1;
                 continue;
             }
@@ -370,6 +385,13 @@ fn is_authorization_key(raw_key: &[u8]) -> bool {
         || raw_key.eq_ignore_ascii_case(b"proxy-authorization")
         || raw_key.eq_ignore_ascii_case(b"proxy_authorization")
         || raw_key.eq_ignore_ascii_case(b"proxyauthorization")
+}
+
+fn is_cookie_key(raw_key: &[u8]) -> bool {
+    raw_key.eq_ignore_ascii_case(b"cookie")
+        || raw_key.eq_ignore_ascii_case(b"set-cookie")
+        || raw_key.eq_ignore_ascii_case(b"set_cookie")
+        || raw_key.eq_ignore_ascii_case(b"setcookie")
 }
 
 /// Matches an escaped quote at `pos` (`\"`, `\\\"`, `\\\\\\\"`, `\'`, ...),
@@ -705,8 +727,7 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 && is_bearer_or_basic
                 && j < bytes.len()
                 && !matches!(bytes[j], b'"' | b'\'')
-                && bytes.get(j..j + 2) != Some(b"\\\"")
-                && bytes.get(j..j + 2) != Some(b"\\'")
+                && consume_escaped_quote(bytes, j).is_none()
             {
                 // Preserve single-token Bearer/Basic boundary for inline key=value
                 // logs (e.g. `Authorization: bearer tok url=https://...`).
@@ -763,6 +784,8 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 end = scan_token_end(bytes, val_start);
             }
             end
+        } else if is_cookie_key(key) {
+            scan_authorization_value_end(bytes, val_start, val_start)
         } else {
             scan_token_end(bytes, val_start)
         }
@@ -788,13 +811,7 @@ fn try_match_cookie_header(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
         val_start += 1;
     }
-    let mut val_end = val_start;
-    while val_end < bytes.len()
-        && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'' | b'}')
-        && !is_escaped_delimiter_at(bytes, val_end)
-    {
-        val_end += 1;
-    }
+    let val_end = scan_authorization_value_end(bytes, val_start, val_start);
     Some((val_start, val_end))
 }
 
@@ -1238,23 +1255,34 @@ fn redact_text_secrets(input: &str) -> String {
             continue;
         }
 
-        // 2b. Escaped JSON secret fields (`\"password\":\"...\"`) in raw/truncated strings
+        // 2b. Escaped JSON secret fields (`\"password\":\"...\"`, `\\\"password\\\":\\\"...\\\"`)
+        // Count each contiguous backslash run once so scanning stays strictly O(n).
         if b == b'\\' {
-            if let Some((val_content_start, after_closing_quote)) =
-                try_match_escaped_json_secret_field(bytes, i)
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'\\' {
+                run_end += 1;
+            }
+            let run_len = run_end - i;
+            if run_len % 2 == 1
+                && bytes.get(run_end) == Some(&b'"')
+                && let Some((val_content_start, after_closing_quote)) =
+                    try_match_escaped_json_secret_field(bytes, i)
             {
                 out.push_str(&input[i..val_content_start]);
                 out.push_str("[REDACTED]");
-                if after_closing_quote >= val_content_start + 2
-                    && bytes.get(after_closing_quote - 2..after_closing_quote) == Some(b"\\\"")
+                if after_closing_quote > val_content_start + run_len
+                    && bytes.get(after_closing_quote - 1) == Some(&b'"')
+                    && bytes[after_closing_quote - 1 - run_len..after_closing_quote - 1]
+                        .iter()
+                        .all(|&c| c == b'\\')
                 {
-                    out.push_str("\\\"");
+                    out.push_str(&input[after_closing_quote - 1 - run_len..after_closing_quote]);
                 }
                 i = after_closing_quote;
                 continue;
             }
-            out.push('\\');
-            i += 1;
+            out.push_str(&input[i..run_end]);
+            i = run_end;
             continue;
         }
 
