@@ -1,0 +1,31 @@
+[package]
+name = "foundry-k8s-runtime"
+description = "Kubernetes pod RuntimeBackend and T3 Code provider binaryPath shim for Agent Foundry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "foundry-k8s-runtime"
+path = "src/bin/foundry-k8s-runtime.rs"
+
+[[bin]]
+name = "foundry-t3-shim"
+path = "src/bin/foundry-t3-shim.rs"
+
+[dependencies]
+base64 = "0.22"
+foundry-session.workspace = true
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
