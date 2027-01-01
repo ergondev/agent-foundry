@@ -1178,12 +1178,14 @@ fn is_pem_base64_line(line: &str) -> bool {
 
 /// Truncates any trailing PEM-like base64 lines already written to `out` when
 /// an orphan `-----END ...-----` marker is encountered (its `-----BEGIN` header
-/// having been truncated away).
-fn redact_preceding_pem_body(out: &mut String) {
+/// having been truncated away). Never scans before `floor` (the byte offset
+/// after the last redacted PEM marker) so repeated `-----END` markers stay O(n).
+fn redact_preceding_pem_body(out: &mut String, floor: usize) {
+    let floor = floor.min(out.len());
     let mut cut = out.len();
     // Walk backwards line by line removing contiguous base64 lines.
     loop {
-        if cut == 0 {
+        if cut <= floor {
             break;
         }
         let without_nl = if out.as_bytes()[cut - 1] == b'\n' {
@@ -1191,7 +1193,12 @@ fn redact_preceding_pem_body(out: &mut String) {
         } else {
             cut
         };
-        let line_start = out[..without_nl].rfind('\n').map_or(0, |pos| pos + 1);
+        if without_nl <= floor {
+            break;
+        }
+        let line_start = out[floor..without_nl]
+            .rfind('\n')
+            .map_or(floor, |pos| floor + pos + 1);
         let line = &out[line_start..without_nl];
         if is_pem_base64_line(line) {
             cut = line_start;
@@ -1206,6 +1213,7 @@ fn redact_text_secrets(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
+    let mut pem_floor = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -1221,6 +1229,7 @@ fn redact_text_secrets(input: &str) -> String {
         if b == b'-' {
             if bytes[i..].starts_with(b"-----BEGIN ") {
                 out.push_str("[REDACTED_PEM]");
+                pem_floor = out.len();
                 if let Some(end_rel) = input[i..].find("-----END ") {
                     let end_start = i + end_rel;
                     if let Some(nl_rel) = input[end_start..].find('\n') {
@@ -1234,8 +1243,9 @@ fn redact_text_secrets(input: &str) -> String {
                 continue;
             }
             if bytes[i..].starts_with(b"-----END ") {
-                redact_preceding_pem_body(&mut out);
+                redact_preceding_pem_body(&mut out, pem_floor);
                 out.push_str("[REDACTED_PEM]");
+                pem_floor = out.len();
                 if let Some(nl_rel) = input[i..].find('\n') {
                     i += nl_rel + 1;
                 } else {

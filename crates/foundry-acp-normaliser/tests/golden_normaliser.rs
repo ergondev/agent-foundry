@@ -2280,3 +2280,47 @@ fn r8_blocking_1_to_3_ext_value_percent_backslash_linear_time_and_doubly_escaped
         "backslash run redaction took {elapsed:?} (expected linear time)"
     );
 }
+
+#[test]
+fn mo_wmk4ri_pem_end_redaction_is_linear_time_and_redacts_truncated_body() {
+    // 1. Orphaned/truncated PEM body without `-----BEGIN` is still redacted.
+    let truncated = "MIIEowIBAAKCAQEA0123456789ABCDEF\n-----END PRIVATE KEY-----\n";
+    let redacted_truncated = redact_secrets(truncated);
+    assert!(
+        !redacted_truncated.contains("MIIEowIBAAKCAQEA0123456789ABCDEF"),
+        "truncated PEM body leaked: {redacted_truncated:?}"
+    );
+    assert!(
+        redacted_truncated.contains("[REDACTED_PEM]"),
+        "expected [REDACTED_PEM] marker: {redacted_truncated:?}"
+    );
+
+    // 2. Repeated truncated PEM blocks are each redacted cleanly.
+    let repeated_blocks = concat!(
+        "prefix line\n",
+        "MIIEowIBAAKCAQEA0123456789SECRET1\n",
+        "-----END PRIVATE KEY-----\n",
+        "MIIEowIBAAKCAQEA0123456789SECRET2\n",
+        "-----END PRIVATE KEY-----\n",
+        "suffix line\n",
+    );
+    let redacted_blocks = redact_secrets(repeated_blocks);
+    assert!(!redacted_blocks.contains("SECRET1"));
+    assert!(!redacted_blocks.contains("SECRET2"));
+    assert!(redacted_blocks.contains("prefix line\n"));
+    assert!(redacted_blocks.contains("suffix line\n"));
+
+    // 3. Repeated `-----END PRIVATE KEY-----\n` (~1 MiB) must complete in linear time.
+    let line = "-----END PRIVATE KEY-----\n";
+    let repeats = (1024 * 1024) / line.len();
+    let payload = line.repeat(repeats);
+    let started = Instant::now();
+    let redacted = redact_secrets(&payload);
+    let elapsed = started.elapsed();
+    assert_eq!(redacted.matches("[REDACTED_PEM]").count(), repeats);
+    assert!(
+        elapsed.as_millis() < 100,
+        "repeated PEM END markers took {elapsed:?} for {} bytes (expected linear time)",
+        payload.len()
+    );
+}
