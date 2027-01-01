@@ -225,39 +225,55 @@ fn scan_header_value_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn scan_auth_param_pairs_end(bytes: &[u8], mut end: usize) -> usize {
-    // Consume additional comma-separated `param=value` / `param="value"` pairs
-    // (e.g. `Digest username="u", response="X"` or `OAuth oauth_token="X", nonce="n"`).
-    loop {
-        let mut p = end;
-        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
-            p += 1;
+fn scan_authorization_value_end(bytes: &[u8], start: usize, cred_start: usize) -> usize {
+    // Redact an `Authorization` header value to end-of-line, end-of-string,
+    // escaped newline (`\r`/`\n`), or an unescaped closing quote (`"` or `'`)
+    // that closes an enclosing JSON/log string.
+    // Escaped quotes (`\"`, `\'`) stay inside the value, and quotes that open
+    // a credential/parameter (`Bearer "X"`, `oauth_token="X"`, `a = "u"`)
+    // are tracked as paired quotes so trailing parameters never leak.
+    let mut end = start;
+    let mut in_param_quote: Option<u8> = None;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if let Some(q) = in_param_quote {
+            if b == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if b == q {
+                in_param_quote = None;
+            }
+            end += 1;
+            continue;
         }
-        if bytes.get(p) != Some(&b',') {
+        if b == b'\\' && end + 1 < bytes.len() {
+            let next = bytes[end + 1];
+            if matches!(next, b'r' | b'n') {
+                break;
+            }
+            end += 2;
+            continue;
+        }
+        if matches!(b, b'\r' | b'\n') {
             break;
         }
-        p += 1;
-        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
-            p += 1;
-        }
-        let k_start = p;
-        while p < bytes.len()
-            && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'-'))
-        {
-            p += 1;
-        }
-        if p == k_start || bytes.get(p) != Some(&b'=') {
+        if matches!(b, b'"' | b'\'') {
+            let mut prev = end;
+            while prev > start && matches!(bytes[prev - 1], b' ' | b'\t') {
+                prev -= 1;
+            }
+            if end == cred_start || (prev > start && bytes[prev - 1] == b'=') {
+                in_param_quote = Some(b);
+                end += 1;
+                continue;
+            }
             break;
         }
-        p += 1;
-        if p >= bytes.len() {
-            break;
-        }
-        end = if matches!(bytes[p], b'"' | b'\'') {
-            scan_quoted_value_end(bytes, p)
-        } else {
-            scan_token_end(bytes, p)
-        };
+        end += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
     }
     end
 }
@@ -581,7 +597,36 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 matched_scheme = true;
             }
         }
-        if starts_with_ignore_ascii_case(&bytes[val_start..], b"aws4-hmac-sha256") {
+        if is_authorization_key(key) {
+            if matched_scheme
+                && (starts_with_ignore_ascii_case(&bytes[val_start..], b"bearer")
+                    || starts_with_ignore_ascii_case(&bytes[val_start..], b"basic"))
+                && j < bytes.len()
+                && !matches!(bytes[j], b'"' | b'\'')
+                && bytes.get(j..j + 2) != Some(b"\\\"")
+                && bytes.get(j..j + 2) != Some(b"\\'")
+            {
+                // Preserve single-token Bearer/Basic boundary for inline key=value
+                // logs (e.g. `Authorization: bearer tok url=https://...`).
+                let tok_end = scan_token_end(bytes, j);
+                let mut after = tok_end;
+                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                    after += 1;
+                }
+                if bytes[j..tok_end].contains(&b'=')
+                    || matches!(bytes.get(after), Some(b'=' | b';'))
+                {
+                    scan_authorization_value_end(bytes, val_start, j)
+                } else {
+                    tok_end
+                }
+            } else {
+                // Redact parameterized/quoted/custom Authorization values to the
+                // end of the header value so escaped quotes, spaces around `=`,
+                // and semicolon-separated parameters never leak.
+                scan_authorization_value_end(bytes, val_start, j)
+            }
+        } else if starts_with_ignore_ascii_case(&bytes[val_start..], b"aws4-hmac-sha256") {
             scan_header_value_end(bytes, j)
         } else if matched_scheme && j < bytes.len() {
             let mut end = if matches!(bytes[j], b'"' | b'\'') {
@@ -608,12 +653,23 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 {
                     p += 1;
                 }
-                if p > j && bytes.get(p) == Some(&b'=') {
-                    p += 1;
-                    if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
-                        scan_quoted_value_end(bytes, p)
+                if p > j {
+                    let mut eq = p;
+                    while eq < bytes.len() && matches!(bytes[eq], b' ' | b'\t') {
+                        eq += 1;
+                    }
+                    if bytes.get(eq) == Some(&b'=') {
+                        let mut v = eq + 1;
+                        while v < bytes.len() && matches!(bytes[v], b' ' | b'\t') {
+                            v += 1;
+                        }
+                        if v < bytes.len() && matches!(bytes[v], b'"' | b'\'') {
+                            scan_quoted_value_end(bytes, v)
+                        } else {
+                            scan_token_end(bytes, v)
+                        }
                     } else {
-                        scan_token_end(bytes, p)
+                        scan_token_end(bytes, j)
                     }
                 } else {
                     scan_token_end(bytes, j)
@@ -622,7 +678,7 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
             if end == j {
                 end = scan_token_end(bytes, val_start);
             }
-            scan_auth_param_pairs_end(bytes, end)
+            end
         } else {
             scan_token_end(bytes, val_start)
         }

@@ -16,7 +16,7 @@ pub use normaliser::{
     AcpNormaliser, AgentLogEntry, AgentLogReader, BusyBackoffState, DEFAULT_MAX_STDIO_LINE_BYTES,
     EscalationAction, InvalidArgumentAction, NoopLogReader, NormaliserConfig, PromptOutcome,
     RawAcpFrame, RecoveryOwnerGuard, ResumeAttempt, ResumeOutcome, StdioEofDrain, StdioFrame,
-    StdioFrameReader, TurnContext, ZeroOutputClassification,
+    StdioFrameReader, TurnContext, ZeroOutputClassification, classify_process_exit_from_eof_drain,
 };
 pub use profiles::{AgentQuirkProfile, QuirkProfileRegistry};
 pub use types::{

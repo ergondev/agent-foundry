@@ -412,6 +412,8 @@ pub struct StdioFrameReader {
     discarded_bytes: usize,
     stderr_buf: Vec<u8>,
     stderr_truncated: bool,
+    discarding_stderr_line: bool,
+    stderr_marker_tail: Vec<u8>,
     saw_oom_marker: bool,
     saw_sqlite_busy_marker: bool,
     eof_reached: bool,
@@ -428,6 +430,8 @@ impl StdioFrameReader {
             discarded_bytes: 0,
             stderr_buf: Vec::new(),
             stderr_truncated: false,
+            discarding_stderr_line: false,
+            stderr_marker_tail: Vec::new(),
             saw_oom_marker: false,
             saw_sqlite_busy_marker: false,
             eof_reached: false,
@@ -511,50 +515,103 @@ impl StdioFrameReader {
     /// Also records whether fatal classification markers (`OOM`, `SQLITE_BUSY`)
     /// appeared in the full raw stderr stream before truncation.
     pub fn push_stderr(&mut self, chunk: &[u8]) {
+        const MARKER_TAIL_BYTES: usize = 64;
+
         if chunk.is_empty() {
             return;
         }
         if !self.saw_oom_marker || !self.saw_sqlite_busy_marker {
-            let chunk_lower = String::from_utf8_lossy(chunk).to_ascii_lowercase();
-            if !self.saw_oom_marker && has_oom_stderr_marker(&chunk_lower) {
-                self.saw_oom_marker = true;
+            // Check boundary-crossing markers using a short overlap tail plus
+            // the leading bytes of the new chunk, then scan the chunk itself.
+            if !self.stderr_marker_tail.is_empty() {
+                let prefix_len = chunk.len().min(MARKER_TAIL_BYTES);
+                let mut overlap = Vec::with_capacity(self.stderr_marker_tail.len() + prefix_len);
+                overlap.extend_from_slice(&self.stderr_marker_tail);
+                overlap.extend_from_slice(&chunk[..prefix_len]);
+                let overlap_lower = String::from_utf8_lossy(&overlap).to_ascii_lowercase();
+                if !self.saw_oom_marker && has_oom_stderr_marker(&overlap_lower) {
+                    self.saw_oom_marker = true;
+                }
+                if !self.saw_sqlite_busy_marker && has_sqlite_busy_stderr_marker(&overlap_lower) {
+                    self.saw_sqlite_busy_marker = true;
+                }
             }
-            if !self.saw_sqlite_busy_marker && has_sqlite_busy_stderr_marker(&chunk_lower) {
-                self.saw_sqlite_busy_marker = true;
+            if !self.saw_oom_marker || !self.saw_sqlite_busy_marker {
+                let chunk_lower = String::from_utf8_lossy(chunk).to_ascii_lowercase();
+                if !self.saw_oom_marker && has_oom_stderr_marker(&chunk_lower) {
+                    self.saw_oom_marker = true;
+                }
+                if !self.saw_sqlite_busy_marker && has_sqlite_busy_stderr_marker(&chunk_lower) {
+                    self.saw_sqlite_busy_marker = true;
+                }
+            }
+            if self.saw_oom_marker && self.saw_sqlite_busy_marker {
+                self.stderr_marker_tail.clear();
+            } else if chunk.len() >= MARKER_TAIL_BYTES {
+                self.stderr_marker_tail.clear();
+                self.stderr_marker_tail
+                    .extend_from_slice(&chunk[chunk.len() - MARKER_TAIL_BYTES..]);
+            } else {
+                let total = self.stderr_marker_tail.len() + chunk.len();
+                if total > MARKER_TAIL_BYTES {
+                    let excess = total - MARKER_TAIL_BYTES;
+                    self.stderr_marker_tail.drain(..excess);
+                }
+                self.stderr_marker_tail.extend_from_slice(chunk);
             }
         }
-        if chunk.len() >= self.max_stderr_bytes {
-            let start = chunk.len() - self.max_stderr_bytes;
+
+        let effective_chunk = if self.discarding_stderr_line {
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                self.discarding_stderr_line = false;
+                &chunk[nl + 1..]
+            } else {
+                return;
+            }
+        } else {
+            chunk
+        };
+        if effective_chunk.is_empty() {
+            return;
+        }
+
+        if effective_chunk.len() >= self.max_stderr_bytes {
+            let start = effective_chunk.len() - self.max_stderr_bytes;
             if !self.stderr_buf.is_empty() || start > 0 {
                 self.stderr_truncated = true;
             }
             self.stderr_buf.clear();
-            self.stderr_buf.extend_from_slice(&chunk[start..]);
+            self.stderr_buf.extend_from_slice(&effective_chunk[start..]);
             if self.stderr_truncated {
-                Self::drop_partial_leading_line(&mut self.stderr_buf);
+                self.discarding_stderr_line = Self::drop_partial_leading_line(&mut self.stderr_buf);
             }
             return;
         }
-        let total = self.stderr_buf.len().saturating_add(chunk.len());
+        let total = self.stderr_buf.len().saturating_add(effective_chunk.len());
         if total > self.max_stderr_bytes {
             let excess = total - self.max_stderr_bytes;
             self.stderr_buf.drain(..excess);
             self.stderr_truncated = true;
-            self.stderr_buf.extend_from_slice(chunk);
-            Self::drop_partial_leading_line(&mut self.stderr_buf);
+            self.stderr_buf.extend_from_slice(effective_chunk);
+            self.discarding_stderr_line = Self::drop_partial_leading_line(&mut self.stderr_buf);
         } else {
-            self.stderr_buf.extend_from_slice(chunk);
+            self.stderr_buf.extend_from_slice(effective_chunk);
         }
     }
 
-    fn drop_partial_leading_line(buf: &mut Vec<u8>) {
+    /// Drops through the first `\n` in `buf`, or clears `buf` when no `\n` is
+    /// present. Returns `true` when the entire buffer was a severed mid-line
+    /// fragment so the caller continues discarding until the next `\n`.
+    fn drop_partial_leading_line(buf: &mut Vec<u8>) -> bool {
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             buf.drain(..=nl);
+            false
         } else {
             // No newline in the retained tail means the entire buffer is a
             // severed mid-line fragment (e.g. cut inside a JSON secret value).
             // Never emit raw severed fragments.
             buf.clear();
+            true
         }
     }
 
@@ -1714,8 +1771,9 @@ fn has_http_429_marker(lower: &str) -> bool {
             continue;
         }
         // Reject file:line:col locations like `:429:12` or `line 429` unless preceded by status context.
-        let before =
-            lower[..i].trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
+        let before = lower[..i].trim_end_matches(|c: char| {
+            c.is_ascii_whitespace() || c == ':' || c == '=' || c == '"' || c == '\''
+        });
         let after = lower[end..].trim_start();
 
         let has_context_before = [
@@ -1731,46 +1789,117 @@ fn has_http_429_marker(lower: &str) -> bool {
             "returned",
             "got",
             "received",
+            "with",
         ]
         .iter()
         .any(|kw| {
             before.ends_with(kw)
-                && before
-                    .as_bytes()
-                    .get(before.len().saturating_sub(kw.len() + 1))
-                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-        }) || before.ends_with("http/1.1")
-            || before.ends_with("http/1.0")
-            || before.ends_with("http/2");
+                && match before.len().checked_sub(kw.len()) {
+                    Some(0) => true,
+                    Some(kw_start) => before
+                        .as_bytes()
+                        .get(kw_start - 1)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'),
+                    None => false,
+                }
+        }) || ["http/1.1", "http/1.0", "http/2", "http/2.0"].iter().any(
+            |kw| {
+                before.ends_with(kw)
+                    && match before.len().checked_sub(kw.len()) {
+                        Some(0) => true,
+                        Some(kw_start) => before
+                            .as_bytes()
+                            .get(kw_start - 1)
+                            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'),
+                        None => false,
+                    }
+            },
+        );
 
         let has_context_after = after.starts_with("too many requests")
             || after.starts_with("rate limit")
             || after.starts_with("rate_limit")
             || after.starts_with("resource_exhausted");
 
-        if has_context_before || has_context_after {
+        let is_parenthesized = prev == Some(b'(') && next == Some(b')');
+
+        if has_context_before || has_context_after || is_parenthesized {
             return true;
         }
     }
     false
 }
 
-fn has_explicit_period_quota_exhaustion(lower: &str) -> bool {
-    const EXPLICIT_PERIOD_TOKENS: &[&str] = &[
+fn has_hard_quota_exhaustion(lower: &str) -> bool {
+    const HARD_QUOTA_TOKENS: &[&str] = &[
         "quota exhausted",
         "quota_exhausted",
         "insufficient_quota",
-        "check your plan and billing details",
         "weekly usage exhausted",
         "billing quota",
+        "billing hard limit",
         "monthly quota",
         "daily quota",
         "usage cap",
         "out of credits",
         "credits exhausted",
+        "credit balance is too low",
         "hard limit reached",
     ];
-    EXPLICIT_PERIOD_TOKENS.iter().any(|tok| lower.contains(tok))
+    HARD_QUOTA_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn has_short_retry_delay(lower: &str) -> bool {
+    for phrase in ["retry in ", "try again in "] {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(phrase) {
+            let after_phrase = &lower[pos + rel + phrase.len()..];
+            pos += rel + phrase.len();
+            let bytes = after_phrase.as_bytes();
+            let mut idx = 0;
+            let num_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == num_start {
+                continue;
+            }
+            if bytes.get(idx) == Some(&b'.') {
+                idx += 1;
+                let frac_start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                if idx == frac_start {
+                    continue;
+                }
+            }
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let unit_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+                idx += 1;
+            }
+            let unit = &after_phrase[unit_start..idx];
+            if matches!(
+                unit,
+                "ms" | "s"
+                    | "sec"
+                    | "secs"
+                    | "second"
+                    | "seconds"
+                    | "m"
+                    | "min"
+                    | "mins"
+                    | "minute"
+                    | "minutes"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_short_window_rate_limit(lower: &str) -> bool {
@@ -1779,18 +1908,23 @@ fn is_short_window_rate_limit(lower: &str) -> bool {
         "tokens per minute",
         "requests per second",
         "tokens per second",
-        "please retry in",
-        "retry in ",
-        "try again in ",
+        "per-minute",
     ];
     SHORT_WINDOW_TOKENS.iter().any(|tok| lower.contains(tok))
         || has_ascii_word(lower, b"rpm")
         || has_ascii_word(lower, b"tpm")
+        || has_short_retry_delay(lower)
 }
 
 fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
     // Explicit structured quota flag takes highest precedence over text heuristics.
     if explicit_flag {
+        return true;
+    }
+    // Explicit hard quota exhaustion markers (insufficient_quota, monthly/daily
+    // quota, out of credits, billing hard limit, etc.) are never overridden by
+    // short-window or retry-in phrasing.
+    if has_hard_quota_exhaustion(lower) {
         return true;
     }
     // Short-window wording ("15 requests per minute. Please retry in 23s")
@@ -1799,10 +1933,8 @@ fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
     if is_short_window_rate_limit(lower) {
         return false;
     }
-    if has_explicit_period_quota_exhaustion(lower) {
-        return true;
-    }
-    lower.contains("exceeded your current quota")
+    lower.contains("check your plan and billing details")
+        || lower.contains("exceeded your current quota")
 }
 
 fn is_recoverable_mid_stream_400(reason: &str) -> bool {
@@ -2057,7 +2189,59 @@ pub fn classify_process_exit_with_acceptance(
     // `OOMKilled` is still classified accurately even when the severed line is
     // omitted from `bounded_stderr`.
     let raw_stderr_lower = stderr.map(str::to_ascii_lowercase).unwrap_or_default();
+    let saw_oom = has_oom_stderr_marker(&raw_stderr_lower);
+    let saw_sqlite_busy = has_sqlite_busy_stderr_marker(&raw_stderr_lower);
     let bounded_stderr = sanitise_stderr(stderr);
+    classify_process_exit_inner(
+        exit_code,
+        signal,
+        bounded_stderr,
+        saw_oom,
+        saw_sqlite_busy,
+        final_answer_delivered,
+        turn_accepted,
+    )
+}
+
+/// Classifies a process exit using a [`StdioEofDrain`] produced by
+/// [`StdioFrameReader::finish_eof`], honoring `saw_oom_marker` and
+/// `saw_sqlite_busy_marker` even when the offending line exceeded the bounded
+/// stderr buffer and was dropped from `drain.bounded_stderr`.
+pub fn classify_process_exit_from_eof_drain(
+    exit_code: Option<i32>,
+    signal: Option<&str>,
+    drain: &StdioEofDrain,
+    final_answer_delivered: bool,
+    turn_accepted: bool,
+) -> FailureEnvelopeV1 {
+    let bounded_lower = drain
+        .bounded_stderr
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let saw_oom = drain.saw_oom_marker || has_oom_stderr_marker(&bounded_lower);
+    let saw_sqlite_busy =
+        drain.saw_sqlite_busy_marker || has_sqlite_busy_stderr_marker(&bounded_lower);
+    classify_process_exit_inner(
+        exit_code,
+        signal,
+        drain.bounded_stderr.clone(),
+        saw_oom,
+        saw_sqlite_busy,
+        final_answer_delivered,
+        turn_accepted,
+    )
+}
+
+fn classify_process_exit_inner(
+    exit_code: Option<i32>,
+    signal: Option<&str>,
+    bounded_stderr: Option<String>,
+    saw_oom: bool,
+    saw_sqlite_busy: bool,
+    final_answer_delivered: bool,
+    turn_accepted: bool,
+) -> FailureEnvelopeV1 {
     let safe_signal = signal.and_then(|s| {
         let (redacted, _) = redact_and_bound_chars(s, 1024, 64);
         if redacted.trim().is_empty() {
@@ -2088,10 +2272,7 @@ pub fn classify_process_exit_with_acceptance(
         FailureStage::MidStream
     };
 
-    if safe_signal.as_deref() == Some("SIGKILL")
-        || exit_code == Some(137)
-        || has_oom_stderr_marker(&raw_stderr_lower)
-    {
+    if safe_signal.as_deref() == Some("SIGKILL") || exit_code == Some(137) || saw_oom {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Host,
             stage,
@@ -2106,7 +2287,7 @@ pub fn classify_process_exit_with_acceptance(
         return env;
     }
 
-    if has_sqlite_busy_stderr_marker(&raw_stderr_lower) {
+    if saw_sqlite_busy {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Runtime,
             stage,

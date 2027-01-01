@@ -1919,3 +1919,220 @@ fn r4_nb1_and_nb2_quota_with_short_window_and_contextual_429() {
     assert_eq!(panic_fail.http_status, None);
     assert!(!panic_fail.retryable);
 }
+
+#[test]
+fn r5_blocking_1_chunked_stderr_never_leaks_severed_secret_tail() {
+    let chunk_size = 4096usize;
+
+    for offset in [0usize, 13, 255, 1024, 3000] {
+        // Case A: `"password":"super-secret-value-XYZ"}` crossing the 64 KiB boundary
+        let pad_len = 65_536 - 16 + offset;
+        let pad = "a".repeat(pad_len);
+        let payload = format!(r#"{{"pad":"{pad}","password":"super-secret-value-XYZ"}}"#);
+        let payload_with_nl = format!("{payload}\nnext-safe-line\n");
+        let mut reader = StdioFrameReader::new(4096, 65_536);
+        for chunk in payload_with_nl.as_bytes().chunks(chunk_size) {
+            reader.push_stderr(chunk);
+        }
+        let drain = reader.finish_eof();
+        assert!(drain.stderr_truncated);
+        let tail = drain.bounded_stderr.unwrap_or_default();
+        assert!(
+            !tail.contains("super-secret-value-XYZ")
+                && !tail.contains("ret-value-XYZ")
+                && !tail.contains("XYZ"),
+            "offset={offset}: chunked stderr leaked password tail: {tail:?}"
+        );
+        assert_eq!(tail.trim(), "next-safe-line");
+
+        // Case B: JSON-escaped PEM key crossing the 64 KiB boundary
+        let pem_pad = "b".repeat(pad_len);
+        let pem_payload = format!(
+            "{{\"pad\":\"{pem_pad}\",\"key\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvgIBADANBgkqhkiG9w0SECRET\\n-----END PRIVATE KEY-----\"}}\n"
+        );
+        let mut pem_reader = StdioFrameReader::new(4096, 65_536);
+        for chunk in pem_payload.as_bytes().chunks(chunk_size) {
+            pem_reader.push_stderr(chunk);
+        }
+        let pem_drain = pem_reader.finish_eof();
+        assert!(pem_drain.stderr_truncated);
+        let pem_tail = pem_drain.bounded_stderr.unwrap_or_default();
+        assert!(
+            !pem_tail.contains("MIIEvgIBADANBgkqhkiG9w0SECRET")
+                && !pem_tail.contains("SECRET")
+                && !pem_tail.contains("PRIVATE KEY"),
+            "offset={offset}: chunked stderr leaked PEM tail: {pem_tail:?}"
+        );
+    }
+
+    // Exact split example: oversized line without \n followed by remainder chunk
+    let mut reader = StdioFrameReader::new(4096, 65_536);
+    let first = format!(r#"{{"pad":"{}","password":"super-sec"#, "x".repeat(65_536));
+    reader.push_stderr(first.as_bytes());
+    reader.push_stderr(b"ret-value-XYZ\"}\n");
+    let drain = reader.finish_eof();
+    assert!(drain.stderr_truncated);
+    assert!(
+        drain.bounded_stderr.as_deref().unwrap_or("").is_empty(),
+        "severed tail must not leak: {:?}",
+        drain.bounded_stderr
+    );
+}
+
+#[test]
+fn r5_blocking_2_authorization_escaped_quotes_spaces_and_semicolons() {
+    let cases = [
+        (
+            "prefix\n{\"msg\":\"Authorization: OAuth oauth_token=\\\"SEKRET99\\\"\"}\nsuffix",
+            "SEKRET99",
+        ),
+        (
+            r#"Authorization: Digest username = "u", response = "DIGEST_SPACE_X""#,
+            "DIGEST_SPACE_X",
+        ),
+        (
+            r#"Authorization: OAuth oauth_token = "OAUTH_SPACE_X""#,
+            "OAUTH_SPACE_X",
+        ),
+        (
+            r#"Authorization: Custom a="u"; sig="CUSTOM_SEMI_X""#,
+            "CUSTOM_SEMI_X",
+        ),
+        (
+            "{\"msg\":\"Authorization: ApiKey api_key=\\\"APIKEY_ESC_99\\\"\"}",
+            "APIKEY_ESC_99",
+        ),
+        (
+            "{\"msg\":\"Authorization: Token token=\\\"TOKEN_ESC_99\\\"\"}",
+            "TOKEN_ESC_99",
+        ),
+    ];
+    for (input, secret) in cases {
+        let out = redact_secrets(input);
+        assert!(
+            !out.contains(secret),
+            "secret {secret} leaked from {input:?} -> {out:?}"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "expected [REDACTED] for {input:?} -> {out:?}"
+        );
+    }
+}
+
+#[test]
+fn r5_blocking_3_contextual_429_forms_and_file_line_rejection() {
+    let mut norm = make_normaliser("claude");
+    let retryable_cases = [
+        "HTTP 429",
+        "HTTP/1.1 429",
+        "HTTP/2 429",
+        "HTTP/2.0 429",
+        "Error: 429",
+        "error 429",
+        "status 429",
+        "status: 429",
+        r#"{"status":429}"#,
+        r#"{"error":{"code":429,"message":"slow down"}}"#,
+        "Request failed with 429",
+        "upstream failed (429)",
+        "429 Too Many Requests",
+    ];
+    for (idx, msg) in retryable_cases.iter().enumerate() {
+        let ev = norm.promote_jsonrpc_error(
+            -32000,
+            msg,
+            None,
+            Some(format!("t-r5-b3-{idx}")),
+            "2027-01-01T10:00:00Z",
+        );
+        let fail = ev.failure.as_ref().unwrap();
+        assert_eq!(
+            fail.category,
+            FailureCategory::RateLimit,
+            "expected RateLimit for {msg:?}, got {:?}",
+            fail.category
+        );
+        assert!(fail.retryable, "expected retryable for {msg:?}");
+        assert_eq!(fail.http_status, Some(429), "expected 429 for {msg:?}");
+    }
+
+    // file:line:col must still be rejected
+    let panic_ev = norm.promote_jsonrpc_error(
+        -32000,
+        "panic at src/main.rs:429:12",
+        None,
+        Some("t-r5-b3-panic".to_string()),
+        "2027-01-01T10:00:00Z",
+    );
+    let panic_fail = panic_ev.failure.as_ref().unwrap();
+    assert_eq!(panic_fail.category, FailureCategory::ProtocolError);
+    assert_eq!(panic_fail.http_status, None);
+    assert!(!panic_fail.retryable);
+}
+
+#[test]
+fn r5_blocking_4_hard_quota_not_overridden_by_short_window_or_long_retry() {
+    let hard_quota_cases = [
+        "Monthly quota exhausted. Please retry in 12 days.",
+        "Daily quota exceeded. Try again in 14 hours.",
+        "insufficient_quota: out of credits. Limit 500 requests per minute.",
+    ];
+    for msg in hard_quota_cases {
+        let env = classify_http_failure(429, false, None, msg, FailureStage::MidStream, true);
+        assert_eq!(
+            env.category,
+            FailureCategory::QuotaExhausted,
+            "expected QuotaExhausted for {msg:?}, got {:?}",
+            env.category
+        );
+        assert!(
+            !env.retryable,
+            "hard quota must not be retryable for {msg:?}"
+        );
+    }
+
+    // Generic Gemini boilerplate + short-window retry MUST still be retryable RateLimit.
+    let gemini = "You exceeded your current quota, please check your plan and billing details. Limit: 15 requests per minute. Please retry in 23s.";
+    let gemini_env = classify_http_failure(429, false, None, gemini, FailureStage::MidStream, true);
+    assert_eq!(gemini_env.category, FailureCategory::RateLimit);
+    assert!(gemini_env.retryable);
+}
+
+#[test]
+fn r5_n1_and_n2_eof_drain_classification_and_split_markers() {
+    use foundry_acp_normaliser::classify_process_exit_from_eof_drain;
+
+    // Split SQLITE_BUSY marker across chunk boundaries inside an oversized line
+    let mut busy_reader = StdioFrameReader::new(4096, 65_536);
+    busy_reader.push_stderr("x".repeat(70 * 1024).as_bytes());
+    busy_reader.push_stderr(b" SQLITE_");
+    busy_reader.push_stderr(b"BUSY: database is lo");
+    busy_reader.push_stderr(b"cked\n");
+    let busy_drain = busy_reader.finish_eof();
+    assert!(busy_drain.stderr_truncated);
+    assert!(busy_drain.saw_sqlite_busy_marker);
+    assert!(
+        busy_drain
+            .bounded_stderr
+            .as_deref()
+            .unwrap_or("")
+            .is_empty(),
+        "oversized line must be dropped from bounded_stderr"
+    );
+    let busy_env = classify_process_exit_from_eof_drain(Some(1), None, &busy_drain, false, false);
+    assert_eq!(busy_env.category, FailureCategory::SqliteBusy);
+    assert!(busy_env.retryable);
+
+    // Split OOM marker across chunk boundaries inside an oversized line
+    let mut oom_reader = StdioFrameReader::new(4096, 65_536);
+    oom_reader.push_stderr("y".repeat(70 * 1024).as_bytes());
+    oom_reader.push_stderr(b" process OOM");
+    oom_reader.push_stderr(b"Killed by cgroup\n");
+    let oom_drain = oom_reader.finish_eof();
+    assert!(oom_drain.stderr_truncated);
+    assert!(oom_drain.saw_oom_marker);
+    let oom_env = classify_process_exit_from_eof_drain(Some(1), None, &oom_drain, false, false);
+    assert_eq!(oom_env.category, FailureCategory::OomKill);
+    assert!(!oom_env.retryable);
+}
