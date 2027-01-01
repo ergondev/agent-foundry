@@ -20,7 +20,9 @@ pub mod scrub;
 pub mod shim;
 
 pub use backend::KubernetesPodBackend;
-pub use config::K8sRuntimeConfig;
+pub use config::{
+    K8sRuntimeConfig, MAX_ACTIVE_DEADLINE_SECONDS, MIN_ACTIVE_DEADLINE_SECONDS, PodOwnerReference,
+};
 pub use k8s_client::{ExecOutcome, K8sTransport, LiveK8sTransport, MockK8sTransport};
 pub use pod_spec::{
     ProjectedSecretMount, SessionManifests, build_session_manifests, deterministic_pod_name,

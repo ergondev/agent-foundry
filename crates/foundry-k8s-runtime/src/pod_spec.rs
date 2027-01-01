@@ -735,7 +735,7 @@ pub fn build_session_manifests(
             let mut wrapped_args: Vec<String> =
                 Vec::with_capacity(invocation.command.len() + invocation.args.len() + 3);
             wrapped_args.push("-c".to_string());
-            wrapped_args.push("IFS= read -r _ || true; exec \"$$@\"".to_string());
+            wrapped_args.push("IFS= read -r _ || exit 75; exec \"$$@\"".to_string());
             wrapped_args.push("--".to_string());
             for c in &invocation.command {
                 wrapped_args.push(escape_k8s_var_expansion(c));
@@ -777,7 +777,11 @@ pub fn build_session_manifests(
         "hostNetwork": false,
         "hostPID": false,
         "hostIPC": false,
-        "activeDeadlineSeconds": i64::try_from(spec.resources.timeout_seconds).unwrap_or(i64::MAX),
+        "activeDeadlineSeconds": i64::try_from(match cfg.active_deadline_seconds {
+            Some(cap) => spec.resources.timeout_seconds.min(u64::from(cap)),
+            None => spec.resources.timeout_seconds,
+        })
+        .unwrap_or(i64::MAX),
         "terminationGracePeriodSeconds": cfg.termination_grace_period_secs,
         "securityContext": {
             "runAsNonRoot": true,
@@ -1183,15 +1187,27 @@ rm -f -- "$MOVING"
         pod_spec["nodeSelector"] = json!(cfg.node_selector);
     }
 
+    let mut pod_metadata = json!({
+        "name": pod_name,
+        "namespace": cfg.namespace,
+        "labels": labels,
+        "annotations": annotations
+    });
+    if let Some(ref owner) = cfg.owner_reference {
+        pod_metadata["ownerReferences"] = json!([{
+            "apiVersion": owner.api_version,
+            "kind": owner.kind,
+            "name": owner.name,
+            "uid": owner.uid,
+            "controller": false,
+            "blockOwnerDeletion": false
+        }]);
+    }
+
     let pod = json!({
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {
-            "name": pod_name,
-            "namespace": cfg.namespace,
-            "labels": labels,
-            "annotations": annotations
-        },
+        "metadata": pod_metadata,
         "spec": pod_spec
     });
 

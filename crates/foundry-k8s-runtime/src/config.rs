@@ -5,6 +5,26 @@ use std::env;
 
 use foundry_session::{SessionError, ValidationError};
 
+/// Minimum permitted value for `FOUNDRY_ACTIVE_DEADLINE_SECONDS`.
+pub const MIN_ACTIVE_DEADLINE_SECONDS: u32 = 60;
+
+/// Maximum permitted value for `FOUNDRY_ACTIVE_DEADLINE_SECONDS`.
+pub const MAX_ACTIVE_DEADLINE_SECONDS: u32 = 7200;
+
+/// Optional Kubernetes `ownerReference` applied to spawned agent Pods so Kubernetes
+/// garbage-collects orphaned session Pods (and their owned Secrets) when the owner dies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodOwnerReference {
+    /// Owner API version (default `v1`).
+    pub api_version: String,
+    /// Owner resource kind (default `Pod`).
+    pub kind: String,
+    /// Owner resource name (must be a valid DNS-1123 subdomain).
+    pub name: String,
+    /// Owner resource UID.
+    pub uid: String,
+}
+
 /// Toolset OCI image volume mount specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolsetImageMount {
@@ -77,6 +97,12 @@ pub struct K8sRuntimeConfig {
     /// Extra environment variable names allowed to pass through to agent Pods
     /// (always routed into the per-session Kubernetes Secret).
     pub forward_env_allowlist: Vec<String>,
+    /// Optional Kubernetes `ownerReference` stamped on spawned agent Pods for
+    /// automatic garbage collection when the parent workload restarts.
+    pub owner_reference: Option<PodOwnerReference>,
+    /// Optional upper bound in seconds for Pod `activeDeadlineSeconds`
+    /// (`60..=7200`). When set, caps `spec.resources.timeout_seconds`.
+    pub active_deadline_seconds: Option<u32>,
 }
 
 impl Default for K8sRuntimeConfig {
@@ -109,6 +135,8 @@ impl Default for K8sRuntimeConfig {
             default_timeout_secs: 7200,
             attach_sync_handshake: true,
             forward_env_allowlist: Vec::new(),
+            owner_reference: None,
+            active_deadline_seconds: None,
         }
     }
 }
@@ -278,6 +306,12 @@ impl K8sRuntimeConfig {
                 .map(ToString::to_string)
                 .collect();
         }
+        cfg.owner_reference = parse_owner_reference_from_env()?;
+        if let Ok(raw) = env::var("FOUNDRY_ACTIVE_DEADLINE_SECONDS")
+            && !raw.trim().is_empty()
+        {
+            cfg.active_deadline_seconds = Some(parse_u32("FOUNDRY_ACTIVE_DEADLINE_SECONDS", &raw)?);
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -369,6 +403,16 @@ impl K8sRuntimeConfig {
         }
         if self.termination_grace_period_secs < 0 || self.termination_grace_period_secs > 300 {
             violations.push("terminationGracePeriodSecs must be in 0..=300".to_string());
+        }
+        if let Some(secs) = self.active_deadline_seconds
+            && !(MIN_ACTIVE_DEADLINE_SECONDS..=MAX_ACTIVE_DEADLINE_SECONDS).contains(&secs)
+        {
+            violations.push(format!(
+                "FOUNDRY_ACTIVE_DEADLINE_SECONDS must be in {MIN_ACTIVE_DEADLINE_SECONDS}..={MAX_ACTIVE_DEADLINE_SECONDS}"
+            ));
+        }
+        if let Some(ref owner) = self.owner_reference {
+            validate_owner_reference(owner, &mut violations);
         }
         if !violations.is_empty() {
             return Err(SessionError::Invalid(ValidationError { violations }));
@@ -548,6 +592,94 @@ fn parse_u64(name: &str, raw: &str) -> Result<u64, SessionError> {
         .map_err(|_| invalid_cfg(&format!("{name} must be an unsigned integer")))
 }
 
+fn parse_owner_reference_from_env() -> Result<Option<PodOwnerReference>, SessionError> {
+    let read_non_empty = |key: &str| {
+        env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    parse_owner_reference_values(
+        read_non_empty("FOUNDRY_OWNER_UID"),
+        read_non_empty("FOUNDRY_OWNER_NAME"),
+        read_non_empty("FOUNDRY_OWNER_KIND"),
+        read_non_empty("FOUNDRY_OWNER_API_VERSION"),
+    )
+}
+
+fn parse_owner_reference_values(
+    uid: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    api_version: Option<String>,
+) -> Result<Option<PodOwnerReference>, SessionError> {
+    if uid.is_none() && name.is_none() && kind.is_none() && api_version.is_none() {
+        return Ok(None);
+    }
+    let Some(uid) = uid else {
+        return Err(invalid_cfg(
+            "FOUNDRY_OWNER_UID is required when owner reference env vars are set",
+        ));
+    };
+    let Some(name) = name else {
+        return Err(invalid_cfg(
+            "FOUNDRY_OWNER_NAME is required when owner reference env vars are set",
+        ));
+    };
+    let kind = kind.unwrap_or_else(|| "Pod".to_string());
+    let api_version = match api_version {
+        Some(v) => v,
+        None if kind == "Pod" => "v1".to_string(),
+        None => {
+            return Err(invalid_cfg(
+                "FOUNDRY_OWNER_API_VERSION is required when FOUNDRY_OWNER_KIND is not Pod",
+            ));
+        }
+    };
+    Ok(Some(PodOwnerReference {
+        api_version,
+        kind,
+        name,
+        uid,
+    }))
+}
+
+fn validate_owner_reference(owner: &PodOwnerReference, violations: &mut Vec<String>) {
+    if !is_dns1123_subdomain(&owner.name) {
+        violations.push("FOUNDRY_OWNER_NAME must be a valid DNS-1123 subdomain".to_string());
+    }
+    if owner.uid.is_empty()
+        || owner.uid.len() > 128
+        || !owner
+            .uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        violations.push(
+            "FOUNDRY_OWNER_UID must be 1..=128 ASCII alphanumeric or '-' characters".to_string(),
+        );
+    }
+    if owner.kind.is_empty()
+        || owner.kind.len() > 63
+        || !owner.kind.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        violations
+            .push("FOUNDRY_OWNER_KIND must be 1..=63 ASCII alphanumeric characters".to_string());
+    }
+    if owner.api_version.is_empty()
+        || owner.api_version.len() > 128
+        || !owner
+            .api_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-'))
+    {
+        violations.push(
+            "FOUNDRY_OWNER_API_VERSION must be 1..=128 ASCII alphanumeric, '.', '/', or '-' characters"
+                .to_string(),
+        );
+    }
+}
+
 fn parse_u32(name: &str, raw: &str) -> Result<u32, SessionError> {
     raw.trim()
         .parse::<u32>()
@@ -649,5 +781,110 @@ mod tests {
             ..K8sRuntimeConfig::default()
         };
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_owner_reference_and_active_deadline_seconds() {
+        let valid = K8sRuntimeConfig {
+            owner_reference: Some(PodOwnerReference {
+                api_version: "v1".to_string(),
+                kind: "Pod".to_string(),
+                name: "parent-runner-0".to_string(),
+                uid: "11111111-2222-3333-4444-555555555555".to_string(),
+            }),
+            active_deadline_seconds: Some(900),
+            ..K8sRuntimeConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        for secs in [0, 59, 7201, 86400] {
+            let bad = K8sRuntimeConfig {
+                active_deadline_seconds: Some(secs),
+                ..K8sRuntimeConfig::default()
+            };
+            assert!(
+                bad.validate().is_err(),
+                "expected active_deadline_seconds={secs} to be rejected"
+            );
+        }
+
+        for secs in [60, 7200] {
+            let ok = K8sRuntimeConfig {
+                active_deadline_seconds: Some(secs),
+                ..K8sRuntimeConfig::default()
+            };
+            assert!(
+                ok.validate().is_ok(),
+                "expected active_deadline_seconds={secs} to be accepted"
+            );
+        }
+
+        let bad_owners = [
+            PodOwnerReference {
+                api_version: "v1".to_string(),
+                kind: "Pod".to_string(),
+                name: "Bad_Name".to_string(),
+                uid: "abc-123".to_string(),
+            },
+            PodOwnerReference {
+                api_version: "v1".to_string(),
+                kind: "Pod".to_string(),
+                name: "good-name".to_string(),
+                uid: "bad uid!".to_string(),
+            },
+            PodOwnerReference {
+                api_version: "v1".to_string(),
+                kind: "Pod/Bad".to_string(),
+                name: "good-name".to_string(),
+                uid: "abc-123".to_string(),
+            },
+            PodOwnerReference {
+                api_version: "v1;evil".to_string(),
+                kind: "Pod".to_string(),
+                name: "good-name".to_string(),
+                uid: "abc-123".to_string(),
+            },
+        ];
+        for owner in bad_owners {
+            let bad = K8sRuntimeConfig {
+                owner_reference: Some(owner),
+                ..K8sRuntimeConfig::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+
+        // Default Pod kind allows omitted FOUNDRY_OWNER_API_VERSION (defaults to v1).
+        let pod_owner = parse_owner_reference_values(
+            Some("uid-123".to_string()),
+            Some("parent-pod".to_string()),
+            None,
+            None,
+        )
+        .expect("default pod owner valid")
+        .expect("some");
+        assert_eq!(pod_owner.kind, "Pod");
+        assert_eq!(pod_owner.api_version, "v1");
+
+        // Non-Pod kind requires explicit FOUNDRY_OWNER_API_VERSION.
+        assert!(
+            parse_owner_reference_values(
+                Some("uid-123".to_string()),
+                Some("parent-deploy".to_string()),
+                Some("Deployment".to_string()),
+                None,
+            )
+            .is_err(),
+            "Deployment owner without FOUNDRY_OWNER_API_VERSION must be rejected"
+        );
+        let deploy_owner = parse_owner_reference_values(
+            Some("uid-123".to_string()),
+            Some("parent-deploy".to_string()),
+            Some("Deployment".to_string()),
+            Some("apps/v1".to_string()),
+        )
+        .expect("explicit api_version valid")
+        .expect("some");
+        assert_eq!(deploy_owner.kind, "Deployment");
+        assert_eq!(deploy_owner.api_version, "apps/v1");
     }
 }
