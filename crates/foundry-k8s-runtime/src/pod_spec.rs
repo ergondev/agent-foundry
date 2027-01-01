@@ -904,6 +904,7 @@ pub fn build_session_manifests(
             ws_mount.clone(),
         ];
 
+        let lock_timeout_secs = cfg.pod_start_timeout_secs.saturating_sub(15).clamp(5, 45);
         let mut git_init_env = vec![
             json!({ "name": "HOME", "value": "/tmp" }),
             json!({ "name": "TMPDIR", "value": "/tmp" }),
@@ -923,6 +924,7 @@ pub fn build_session_manifests(
             json!({ "name": "GIT_CONFIG_VALUE_4", "value": escape_k8s_var_expansion(&format!("{}/.foundry-workspace-staging", cfg.workspace_mount_path.trim_end_matches('/'))) }),
             json!({ "name": "FOUNDRY_WS_MOUNT", "value": escape_k8s_var_expansion(&cfg.workspace_mount_path) }),
             json!({ "name": "FOUNDRY_WS_GIT_URL", "value": escape_k8s_var_expansion(git_url) }),
+            json!({ "name": "FOUNDRY_WS_LOCK_TIMEOUT_SECS", "value": lock_timeout_secs.to_string() }),
         ];
 
         if let Some(ref git_ref) = cfg.workspace_git_ref {
@@ -976,28 +978,12 @@ pub fn build_session_manifests(
         let clone_script = r#"set -eu
 mkdir -p -- "$FOUNDRY_WS_MOUNT"
 MARKER="$FOUNDRY_WS_MOUNT/.git/.foundry-workspace-ready"
-LOCKDIR="$FOUNDRY_WS_MOUNT/.foundry-workspace-init.lock"
+LOCKFILE="$FOUNDRY_WS_MOUNT/.foundry-workspace-init.lock"
 STAGING="$FOUNDRY_WS_MOUNT/.foundry-workspace-staging"
+MOVING="$FOUNDRY_WS_MOUNT/.foundry-workspace-moving"
 
-LOCK_ACQUIRED=0
-cleanup_lock() {
-  if [ "$LOCK_ACQUIRED" -eq 1 ]; then
-    rmdir -- "$LOCKDIR" 2>/dev/null || true
-  fi
-}
-trap cleanup_lock EXIT INT TERM HUP
-
-ATTEMPTS=0
-while ! mkdir -- "$LOCKDIR" 2>/dev/null; do
-  ATTEMPTS=$((ATTEMPTS + 1))
-  if [ "$ATTEMPTS" -ge 300 ]; then
-    echo "foundry-workspace-init: timed out waiting for lock $LOCKDIR" >&2
-    exit 1
-  fi
-  sleep 1
-done
-LOCK_ACQUIRED=1
-
+# Fast-path checks before taking the lock so already-initialised workspaces and
+# pre-existing non-Foundry checkouts never block on lock contention.
 if [ -f "$MARKER" ]; then
   if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
     echo "foundry-workspace-init: workspace already initialised; keeping existing checkout (requested ref '${FOUNDRY_WS_GIT_REF}' not applied)" >&2
@@ -1005,36 +991,122 @@ if [ -f "$MARKER" ]; then
   exit 0
 fi
 
-if [ -e "$FOUNDRY_WS_MOUNT/.git" ]; then
+if [ -e "$FOUNDRY_WS_MOUNT/.git" ] && [ ! -f "$MOVING" ]; then
   echo "foundry-workspace-init: existing .git checkout or worktree found without Foundry marker; preserving untouched" >&2
   exit 0
 fi
 
-if [ -e "$STAGING" ]; then
-  rm -rf -- "$STAGING"
+CHILD_PID=""
+on_signal() {
+  CODE="$1"
+  if [ -n "$CHILD_PID" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  exit "$CODE"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+# Kernel-released advisory file lock (automatically released on SIGKILL, OOM, or exit).
+exec 9>"$LOCKFILE"
+if ! flock -w "${FOUNDRY_WS_LOCK_TIMEOUT_SECS:-45}" 9; then
+  echo "foundry-workspace-init: timed out waiting for lock $LOCKFILE" >&2
+  exit 1
 fi
 
-set -- clone --no-checkout
-if [ -n "${FOUNDRY_WS_GIT_REFERENCE:-}" ] && [ -d "$FOUNDRY_WS_GIT_REFERENCE" ]; then
-  set -- "$@" --reference-if-able "$FOUNDRY_WS_GIT_REFERENCE"
-fi
-set -- "$@" -- "$FOUNDRY_WS_GIT_URL" "$STAGING"
-git "$@"
-
-if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
-  SHORT_REF="${FOUNDRY_WS_GIT_REF#refs/heads/}"
-  TARGET_SHA="$(git -C "$STAGING" rev-parse --verify --end-of-options "refs/remotes/origin/${SHORT_REF}^{commit}" 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "refs/tags/${FOUNDRY_WS_GIT_REF}^{commit}" 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "${FOUNDRY_WS_GIT_REF}^{commit}")"
-  git -C "$STAGING" checkout --detach "$TARGET_SHA"
-else
-  git -C "$STAGING" checkout --
+# Re-check under the lock in case a concurrent init completed while we waited.
+if [ -f "$MARKER" ]; then
+  if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+    echo "foundry-workspace-init: workspace already initialised; keeping existing checkout (requested ref '${FOUNDRY_WS_GIT_REF}' not applied)" >&2
+  fi
+  exit 0
 fi
 
-: > "$STAGING/.git/.foundry-workspace-ready"
+if [ -e "$FOUNDRY_WS_MOUNT/.git" ] && [ ! -f "$MOVING" ]; then
+  echo "foundry-workspace-init: existing .git checkout or worktree found without Foundry marker; preserving untouched" >&2
+  exit 0
+fi
 
-# Move all staged entries (including hidden files like `.git`) into `$FOUNDRY_WS_MOUNT`
-# without touching pre-existing entries such as ext4 `lost+found`.
-find "$STAGING" -mindepth 1 -maxdepth 1 -exec mv -- {} "$FOUNDRY_WS_MOUNT/" \;
-rmdir -- "$STAGING"
+if [ ! -f "$MOVING" ]; then
+  # Refuse to clone into a non-empty workspace containing user files without `.git`.
+  for ENTRY in "$FOUNDRY_WS_MOUNT"/* "$FOUNDRY_WS_MOUNT"/.[!.]* "$FOUNDRY_WS_MOUNT"/..?*; do
+    [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+    BASE="$(basename -- "$ENTRY")"
+    case "$BASE" in
+      lost+found|.foundry-workspace-init.lock|.foundry-workspace-staging|.foundry-workspace-moving) ;;
+      *)
+        echo "foundry-workspace-init: refusing to clone into non-empty workspace containing '$BASE' without .git" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [ -e "$STAGING" ]; then
+    rm -rf -- "$STAGING"
+  fi
+
+  set -- clone --no-checkout
+  if [ -n "${FOUNDRY_WS_GIT_REFERENCE:-}" ] && [ -d "$FOUNDRY_WS_GIT_REFERENCE" ]; then
+    set -- "$@" --reference-if-able "$FOUNDRY_WS_GIT_REFERENCE"
+  fi
+  set -- "$@" -- "$FOUNDRY_WS_GIT_URL" "$STAGING"
+  git "$@" 9>&- &
+  CHILD_PID="$!"
+  wait "$CHILD_PID"
+  CHILD_PID=""
+
+  if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+    SHORT_REF="${FOUNDRY_WS_GIT_REF#refs/heads/}"
+    TARGET_SHA="$(git -C "$STAGING" rev-parse --verify --end-of-options "refs/remotes/origin/${SHORT_REF}^{commit}" 9>&- 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "refs/tags/${FOUNDRY_WS_GIT_REF}^{commit}" 9>&- 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "${FOUNDRY_WS_GIT_REF}^{commit}" 9>&-)"
+    git -C "$STAGING" checkout --detach "$TARGET_SHA" 9>&- &
+    CHILD_PID="$!"
+    wait "$CHILD_PID"
+    CHILD_PID=""
+  else
+    git -C "$STAGING" checkout -- 9>&- &
+    CHILD_PID="$!"
+    wait "$CHILD_PID"
+    CHILD_PID=""
+  fi
+
+  : > "$MOVING"
+fi
+
+# Move all staged working-tree entries first (stopping on any failure and never
+# overwriting existing files), then move `.git` last, and write the ready marker
+# only after every move succeeds.
+if [ -d "$STAGING" ]; then
+  for ENTRY in "$STAGING"/* "$STAGING"/.[!.]* "$STAGING"/..?*; do
+    [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+    BASE="$(basename -- "$ENTRY")"
+    if [ "$BASE" = ".git" ]; then
+      continue
+    fi
+    mv -n -- "$ENTRY" "$FOUNDRY_WS_MOUNT/"
+    if [ -e "$ENTRY" ] || [ -L "$ENTRY" ]; then
+      echo "foundry-workspace-init: failed to move '$BASE' into workspace without overwriting" >&2
+      exit 1
+    fi
+  done
+  if [ -e "$STAGING/.git" ]; then
+    mv -n -- "$STAGING/.git" "$FOUNDRY_WS_MOUNT/"
+    if [ -e "$STAGING/.git" ]; then
+      echo "foundry-workspace-init: failed to move '.git' into workspace" >&2
+      exit 1
+    fi
+  fi
+  rmdir -- "$STAGING"
+fi
+
+if [ -d "$FOUNDRY_WS_MOUNT/.git/info" ]; then
+  EXCLUDE="$FOUNDRY_WS_MOUNT/.git/info/exclude"
+  grep -qxF '/.foundry-workspace-init.lock' "$EXCLUDE" 2>/dev/null || printf '\n/.foundry-workspace-init.lock\n' >> "$EXCLUDE"
+fi
+
+: > "$MARKER"
+rm -f -- "$MOVING"
 "#;
 
         init_containers.push(json!({
@@ -2201,10 +2273,6 @@ mod tests {
             !ws_retry.join(".git").exists(),
             "failed checkout must not leave partial .git in workspace root"
         );
-        assert!(
-            !ws_retry.join(".foundry-workspace-init.lock").exists(),
-            "lock directory must be cleaned up on failure"
-        );
         let (retry_out, _) = run_init_from_manifest(&ws_retry, Some("v1.0.0"), false, &[]);
         assert!(
             retry_out.status.success(),
@@ -2375,7 +2443,229 @@ mod tests {
                 .join(".git/.foundry-workspace-ready")
                 .is_file()
         );
-        assert!(!ws_concurrent.join(".foundry-workspace-init.lock").exists());
+
+        // 2g. Existing files without `.git` are refused and NEVER overwritten (R3-3)
+        let ws_nonempty = base.join("ws-nonempty-user-files");
+        fs::create_dir_all(&ws_nonempty).unwrap();
+        fs::write(ws_nonempty.join("README.md"), "MY LOCAL WORK\n").unwrap();
+        let (nonempty_out, _) = run_init_from_manifest(&ws_nonempty, Some("main"), false, &[]);
+        assert!(
+            !nonempty_out.status.success(),
+            "non-empty workspace without .git must fail closed"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_nonempty.join("README.md")).unwrap(),
+            "MY LOCAL WORK\n",
+            "user file must never be overwritten"
+        );
+        assert!(!ws_nonempty.join(".git").exists());
+
+        // 2h. Stale lock file (even actively held) on an already-marked workspace does not block (R3-1)
+        let ws_stale_marked = base.join("ws-stale-marked");
+        let (out, _) = run_init_from_manifest(&ws_stale_marked, Some("main"), false, &[]);
+        assert!(out.status.success());
+        let mut lock_holder = Command::new("flock")
+            .args([
+                ws_stale_marked
+                    .join(".foundry-workspace-init.lock")
+                    .to_str()
+                    .unwrap(),
+                "sleep",
+                "30",
+            ])
+            .spawn()
+            .expect("spawn flock holder");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let (fast_out, _) = run_init_from_manifest(
+            &ws_stale_marked,
+            Some("main"),
+            false,
+            &[("FOUNDRY_WS_LOCK_TIMEOUT_SECS", "1")],
+        );
+        let _ = lock_holder.kill();
+        let _ = lock_holder.wait();
+        assert!(
+            fast_out.status.success(),
+            "marked workspace must fast-path before taking lock: {}",
+            String::from_utf8_lossy(&fast_out.stderr)
+        );
+
+        // Helper to spawn a real init process with an optional slow git wrapper for signal tests.
+        let make_slow_git_bin = |dir: &Path, started_file: &Path, sleep_secs: u32| -> String {
+            fs::create_dir_all(dir).unwrap();
+            let real_git = String::from_utf8(
+                Command::new("which")
+                    .arg("git")
+                    .output()
+                    .expect("which git")
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+            let wrapper = dir.join("git");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nif [ \"${{1:-}}\" = \"clone\" ]; then\n  : > '{}'\n  exec sleep {}\nfi\nexec '{}' \"$@\"\n",
+                    started_file.display(),
+                    sleep_secs,
+                    real_git
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&wrapper, perms).unwrap();
+            format!("{}:{}", dir.display(), path_env)
+        };
+
+        let spawn_manifest_init = |ws_dir: &Path, custom_path: &str, timeout_secs: &str| {
+            let spec_s = sample_spec();
+            let cfg_s = K8sRuntimeConfig {
+                namespace: "agent-test".to_string(),
+                workspace_mount_path: ws_dir.to_str().unwrap().to_string(),
+                workspace_git_url: Some(upstream_url.clone()),
+                workspace_git_ref: Some("main".to_string()),
+                ..K8sRuntimeConfig::default()
+            };
+            let inv_s = ExecInvocation {
+                command: vec!["claude".to_string()],
+                args: vec![],
+                plain_env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                secret_files: BTreeMap::new(),
+                secret_file_mounts: Vec::new(),
+                blocked_hostnames: Vec::new(),
+                workspace_git_token: None,
+                interactive_stdin: false,
+            };
+            let m = build_session_manifests(&spec_s, &cfg_s, &inv_s).unwrap();
+            let ic = m.pod["spec"]["initContainers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "foundry-workspace-init")
+                .unwrap();
+            let sc = ic["args"][1].as_str().unwrap().replace("$$", "$");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(&sc).env_clear().env("PATH", custom_path);
+            for e in ic["env"].as_array().unwrap() {
+                cmd.env(
+                    e["name"].as_str().unwrap(),
+                    e["value"].as_str().unwrap().replace("$$", "$"),
+                );
+            }
+            cmd.env("FOUNDRY_WS_LOCK_TIMEOUT_SECS", timeout_secs);
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn init")
+        };
+
+        // 2i. SIGKILL during a clone releases the kernel flock so the next init succeeds (R3-1)
+        let ws_sigkill = base.join("ws-sigkill");
+        fs::create_dir_all(&ws_sigkill).unwrap();
+        let kill_started = base.join("sigkill-started");
+        let slow_path_kill = make_slow_git_bin(&base.join("bin-sigkill"), &kill_started, 30);
+        let mut killed_child = spawn_manifest_init(&ws_sigkill, &slow_path_kill, "10");
+        for _ in 0..100 {
+            if kill_started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(kill_started.exists(), "slow git wrapper never started");
+        killed_child.kill().expect("SIGKILL init");
+        let _ = killed_child.wait();
+        let (after_kill_out, _) = run_init_from_manifest(&ws_sigkill, Some("main"), false, &[]);
+        assert!(
+            after_kill_out.status.success(),
+            "next init after SIGKILL must acquire kernel flock and succeed: {}",
+            String::from_utf8_lossy(&after_kill_out.stderr)
+        );
+        assert_eq!(run_git(&ws_sigkill, &["rev-parse", "HEAD"]), sha_main);
+        assert!(ws_sigkill.join(".git/.foundry-workspace-ready").is_file());
+
+        // 2j. SIGTERM during a clone with a second init waiting: init 1 exits 143, init 2 finishes cleanly (R3-2)
+        let ws_sigterm = base.join("ws-sigterm");
+        fs::create_dir_all(&ws_sigterm).unwrap();
+        let term_started = base.join("sigterm-started");
+        let slow_path_term = make_slow_git_bin(&base.join("bin-sigterm"), &term_started, 30);
+        let term_child1 = spawn_manifest_init(&ws_sigterm, &slow_path_term, "15");
+        for _ in 0..100 {
+            if term_started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(term_started.exists(), "slow git wrapper #1 never started");
+        // Spawn init 2 with normal PATH so it waits on flock while init 1 holds it.
+        let term_child2 = spawn_manifest_init(&ws_sigterm, &path_env, "15");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Send SIGTERM to init 1.
+        let term_status = Command::new("kill")
+            .args(["-TERM", &term_child1.id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(term_status.success());
+        let out_t1 = term_child1.wait_with_output().unwrap();
+        let out_t2 = term_child2.wait_with_output().unwrap();
+        assert!(
+            !out_t1.status.success(),
+            "SIGTERM'd init 1 must exit non-zero, not carry on"
+        );
+        assert!(
+            out_t2.status.success(),
+            "waiting init 2 must acquire lock after SIGTERM and succeed: {}",
+            String::from_utf8_lossy(&out_t2.stderr)
+        );
+        assert_eq!(run_git(&ws_sigterm, &["rev-parse", "HEAD"]), sha_main);
+        assert_eq!(
+            fs::read_to_string(ws_sigterm.join("README.md")).unwrap(),
+            "v3-main\n"
+        );
+        assert!(ws_sigterm.join(".git/.foundry-workspace-ready").is_file());
+
+        // 2k. Crash during the move (interrupted move with `.foundry-workspace-moving` marker) resumes cleanly (R3-3)
+        let ws_crash_move = base.join("ws-crash-move");
+        let staging_dir = ws_crash_move.join(".foundry-workspace-staging");
+        fs::create_dir_all(&ws_crash_move).unwrap();
+        run_git(
+            &base,
+            &[
+                "clone",
+                upstream.to_str().unwrap(),
+                staging_dir.to_str().unwrap(),
+            ],
+        );
+        // Simulate crash mid-move: `.foundry-workspace-moving` exists, working files are still in staging,
+        // and `.git` has NOT been marked ready (even if `.git` had already moved).
+        fs::write(ws_crash_move.join(".foundry-workspace-moving"), "").unwrap();
+        fs::rename(staging_dir.join(".git"), ws_crash_move.join(".git")).unwrap();
+        assert!(staging_dir.join("README.md").is_file());
+        assert!(!ws_crash_move.join("README.md").exists());
+        assert!(!ws_crash_move.join(".git/.foundry-workspace-ready").exists());
+
+        let (resume_out, _) = run_init_from_manifest(&ws_crash_move, Some("main"), false, &[]);
+        assert!(
+            resume_out.status.success(),
+            "resuming interrupted move failed: {}",
+            String::from_utf8_lossy(&resume_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(ws_crash_move.join("README.md")).unwrap(),
+            "v3-main\n"
+        );
+        assert_eq!(run_git(&ws_crash_move, &["rev-parse", "HEAD"]), sha_main);
+        assert_eq!(run_git(&ws_crash_move, &["status", "--short"]), "");
+        assert!(
+            ws_crash_move
+                .join(".git/.foundry-workspace-ready")
+                .is_file()
+        );
+        assert!(!ws_crash_move.join(".foundry-workspace-moving").exists());
+        assert!(!staging_dir.exists());
 
         // 3. Reference repo (`--reference-if-able`) with read-only reference directory
         let mut ref_perms = fs::metadata(&ref_mirror).unwrap().permissions();
