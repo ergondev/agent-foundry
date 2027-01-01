@@ -416,7 +416,11 @@ pub enum CoordinatorError {
 }
 
 fn is_non_empty(value: &str) -> bool {
-    !value.is_empty() && value.chars().any(|c| !c.is_whitespace())
+    // Match JSON Schema / ECMAScript `\S`: U+0085 (NEL) is non-whitespace,
+    // while U+FEFF (BOM) is whitespace.
+    value
+        .chars()
+        .any(|c| c == '\u{0085}' || !(c.is_whitespace() || c == '\u{FEFF}'))
 }
 
 fn is_leap_year(year: u32) -> bool {
@@ -707,9 +711,10 @@ struct CoordinatorState {
     queue: VecDeque<String>,
     /// Client message IDs currently in `queue` forming the steer-ordering
     /// barrier: steers requeued from an earlier run's unconsumed `steering`
-    /// state, plus any later steers held behind them while the steering window
-    /// was open. While non-empty, newly arriving steers queue behind them
-    /// instead of overtaking them until all barrier entries leave the queue.
+    /// state, plus any later messages queued while the barrier is non-empty
+    /// (including between runs or while the steering window is closed). While
+    /// non-empty, newly arriving steers queue behind them instead of
+    /// overtaking them until all barrier entries leave the queue.
     steer_barrier: HashSet<String>,
 }
 
@@ -1209,9 +1214,9 @@ impl ThreadDeliveryCoordinator {
     ///   barrier, allocates the next monotonic `sequenceOrdinal` and
     ///   transitions the message to `steering`.
     /// - Otherwise, appends the message to the FIFO queue lane (`queued` with
-    ///   1-based `queuePosition`). If a steer was held back solely because the
-    ///   barrier was non-empty while the steering window was open, it joins the
-    ///   barrier until drained so later steers cannot overtake it.
+    ///   1-based `queuePosition`). If the barrier is non-empty when the message
+    ///   arrives (even between runs or while the steering window is closed), it
+    ///   joins the barrier until drained so later steers cannot overtake it.
     /// - Idempotent: if the message is already `queued`, `steering`, or
     ///   `committed`, returns its current snapshot with `None`.
     pub fn acknowledge(
@@ -1275,7 +1280,7 @@ impl ThreadDeliveryCoordinator {
                 consumed_by_model_step: None,
             }
         } else {
-            if !st.steer_barrier.is_empty() && st.can_steer_into(preferred_run_id).is_some() {
+            if !st.steer_barrier.is_empty() {
                 st.steer_barrier.insert(client_message_id.to_string());
             }
             st.queue.push_back(client_message_id.to_string());
@@ -1300,8 +1305,12 @@ impl ThreadDeliveryCoordinator {
         Ok((updated, Some(evt)))
     }
 
-    /// Promotes a `queued` message into `steering` for `run_id` if its steering
-    /// window is currently open.
+    /// Promotes the front `queued` message into `steering` for `run_id` if its
+    /// steering window is currently open.
+    ///
+    /// Enforces strict FIFO ordering: attempting to promote a queued message
+    /// past an earlier waiting queued message returns
+    /// [`CoordinatorError::ForbiddenTransition`].
     pub fn promote_queued_to_steering(
         &self,
         client_message_id: &str,
@@ -1328,6 +1337,14 @@ impl ThreadDeliveryCoordinator {
             return Err(CoordinatorError::ForbiddenTransition {
                 client_message_id: client_message_id.to_string(),
                 from: Some(current.delivery_state),
+                to: DeliveryState::Steering,
+            });
+        }
+
+        if st.queue.front().map(String::as_str) != Some(client_message_id) {
+            return Err(CoordinatorError::ForbiddenTransition {
+                client_message_id: client_message_id.to_string(),
+                from: Some(DeliveryState::Queued),
                 to: DeliveryState::Steering,
             });
         }
