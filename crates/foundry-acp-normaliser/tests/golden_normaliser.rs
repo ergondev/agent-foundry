@@ -2136,3 +2136,42 @@ fn r5_n1_and_n2_eof_drain_classification_and_split_markers() {
     assert_eq!(oom_env.category, FailureCategory::OomKill);
     assert!(!oom_env.retryable);
 }
+
+#[test]
+fn r6_blocking_1_and_2_authorization_comma_params_doubly_escaped_and_non_eq_quotes() {
+    let cases = [
+        // R6-1: all 7 comma-parameter & non-Authorization key cases
+        r#"Authorization: Bearer abc, sig="S3CRETX""#,
+        r#"Authorization: Bearer abc, sig=S3CRETX"#,
+        r#"{"msg":"Authorization: Bearer abc, sig=\"S3CRETX\""}"#,
+        r#"Authorization: Basic dXNlcjpwYXNz, sig="S3CRETX""#,
+        r#"Authorization: basic-hmac id, sig=S3CRETX"#,
+        r#"x-api-key: Digest a="u", response="S3CRETX""#,
+        r#"api_key = ApiKey id="u", sig="S3CRETX""#,
+        // R6-2: doubly escaped quotes & quotes not preceded by `=`
+        r#"ERROR body="{\"Authorization\":\"OAuth oauth_signature=\\\"S3CRETX\\\"\"}"#,
+        r#"Authorization: HMAC id:"a", sig:"S3CRETX""#,
+        r#"Authorization: Custom a "S3CRETX""#,
+        // NB-3: Proxy-Authorization JSON key
+        r#"{"Proxy-Authorization":"Digest username=\"u\", response=\"S3CRETX\""}"#,
+    ];
+
+    for input in cases {
+        let out = foundry_acp_normaliser::redact_secrets(input);
+        assert!(
+            !out.contains("S3CRETX"),
+            "secret leaked for input {input:?} -> {out:?}"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "expected [REDACTED] for input {input:?} -> {out:?}"
+        );
+    }
+
+    // End-to-end stderr path for R6-1 case 1
+    let mut reader = StdioFrameReader::new(4096, 65_536);
+    reader.push_stderr(b"Authorization: Bearer abc, sig=\"S3CRETX\"\n");
+    let drain = reader.finish_eof();
+    let stderr = drain.bounded_stderr.expect("bounded stderr present");
+    assert!(!stderr.contains("S3CRETX"), "stderr leaked: {stderr:?}");
+}
