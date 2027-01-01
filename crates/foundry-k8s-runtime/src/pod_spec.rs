@@ -14,8 +14,8 @@
 //!   at `/run/foundry-secrets/` from the per-session Secret.
 //! - Spec annotations filtered strictly to `agent-foundry.ergondev.io/user-*`.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,13 +29,38 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::K8sRuntimeConfig;
-use crate::scrub::{SECRET_FILES_MOUNT_DIR, value_has_embedded_credentials};
+use crate::scrub::{DEFAULT_AGENT_HOME, SECRET_FILES_MOUNT_DIR, value_has_embedded_credentials};
 
 const AGENT_CONTAINER_NAME: &str = "agent";
 const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
 pub(crate) const LAUNCH_ID_ANNOTATION: &str = "agent-foundry.ergondev.io/launch-id";
 
 static LAUNCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only single-file secret projection mounted via Kubernetes `subPath`
+/// (`mode: 0400`, `readOnly: true`) from the per-session Kubernetes `Secret`.
+///
+/// Used for provider CLI credential files (for example Antigravity Google login mode
+/// `antigravity-oauth-token`) that must live inside an otherwise writable state
+/// directory without making the parent directory read-only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProjectedSecretMount {
+    /// Key inside the per-session Kubernetes `Secret` (`stringData`).
+    pub secret_key: String,
+    /// Validated absolute in-pod file mount path (under container `$HOME`, `/tmp`, or `/run`).
+    pub mount_path: String,
+    /// Secret file contents stored strictly in the per-session Kubernetes `Secret`.
+    pub content: String,
+}
+
+impl fmt::Debug for ProjectedSecretMount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectedSecretMount")
+            .field("secret_key", &self.secret_key)
+            .field("mount_path", &self.mount_path)
+            .finish()
+    }
+}
 
 /// Command, arguments, and classified environment to execute inside an agent Pod.
 #[derive(Clone, PartialEq, Eq)]
@@ -51,6 +76,9 @@ pub struct ExecInvocation {
     /// Read-only secret config files (filename -> content) projected into
     /// `/run/foundry-secrets/<filename>` with mode `0400` from the per-session `Secret`.
     pub secret_files: BTreeMap<String, String>,
+    /// Read-only single-file secret projections mounted via `subPath` at validated
+    /// in-pod paths (mode `0400`, `readOnly: true`) from the per-session `Secret`.
+    pub secret_file_mounts: Vec<ProjectedSecretMount>,
     /// Whether the container requires interactive stdin (`stdin: true, stdinOnce: true`).
     pub interactive_stdin: bool,
 }
@@ -59,12 +87,18 @@ impl fmt::Debug for ExecInvocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let secret_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
         let file_keys: Vec<&str> = self.secret_files.keys().map(String::as_str).collect();
+        let mount_targets: Vec<(&str, &str)> = self
+            .secret_file_mounts
+            .iter()
+            .map(|m| (m.secret_key.as_str(), m.mount_path.as_str()))
+            .collect();
         f.debug_struct("ExecInvocation")
             .field("command", &self.command)
             .field("args_len", &self.args.len())
             .field("plain_env_keys", &self.plain_env.keys().collect::<Vec<_>>())
             .field("secret_env_keys", &secret_keys)
             .field("secret_file_names", &file_keys)
+            .field("secret_file_mounts", &mount_targets)
             .field("interactive_stdin", &self.interactive_stdin)
             .finish()
     }
@@ -205,12 +239,20 @@ pub fn build_session_manifests(
         }
     }
 
-    let has_secret_data = !effective_secret_env.is_empty() || !invocation.secret_files.is_empty();
+    let has_secret_data = !effective_secret_env.is_empty()
+        || !invocation.secret_files.is_empty()
+        || !invocation.secret_file_mounts.is_empty();
     let secret_name = if has_secret_data {
         Some(deterministic_secret_name(&spec.session_id))
     } else {
         None
     };
+
+    validate_projected_secret_mounts(
+        &invocation.secret_file_mounts,
+        &effective_secret_env,
+        &invocation.secret_files,
+    )?;
 
     let cpu_limit_m = spec
         .resources
@@ -394,6 +436,39 @@ pub fn build_session_manifests(
             "mountPath": SECRET_FILES_MOUNT_DIR,
             "readOnly": true
         }));
+    }
+
+    // Mount projected read-only single-file secret mounts via subPath (mode 0400) if present.
+    if let Some(ref sec_name) = secret_name
+        && !invocation.secret_file_mounts.is_empty()
+    {
+        let items: Vec<Value> = invocation
+            .secret_file_mounts
+            .iter()
+            .map(|mount| {
+                json!({
+                    "key": mount.secret_key,
+                    "path": mount.secret_key,
+                    "mode": 256
+                })
+            })
+            .collect();
+        volumes.push(json!({
+            "name": "foundry-projected-secrets",
+            "secret": {
+                "secretName": sec_name,
+                "defaultMode": 256,
+                "items": items
+            }
+        }));
+        for mount in &invocation.secret_file_mounts {
+            volume_mounts.push(json!({
+                "name": "foundry-projected-secrets",
+                "mountPath": mount.mount_path,
+                "subPath": mount.secret_key,
+                "readOnly": true
+            }));
+        }
     }
 
     // Mount read-only OCI image volumes from K8sRuntimeConfig.toolset_images.
@@ -598,6 +673,9 @@ pub fn build_session_manifests(
         for (filename, content) in &invocation.secret_files {
             string_data.insert(filename.clone(), content.clone());
         }
+        for mount in &invocation.secret_file_mounts {
+            string_data.insert(mount.secret_key.clone(), mount.content.clone());
+        }
         json!({
             "apiVersion": "v1",
             "kind": "Secret",
@@ -626,6 +704,66 @@ pub fn build_session_manifests(
         pod,
         secret,
     })
+}
+
+fn validate_projected_secret_mounts(
+    mounts: &[ProjectedSecretMount],
+    secret_env: &BTreeMap<String, String>,
+    secret_files: &BTreeMap<String, String>,
+) -> Result<(), SessionError> {
+    let mut violations = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let home_prefix = format!("{DEFAULT_AGENT_HOME}/");
+
+    for (idx, mount) in mounts.iter().enumerate() {
+        let key = mount.secret_key.as_str();
+        let valid_key = !key.is_empty()
+            && key.len() <= 253
+            && key != "."
+            && key != ".."
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid_key {
+            violations.push(format!(
+                "secret_file_mounts[{idx}].secret_key `{key}` must be a valid Kubernetes Secret key"
+            ));
+        } else if secret_env.contains_key(key)
+            || secret_files.contains_key(key)
+            || !seen_keys.insert(key)
+        {
+            violations.push(format!(
+                "secret_file_mounts[{idx}].secret_key `{key}` collides with another Secret entry"
+            ));
+        }
+
+        let path = mount.mount_path.as_str();
+        let under_allowed_root = path.starts_with(&home_prefix)
+            || path.starts_with("/tmp/")
+            || path.starts_with("/run/");
+        let clean_segments = !path.ends_with('/')
+            && !path.contains('\0')
+            && !path.contains('\\')
+            && path
+                .split('/')
+                .skip(1)
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        if !under_allowed_root || !clean_segments {
+            violations.push(format!(
+                "secret_file_mounts[{idx}].mount_path `{path}` must be a clean file path under {DEFAULT_AGENT_HOME}/, /tmp/, or /run/"
+            ));
+        } else if !seen_paths.insert(path) {
+            violations.push(format!(
+                "secret_file_mounts[{idx}].mount_path `{path}` is duplicated"
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(SessionError::Invalid(ValidationError { violations }));
+    }
+    Ok(())
 }
 
 fn validate_no_plaintext_secrets(invocation: &ExecInvocation) -> Result<(), SessionError> {
@@ -807,6 +945,7 @@ mod tests {
             plain_env: BTreeMap::new(),
             secret_env,
             secret_files,
+            secret_file_mounts: Vec::new(),
             interactive_stdin: true,
         };
 
@@ -881,6 +1020,7 @@ mod tests {
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
             interactive_stdin: true,
         };
         assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
@@ -898,6 +1038,7 @@ mod tests {
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
@@ -915,6 +1056,7 @@ mod tests {
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
             secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
             interactive_stdin: false,
         };
 
@@ -935,5 +1077,64 @@ mod tests {
             secret["stringData"]["FOUNDRY_GATEWAY_ENDPOINT"],
             json!("https://svc:super-secret-pass@gateway.example.com:8443")
         );
+    }
+
+    #[test]
+    fn validates_projected_secret_mounts_and_redacts_debug_content() {
+        let spec = sample_spec();
+        let cfg = K8sRuntimeConfig::default();
+
+        let good_mount = ProjectedSecretMount {
+            secret_key: "antigravity-oauth-token".to_string(),
+            mount_path: format!(
+                "{DEFAULT_AGENT_HOME}/.gemini/antigravity-cli/antigravity-oauth-token"
+            ),
+            content: r#"{"token":{"access_token":"ultra-secret-bearer"}}"#.to_string(),
+        };
+        assert!(!format!("{good_mount:?}").contains("ultra-secret-bearer"));
+
+        let inv = ExecInvocation {
+            command: vec!["agy".to_string()],
+            args: vec!["acp".to_string()],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            secret_file_mounts: vec![good_mount],
+            interactive_stdin: true,
+        };
+        let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid projected mount");
+        assert!(!manifests.pod.to_string().contains("ultra-secret-bearer"));
+        let secret = manifests.secret.expect("secret created");
+        assert_eq!(
+            secret["stringData"]["antigravity-oauth-token"],
+            json!(r#"{"token":{"access_token":"ultra-secret-bearer"}}"#)
+        );
+        let vol = manifests.pod["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "foundry-projected-secrets")
+            .expect("projected secret volume");
+        assert_eq!(vol["secret"]["defaultMode"], json!(256));
+
+        // Rejects disallowed mount root (e.g., /etc/shadow)
+        let bad_inv = ExecInvocation {
+            secret_file_mounts: vec![ProjectedSecretMount {
+                secret_key: "antigravity-oauth-token".to_string(),
+                mount_path: "/etc/antigravity-oauth-token".to_string(),
+                content: "secret".to_string(),
+            }],
+            ..inv.clone()
+        };
+        assert!(build_session_manifests(&spec, &cfg, &bad_inv).is_err());
+
+        // Rejects Secret key collision with secret_env
+        let mut colliding_env = BTreeMap::new();
+        colliding_env.insert("antigravity-oauth-token".to_string(), "dup".to_string());
+        let dup_inv = ExecInvocation {
+            secret_env: colliding_env,
+            ..inv
+        };
+        assert!(build_session_manifests(&spec, &cfg, &dup_inv).is_err());
     }
 }

@@ -58,6 +58,7 @@ async fn main() -> ExitCode {
                 plain_env: BTreeMap::new(),
                 secret_env: BTreeMap::new(),
                 secret_files: BTreeMap::new(),
+                secret_file_mounts: Vec::new(),
                 interactive_stdin: false,
             };
             match build_session_manifests(&spec, &cfg, &inv) {
@@ -129,6 +130,7 @@ async fn main() -> ExitCode {
                 plain_env: BTreeMap::new(),
                 secret_env: BTreeMap::new(),
                 secret_files: BTreeMap::new(),
+                secret_file_mounts: Vec::new(),
                 interactive_stdin: false,
             };
             match backend.launch_async(&spec, &inv).await {

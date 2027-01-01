@@ -17,6 +17,27 @@ use url::Url;
 /// Mount directory inside the agent Pod for read-only projected secret config files.
 pub const SECRET_FILES_MOUNT_DIR: &str = "/run/foundry-secrets";
 
+/// Secret key name for a projected Antigravity (`agy`) Google login mode OAuth token file.
+pub const AGY_OAUTH_TOKEN_SECRET_KEY: &str = "antigravity-oauth-token";
+
+/// Default in-pod container HOME directory for agent Pods.
+pub const DEFAULT_AGENT_HOME: &str = "/home/agent";
+
+/// Default Antigravity (`agy`) Gemini directory name under container HOME.
+pub const DEFAULT_AGY_GEMINI_SUBDIR: &str = ".gemini";
+
+/// Default Antigravity (`agy`) application data subdirectory name.
+pub const DEFAULT_AGY_APP_DATA_DIR: &str = "antigravity-cli";
+
+/// Placeholder refresh token value used for gateway-backed Antigravity OAuth login files.
+const AGY_PLACEHOLDER_REFRESH_TOKEN: &str = "foundry-gateway-placeholder";
+
+/// Placeholder email used for gateway-backed Antigravity OAuth login files.
+const AGY_PLACEHOLDER_EMAIL: &str = "agent@foundry-gateway.invalid";
+
+/// Far-future RFC 3339 expiry so `agy` does not attempt an external OAuth refresh against Google.
+const AGY_PLACEHOLDER_EXPIRY: &str = "2099-12-31T23:59:59Z";
+
 /// Exact environment variable names that must NEVER be forwarded into an agent Pod
 /// because they inject code or redirect auth to host/vendor credentials.
 const BLOCKED_ENV_VARS: &[&str] = &[
@@ -282,9 +303,153 @@ pub fn classify_provider_env(
 
     if matches!(provider_lower.as_str(), "gemini" | "agy" | "antigravity") {
         plain.insert("GOOGLE_GENAI_USE_VERTEXAI".to_string(), "false".to_string());
+        plain.insert(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        );
     }
 
     (plain, secret)
+}
+
+/// Builds the JSON payload expected by `agy` in Google login mode
+/// (`<gemini-dir>/<app-data-dir>/antigravity-oauth-token`) using a gateway bearer token.
+pub fn build_agy_oauth_token_json(access_token: &str) -> String {
+    serde_json::json!({
+        "token": {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "refresh_token": AGY_PLACEHOLDER_REFRESH_TOKEN,
+            "expiry": AGY_PLACEHOLDER_EXPIRY,
+            "expires_in": 2_280_000_000u64,
+        },
+        "auth_method": "consumer",
+        "id_token_email": AGY_PLACEHOLDER_EMAIL,
+    })
+    .to_string()
+}
+
+/// Resolves the gateway bearer token and target in-pod file path for Antigravity (`agy`)
+/// Google login mode (`--cloud_code_endpoint=...` without `AGY_LLM_GATEWAY_URL`).
+///
+/// Returns `Ok(Some((mount_path, token_json)))` when `provider` is `agy`, `antigravity`,
+/// or `gemini` and a gateway token is present in `secret_env` (`AGY_LLM_GATEWAY_API_KEY`,
+/// `AIS_GATEWAY_TOKEN`, `AGENT_GATEWAY_TOKEN`, or `FOUNDRY_GATEWAY_TOKEN`).
+///
+/// Fails closed if `--gemini-dir` or `--app-data-dir` contains traversal (`..`), NUL,
+/// or an unsafe path.
+pub fn resolve_agy_oauth_token_projection(
+    provider: &str,
+    args: &[String],
+    secret_env: &BTreeMap<String, String>,
+) -> Result<Option<(String, String)>, String> {
+    if !matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "agy" | "antigravity" | "gemini"
+    ) {
+        return Ok(None);
+    }
+
+    let token = secret_env
+        .get("AGY_LLM_GATEWAY_API_KEY")
+        .or_else(|| secret_env.get("AIS_GATEWAY_TOKEN"))
+        .or_else(|| secret_env.get("AGENT_GATEWAY_TOKEN"))
+        .or_else(|| secret_env.get("FOUNDRY_GATEWAY_TOKEN"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let Some(access_token) = token else {
+        return Ok(None);
+    };
+
+    let gemini_dir = extract_flag_value(args, "--gemini-dir")
+        .map(|raw| validate_abs_mount_dir("--gemini-dir", &raw))
+        .transpose()?
+        .unwrap_or_else(|| format!("{DEFAULT_AGENT_HOME}/{DEFAULT_AGY_GEMINI_SUBDIR}"));
+
+    let app_data_dir = extract_flag_value(args, "--app-data-dir")
+        .or_else(|| extract_flag_value(args, "--app_data_dir"))
+        .map(|raw| validate_rel_subdir("--app-data-dir", &raw))
+        .transpose()?
+        .unwrap_or_else(|| DEFAULT_AGY_APP_DATA_DIR.to_string());
+
+    let mount_path = format!(
+        "{}/{}/{}",
+        gemini_dir.trim_end_matches('/'),
+        app_data_dir,
+        AGY_OAUTH_TOKEN_SECRET_KEY
+    );
+
+    Ok(Some((mount_path, build_agy_oauth_token_json(access_token))))
+}
+
+/// Extracts the last value of `--flag=value` or `--flag value` from `args`.
+fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(rest) = args[i].strip_prefix(&prefix) {
+            found = Some(rest.to_string());
+        } else if args[i] == flag && i + 1 < args.len() {
+            found = Some(args[i + 1].clone());
+            i += 1;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn validate_abs_mount_dir(flag: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+    {
+        return Err(format!("{flag} must be a clean absolute path"));
+    }
+    for seg in trimmed.split('/').skip(1) {
+        if seg == "." || seg == ".." {
+            return Err(format!("{flag} must not contain '.' or '..' segments"));
+        }
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(format!("{flag} must not be '/'"));
+    }
+    let home_prefix = format!("{DEFAULT_AGENT_HOME}/");
+    if normalized != DEFAULT_AGENT_HOME
+        && !normalized.starts_with(&home_prefix)
+        && !normalized.starts_with("/tmp/")
+        && !normalized.starts_with("/run/")
+        && normalized != "/tmp"
+        && normalized != "/run"
+    {
+        return Err(format!(
+            "{flag} must reside under {DEFAULT_AGENT_HOME}, /tmp, or /run"
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
+fn validate_rel_subdir(flag: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty()
+        || raw.trim().starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+    {
+        return Err(format!("{flag} must be a clean relative directory name"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "{flag} must not contain empty, '.' or '..' segments"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -399,5 +564,71 @@ mod tests {
                 .map(String::as_str),
             Some("false")
         );
+    }
+
+    #[test]
+    fn projects_agy_oauth_token_with_default_and_custom_dirs_and_rejects_traversal() {
+        let mut secret = BTreeMap::new();
+        secret.insert(
+            "AGY_LLM_GATEWAY_API_KEY".to_string(),
+            "gw-tok-live-999".to_string(),
+        );
+
+        let args = vec![
+            "acp".to_string(),
+            "--cloud_code_endpoint=https://gateway.example.com/app".to_string(),
+        ];
+        let (path, body) = resolve_agy_oauth_token_projection("agy", &args, &secret)
+            .expect("valid")
+            .expect("should project");
+        assert_eq!(
+            path,
+            format!(
+                "{DEFAULT_AGENT_HOME}/{DEFAULT_AGY_GEMINI_SUBDIR}/{DEFAULT_AGY_APP_DATA_DIR}/{AGY_OAUTH_TOKEN_SECRET_KEY}"
+            )
+        );
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(parsed["token"]["access_token"], "gw-tok-live-999");
+        assert_eq!(parsed["token"]["token_type"], "Bearer");
+        assert_eq!(parsed["auth_method"], "consumer");
+
+        // Custom --gemini-dir and --app-data-dir overrides
+        let custom_args = vec![
+            "acp".to_string(),
+            "--gemini-dir".to_string(),
+            "/run/agy-login".to_string(),
+            "--app-data-dir=antigravity-acp".to_string(),
+        ];
+        let (custom_path, _) = resolve_agy_oauth_token_projection("gemini", &custom_args, &secret)
+            .expect("valid custom")
+            .expect("should project");
+        assert_eq!(
+            custom_path,
+            "/run/agy-login/antigravity-acp/antigravity-oauth-token"
+        );
+
+        // Fallback to AIS_GATEWAY_TOKEN when AGY_LLM_GATEWAY_API_KEY is absent
+        let mut fallback_secret = BTreeMap::new();
+        fallback_secret.insert("AIS_GATEWAY_TOKEN".to_string(), "ais-tok-777".to_string());
+        let (_, fb_body) =
+            resolve_agy_oauth_token_projection("antigravity", &args, &fallback_secret)
+                .expect("valid fallback")
+                .expect("should project");
+        assert!(fb_body.contains("ais-tok-777"));
+
+        // Non-gemini providers do not project
+        assert!(
+            resolve_agy_oauth_token_projection("claude", &args, &secret)
+                .expect("ok")
+                .is_none()
+        );
+
+        // Traversal and disallowed roots are rejected fail-closed
+        let bad_args = vec!["--gemini-dir=/var/run/../../etc".to_string()];
+        assert!(resolve_agy_oauth_token_projection("agy", &bad_args, &secret).is_err());
+        let bad_root = vec!["--gemini-dir=/etc/gemini".to_string()];
+        assert!(resolve_agy_oauth_token_projection("agy", &bad_root, &secret).is_err());
+        let bad_app_dir = vec!["--app-data-dir=../escape".to_string()];
+        assert!(resolve_agy_oauth_token_projection("agy", &bad_app_dir, &secret).is_err());
     }
 }

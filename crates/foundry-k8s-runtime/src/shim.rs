@@ -20,8 +20,11 @@ use sha2::{Digest, Sha256};
 use crate::backend::KubernetesPodBackend;
 use crate::config::K8sRuntimeConfig;
 use crate::k8s_client::K8sTransport;
-use crate::pod_spec::ExecInvocation;
-use crate::scrub::{classify_provider_env, extract_secret_config_args};
+use crate::pod_spec::{ExecInvocation, ProjectedSecretMount};
+use crate::scrub::{
+    AGY_OAUTH_TOKEN_SECRET_KEY, classify_provider_env, extract_secret_config_args,
+    resolve_agy_oauth_token_projection,
+};
 
 /// Supported provider binaries that can be fronted by `foundry-t3-shim`.
 pub const SUPPORTED_PROVIDERS: &[&str] = &[
@@ -244,6 +247,18 @@ pub fn plan_shim_invocation_with_cwd(
         extract_secret_config_args(args).map_err(ShimError::ScrubRejected)?;
     let (plain_env, secret_env) = classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
 
+    let mut secret_file_mounts = Vec::new();
+    if let Some((mount_path, content)) =
+        resolve_agy_oauth_token_projection(&provider, &scrubbed_args, &secret_env)
+            .map_err(ShimError::ScrubRejected)?
+    {
+        secret_file_mounts.push(ProjectedSecretMount {
+            secret_key: AGY_OAUTH_TOKEN_SECRET_KEY.to_string(),
+            mount_path,
+            content,
+        });
+    }
+
     // Derive deterministic or unique session identifiers from T3 Code env vars (`T3CODE_*` first).
     let thread_id = env
         .get("T3CODE_THREAD_ID")
@@ -387,6 +402,7 @@ pub fn plan_shim_invocation_with_cwd(
         plain_env,
         secret_env,
         secret_files,
+        secret_file_mounts,
         interactive_stdin: true,
     };
 
@@ -599,5 +615,79 @@ mod tests {
         assert!(sec_data.contains_key("ANTHROPIC_API_KEY"));
         assert!(sec_data.contains_key("mcp-config-0.json"));
         assert!(!sec_data.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn shim_projects_agy_oauth_token_into_secret_subpath_without_leaking_to_pod() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AGY_LLM_GATEWAY_API_KEY".to_string(),
+            "gw-agy-secret-token-42".to_string(),
+        );
+
+        let args = vec![
+            "acp".to_string(),
+            "--disable-telemetry".to_string(),
+            "--cloud_code_endpoint=https://gateway.example.com/app/gemini".to_string(),
+        ];
+
+        let mock = Arc::new(MockK8sTransport::with_exit_code(0));
+        let exit = run_shim_with_transport(
+            "/usr/local/bin/t3-providers/agy",
+            &args,
+            &env,
+            test_cfg(),
+            mock.clone(),
+        )
+        .await
+        .expect("agy shim run");
+        assert_eq!(exit, 0);
+
+        let pods = mock.deleted_pods();
+        assert_eq!(pods.len(), 1);
+        let pod = mock.created_pod(&pods[0]).expect("pod created");
+        let pod_text = serde_json::to_string(&pod).unwrap();
+        assert!(!pod_text.contains("gw-agy-secret-token-42"));
+        assert!(!pod_text.contains("hostPath"));
+
+        let container = &pod["spec"]["containers"][0];
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        let oauth_mount = mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-projected-secrets")
+            .expect("projected secret mount present");
+        let expected_path = format!(
+            "{}/{}/{}/{}",
+            crate::scrub::DEFAULT_AGENT_HOME,
+            crate::scrub::DEFAULT_AGY_GEMINI_SUBDIR,
+            crate::scrub::DEFAULT_AGY_APP_DATA_DIR,
+            AGY_OAUTH_TOKEN_SECRET_KEY
+        );
+        assert_eq!(oauth_mount["mountPath"], serde_json::json!(expected_path));
+        assert_eq!(
+            oauth_mount["subPath"],
+            serde_json::json!(AGY_OAUTH_TOKEN_SECRET_KEY)
+        );
+        assert_eq!(oauth_mount["readOnly"], serde_json::json!(true));
+
+        let env_list = container["env"].as_array().unwrap();
+        assert!(
+            env_list
+                .iter()
+                .any(|e| { e["name"] == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && e["value"] == "1" })
+        );
+
+        let secrets = mock.deleted_secrets();
+        assert_eq!(secrets.len(), 1);
+        let sec = mock.created_secret(&secrets[0]).expect("secret created");
+        let sec_data = sec["stringData"].as_object().unwrap();
+        let raw_token_json = sec_data
+            .get(AGY_OAUTH_TOKEN_SECRET_KEY)
+            .and_then(|v| v.as_str())
+            .expect("antigravity-oauth-token present in Secret");
+        let parsed: serde_json::Value = serde_json::from_str(raw_token_json).expect("valid JSON");
+        assert_eq!(parsed["token"]["access_token"], "gw-agy-secret-token-42");
+        assert_eq!(parsed["token"]["token_type"], "Bearer");
+        assert_eq!(parsed["auth_method"], "consumer");
     }
 }
