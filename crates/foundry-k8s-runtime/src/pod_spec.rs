@@ -982,6 +982,16 @@ LOCKFILE="$FOUNDRY_WS_MOUNT/.foundry-workspace-init.lock"
 STAGING="$FOUNDRY_WS_MOUNT/.foundry-workspace-staging"
 MOVING="$FOUNDRY_WS_MOUNT/.foundry-workspace-moving"
 
+check_no_control_symlinks() {
+  for P in "$LOCKFILE" "$STAGING" "$MOVING" "$MARKER"; do
+    if [ -L "$P" ]; then
+      echo "foundry-workspace-init: refusing symlink at Foundry control path $P" >&2
+      exit 1
+    fi
+  done
+}
+check_no_control_symlinks
+
 # Fast-path checks before taking the lock so already-initialised workspaces and
 # pre-existing non-Foundry checkouts never block on lock contention.
 if [ -f "$MARKER" ]; then
@@ -1017,6 +1027,7 @@ if ! flock -w "${FOUNDRY_WS_LOCK_TIMEOUT_SECS:-45}" 9; then
 fi
 
 # Re-check under the lock in case a concurrent init completed while we waited.
+check_no_control_symlinks
 if [ -f "$MARKER" ]; then
   if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
     echo "foundry-workspace-init: workspace already initialised; keeping existing checkout (requested ref '${FOUNDRY_WS_GIT_REF}' not applied)" >&2
@@ -1077,7 +1088,8 @@ fi
 # Move all staged working-tree entries first (stopping on any failure and never
 # overwriting existing files), then move `.git` last, and write the ready marker
 # only after every move succeeds.
-if [ -d "$STAGING" ]; then
+check_no_control_symlinks
+if [ -d "$STAGING" ] && [ ! -L "$STAGING" ]; then
   for ENTRY in "$STAGING"/* "$STAGING"/.[!.]* "$STAGING"/..?*; do
     [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
     BASE="$(basename -- "$ENTRY")"
@@ -2666,6 +2678,38 @@ mod tests {
         );
         assert!(!ws_crash_move.join(".foundry-workspace-moving").exists());
         assert!(!staging_dir.exists());
+
+        // 2l. Planted `.foundry-workspace-staging` symlink + `.foundry-workspace-moving` marker
+        //     must fail closed and NEVER copy target secret files into the workspace (R4-1)
+        let ws_symlink_attack = base.join("ws-symlink-attack");
+        let fake_secret_dir = base.join("fake-git-secrets");
+        fs::create_dir_all(&ws_symlink_attack).unwrap();
+        fs::create_dir_all(&fake_secret_dir).unwrap();
+        fs::write(
+            fake_secret_dir.join("workspace-git-token"),
+            "TOP-SECRET-TOKEN\n",
+        )
+        .unwrap();
+        fs::write(ws_symlink_attack.join(".foundry-workspace-moving"), "").unwrap();
+        std::os::unix::fs::symlink(
+            &fake_secret_dir,
+            ws_symlink_attack.join(".foundry-workspace-staging"),
+        )
+        .unwrap();
+        let (sym_out, _) = run_init_from_manifest(&ws_symlink_attack, Some("main"), false, &[]);
+        assert!(
+            !sym_out.status.success(),
+            "planted .foundry-workspace-staging symlink must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&sym_out.stderr).contains("refusing symlink"),
+            "expected symlink refusal error: {}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        assert!(
+            !ws_symlink_attack.join("workspace-git-token").exists(),
+            "secret file MUST NOT be copied into workspace via staging symlink"
+        );
 
         // 3. Reference repo (`--reference-if-able`) with read-only reference directory
         let mut ref_perms = fs::metadata(&ref_mirror).unwrap().permissions();
