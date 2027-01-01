@@ -289,9 +289,18 @@ pub fn plan_shim_invocation_with_cwd(
     }
 
     // Validate provider gateway base URLs fail-closed (e.g. `grok` must never send
-    // tokens to `api.x.ai`, `kimi` requires a valid `KIMI_BASE_URL`).
+    // tokens to `api.x.ai` or `cli-chat-proxy.grok.com`, `kimi` requires a valid `KIMI_BASE_URL`).
     validate_provider_gateway_envs(&provider, &plain_env, &secret_env)
         .map_err(ShimError::ScrubRejected)?;
+
+    // Ensure `grok` never falls back to `cli-chat-proxy.grok.com` when only
+    // `GROK_XAI_API_BASE_URL` is configured.
+    if provider == "grok"
+        && !plain_env.contains_key("GROK_CLI_CHAT_PROXY_BASE_URL")
+        && let Some(api_base) = plain_env.get("GROK_XAI_API_BASE_URL").cloned()
+    {
+        plain_env.insert("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), api_base);
+    }
 
     let mut secret_file_mounts = Vec::new();
     let mut blocked_hostnames = Vec::new();
@@ -826,7 +835,7 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(
             "OPENCODE_CONFIG_CONTENT".to_string(),
-            r#"{"provider":{"gw":{"options":{"apiKey":"opencode-gw-secret-99"}}}}"#.to_string(),
+            r#"{"provider":{"gw":{"options":{"baseURL":"https://gateway.example.com/opencode/v1","apiKey":"opencode-gw-secret-99"}}}}"#.to_string(),
         );
         env.insert("T3CODE_THREAD_ID".to_string(), "thread-oc-1".to_string());
         env.insert("T3CODE_RUN_ID".to_string(), "run-oc-1".to_string());
@@ -928,13 +937,29 @@ mod tests {
             &test_cfg(),
         )
         .expect_err("grok token without gateway base URL must fail closed");
-        assert!(err.to_string().contains("XAI_BASE_URL"));
+        assert!(err.to_string().contains("GROK_XAI_API_BASE_URL"));
 
-        // Direct api.x.ai base URL must fail closed.
+        // XAI_BASE_URL alone (without GROK_XAI_API_BASE_URL) must fail closed.
+        let mut xai_only = BTreeMap::new();
+        xai_only.insert("XAI_API_KEY".to_string(), "gw-tok-123".to_string());
+        xai_only.insert(
+            "XAI_BASE_URL".to_string(),
+            "https://gateway.example.com/xai/v1".to_string(),
+        );
+        let err = plan_shim_invocation(
+            "/usr/local/bin/t3-providers/grok",
+            &["acp".to_string()],
+            &xai_only,
+            &test_cfg(),
+        )
+        .expect_err("grok with XAI_BASE_URL alone must fail closed");
+        assert!(err.to_string().contains("GROK_XAI_API_BASE_URL"));
+
+        // Direct api.x.ai and cli-chat-proxy.grok.com base URLs must fail closed.
         let mut leak_env = BTreeMap::new();
         leak_env.insert("XAI_API_KEY".to_string(), "gw-tok-123".to_string());
         leak_env.insert(
-            "XAI_BASE_URL".to_string(),
+            "GROK_XAI_API_BASE_URL".to_string(),
             "https://api.x.ai/v1".to_string(),
         );
         let err = plan_shim_invocation(
@@ -945,6 +970,36 @@ mod tests {
         )
         .expect_err("grok pointing to api.x.ai must fail closed");
         assert!(err.to_string().contains("api.x.ai"));
+
+        // When GROK_CLI_CHAT_PROXY_BASE_URL is omitted, shim defaults it to GROK_XAI_API_BASE_URL
+        // so `grok` never falls back to cli-chat-proxy.grok.com.
+        let mut default_proxy_env = BTreeMap::new();
+        default_proxy_env.insert("XAI_API_KEY".to_string(), "gw-grok-secret-1".to_string());
+        default_proxy_env.insert(
+            "GROK_XAI_API_BASE_URL".to_string(),
+            "https://gateway.example.com/grok/v1".to_string(),
+        );
+        let mock_default = Arc::new(MockK8sTransport::with_exit_code(0));
+        run_shim_with_transport(
+            "/usr/local/bin/t3-providers/grok",
+            &["acp".to_string()],
+            &default_proxy_env,
+            test_cfg(),
+            mock_default.clone(),
+        )
+        .await
+        .expect("grok shim run with defaulted proxy");
+        let default_pods = mock_default.deleted_pods();
+        let default_pod = mock_default
+            .created_pod(&default_pods[0])
+            .expect("pod created");
+        let default_env_list = default_pod["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(default_env_list.iter().any(|e| {
+            e["name"] == "GROK_CLI_CHAT_PROXY_BASE_URL"
+                && e["value"] == "https://gateway.example.com/grok/v1"
+        }));
 
         // Valid gateway base URLs are forwarded into Pod container env.
         let mut ok_env = BTreeMap::new();
@@ -1005,8 +1060,17 @@ mod tests {
         let mut ok_env = BTreeMap::new();
         ok_env.insert("KIMI_API_KEY".to_string(), "gw-kimi-secret-1".to_string());
         ok_env.insert(
+            "KIMI_MODEL_API_KEY".to_string(),
+            "gw-kimi-model-secret-1".to_string(),
+        );
+        ok_env.insert("KIMI_MODEL_NAME".to_string(), "kimi-k2".to_string());
+        ok_env.insert(
             "KIMI_BASE_URL".to_string(),
             "https://gateway.example.com/kimi/v1".to_string(),
+        );
+        ok_env.insert(
+            "KIMI_MODEL_BASE_URL".to_string(),
+            "https://gateway.example.com/kimi/model/v1".to_string(),
         );
         let mock = Arc::new(MockK8sTransport::with_exit_code(0));
         let exit = run_shim_with_transport(
@@ -1022,9 +1086,23 @@ mod tests {
 
         let pods = mock.deleted_pods();
         let pod = mock.created_pod(&pods[0]).expect("pod created");
+        let pod_text = serde_json::to_string(&pod).unwrap();
+        assert!(!pod_text.contains("gw-kimi-model-secret-1"));
         let env_list = pod["spec"]["containers"][0]["env"].as_array().unwrap();
         assert!(env_list.iter().any(|e| {
             e["name"] == "KIMI_BASE_URL" && e["value"] == "https://gateway.example.com/kimi/v1"
+        }));
+        assert!(env_list.iter().any(|e| {
+            e["name"] == "KIMI_MODEL_BASE_URL"
+                && e["value"] == "https://gateway.example.com/kimi/model/v1"
+        }));
+        assert!(
+            env_list
+                .iter()
+                .any(|e| { e["name"] == "KIMI_MODEL_NAME" && e["value"] == "kimi-k2" })
+        );
+        assert!(env_list.iter().any(|e| {
+            e["name"] == "KIMI_MODEL_API_KEY" && e["valueFrom"]["secretKeyRef"].is_object()
         }));
     }
 
@@ -1067,7 +1145,7 @@ mod tests {
         assert_eq!(pod["spec"]["activeDeadlineSeconds"], serde_json::json!(600));
         assert_eq!(
             pod["spec"]["containers"][0]["args"][1],
-            serde_json::json!("IFS= read -r _ || exit 0; exec \"$$@\"")
+            serde_json::json!("IFS= read -r _ || exit 75; exec \"$$@\"")
         );
     }
 }

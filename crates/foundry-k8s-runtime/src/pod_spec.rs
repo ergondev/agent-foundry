@@ -735,7 +735,7 @@ pub fn build_session_manifests(
             let mut wrapped_args: Vec<String> =
                 Vec::with_capacity(invocation.command.len() + invocation.args.len() + 3);
             wrapped_args.push("-c".to_string());
-            wrapped_args.push("IFS= read -r _ || exit 0; exec \"$$@\"".to_string());
+            wrapped_args.push("IFS= read -r _ || exit 75; exec \"$$@\"".to_string());
             wrapped_args.push("--".to_string());
             for c in &invocation.command {
                 wrapped_args.push(escape_k8s_var_expansion(c));

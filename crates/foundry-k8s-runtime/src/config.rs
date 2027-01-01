@@ -599,11 +599,20 @@ fn parse_owner_reference_from_env() -> Result<Option<PodOwnerReference>, Session
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let uid = read_non_empty("FOUNDRY_OWNER_UID");
-    let name = read_non_empty("FOUNDRY_OWNER_NAME");
-    let kind = read_non_empty("FOUNDRY_OWNER_KIND");
-    let api_version = read_non_empty("FOUNDRY_OWNER_API_VERSION");
+    parse_owner_reference_values(
+        read_non_empty("FOUNDRY_OWNER_UID"),
+        read_non_empty("FOUNDRY_OWNER_NAME"),
+        read_non_empty("FOUNDRY_OWNER_KIND"),
+        read_non_empty("FOUNDRY_OWNER_API_VERSION"),
+    )
+}
 
+fn parse_owner_reference_values(
+    uid: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    api_version: Option<String>,
+) -> Result<Option<PodOwnerReference>, SessionError> {
     if uid.is_none() && name.is_none() && kind.is_none() && api_version.is_none() {
         return Ok(None);
     }
@@ -617,9 +626,19 @@ fn parse_owner_reference_from_env() -> Result<Option<PodOwnerReference>, Session
             "FOUNDRY_OWNER_NAME is required when owner reference env vars are set",
         ));
     };
+    let kind = kind.unwrap_or_else(|| "Pod".to_string());
+    let api_version = match api_version {
+        Some(v) => v,
+        None if kind == "Pod" => "v1".to_string(),
+        None => {
+            return Err(invalid_cfg(
+                "FOUNDRY_OWNER_API_VERSION is required when FOUNDRY_OWNER_KIND is not Pod",
+            ));
+        }
+    };
     Ok(Some(PodOwnerReference {
-        api_version: api_version.unwrap_or_else(|| "v1".to_string()),
-        kind: kind.unwrap_or_else(|| "Pod".to_string()),
+        api_version,
+        kind,
         name,
         uid,
     }))
@@ -833,5 +852,39 @@ mod tests {
             };
             assert!(bad.validate().is_err());
         }
+
+        // Default Pod kind allows omitted FOUNDRY_OWNER_API_VERSION (defaults to v1).
+        let pod_owner = parse_owner_reference_values(
+            Some("uid-123".to_string()),
+            Some("parent-pod".to_string()),
+            None,
+            None,
+        )
+        .expect("default pod owner valid")
+        .expect("some");
+        assert_eq!(pod_owner.kind, "Pod");
+        assert_eq!(pod_owner.api_version, "v1");
+
+        // Non-Pod kind requires explicit FOUNDRY_OWNER_API_VERSION.
+        assert!(
+            parse_owner_reference_values(
+                Some("uid-123".to_string()),
+                Some("parent-deploy".to_string()),
+                Some("Deployment".to_string()),
+                None,
+            )
+            .is_err(),
+            "Deployment owner without FOUNDRY_OWNER_API_VERSION must be rejected"
+        );
+        let deploy_owner = parse_owner_reference_values(
+            Some("uid-123".to_string()),
+            Some("parent-deploy".to_string()),
+            Some("Deployment".to_string()),
+            Some("apps/v1".to_string()),
+        )
+        .expect("explicit api_version valid")
+        .expect("some");
+        assert_eq!(deploy_owner.kind, "Deployment");
+        assert_eq!(deploy_owner.api_version, "apps/v1");
     }
 }

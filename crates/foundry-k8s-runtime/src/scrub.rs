@@ -126,6 +126,8 @@ const DEFAULT_PLAIN_ALLOWLIST: &[&str] = &[
     "GROK_XAI_API_BASE_URL",
     "GROK_CLI_CHAT_PROXY_BASE_URL",
     "KIMI_BASE_URL",
+    "KIMI_MODEL_NAME",
+    "KIMI_MODEL_BASE_URL",
     "AGY_ACP_FORCE_FILE_STORAGE",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
 ];
@@ -159,7 +161,7 @@ fn provider_secret_allowlist(provider: &str) -> &'static [&'static str] {
             "XAI_API_KEY",
         ],
         "cursor" | "cursor-agent" => &["CURSOR_API_KEY"],
-        "kimi" => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        "kimi" => &["KIMI_API_KEY", "KIMI_MODEL_API_KEY", "MOONSHOT_API_KEY"],
         "grok" => &["XAI_API_KEY", "GROK_API_KEY"],
         "zcode" => &["ZHIPU_API_KEY", "GLM_API_KEY", "ZCODE_API_KEY"],
         _ => &[],
@@ -378,8 +380,45 @@ pub fn resolve_opencode_config_projection(
     };
 
     let normalized = validate_inline_json_object("OPENCODE_CONFIG_CONTENT", text)?;
+    let parsed: Value = serde_json::from_str(&normalized)
+        .map_err(|e| format!("invalid JSON in OPENCODE_CONFIG_CONTENT: {e}"))?;
+    let providers = parsed
+        .get("provider")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            "OPENCODE_CONFIG_CONTENT must define at least one provider with a valid non-upstream baseURL"
+                .to_string()
+        })?;
+    let mut valid_provider_base_count = 0usize;
+    for (provider_id, entry) in providers {
+        if let Some(base_url) = entry
+            .get("options")
+            .and_then(|opts| opts.get("baseURL"))
+            .and_then(Value::as_str)
+        {
+            let label = format!("OPENCODE_CONFIG_CONTENT provider.{provider_id}.options.baseURL");
+            validate_provider_base_url(&label, base_url, OPENCODE_FORBIDDEN_DOMAINS)?;
+            valid_provider_base_count += 1;
+        }
+    }
+    if valid_provider_base_count == 0 {
+        return Err(
+            "OPENCODE_CONFIG_CONTENT must define at least one provider with options.baseURL pointing to a non-upstream gateway"
+                .to_string(),
+        );
+    }
     Ok(Some(normalized))
 }
+
+/// Forbidden upstream vendor domains for `grok` base URLs.
+const GROK_FORBIDDEN_DOMAINS: &[&str] = &["x.ai", "grok.com"];
+
+/// Forbidden upstream vendor domains for `kimi` base URLs.
+const KIMI_FORBIDDEN_DOMAINS: &[&str] = &["moonshot.cn", "moonshot.ai", "kimi.com", "kimi.ai"];
+
+/// Forbidden upstream vendor domains for `opencode` provider `baseURL`s.
+const OPENCODE_FORBIDDEN_DOMAINS: &[&str] = &["opencode.ai"];
 
 /// Environment variables that configure `grok`'s API / proxy base URLs.
 pub const GROK_BASE_URL_ENV_VARS: &[&str] = &[
@@ -400,6 +439,7 @@ const GROK_CREDENTIAL_ENV_VARS: &[&str] = &[
 /// Credential environment variables indicating a `kimi` session will send an auth token.
 const KIMI_CREDENTIAL_ENV_VARS: &[&str] = &[
     "KIMI_API_KEY",
+    "KIMI_MODEL_API_KEY",
     "MOONSHOT_API_KEY",
     "AIS_GATEWAY_TOKEN",
     "AGENT_GATEWAY_TOKEN",
@@ -463,19 +503,21 @@ pub fn validate_provider_gateway_envs(
     let provider_lower = provider.to_ascii_lowercase();
     match provider_lower.as_str() {
         "grok" => {
-            let mut any_valid_base = false;
             for &var in GROK_BASE_URL_ENV_VARS {
                 if let Some(val) = plain_env.get(var).or_else(|| secret_env.get(var)) {
-                    validate_provider_base_url(var, val, &["x.ai"])?;
-                    any_valid_base = true;
+                    validate_provider_base_url(var, val, GROK_FORBIDDEN_DOMAINS)?;
                 }
             }
+            let has_valid_grok_api_base = plain_env
+                .get("GROK_XAI_API_BASE_URL")
+                .or_else(|| secret_env.get("GROK_XAI_API_BASE_URL"))
+                .is_some();
             let has_token = GROK_CREDENTIAL_ENV_VARS
                 .iter()
                 .any(|k| secret_env.get(*k).is_some_and(|v| !v.trim().is_empty()));
-            if has_token && !any_valid_base {
+            if has_token && !has_valid_grok_api_base {
                 return Err(
-                    "grok credentials require at least one valid gateway base URL (XAI_BASE_URL, GROK_XAI_API_BASE_URL, or GROK_CLI_CHAT_PROXY_BASE_URL)"
+                    "grok credentials require a valid GROK_XAI_API_BASE_URL (XAI_BASE_URL and GROK_CLI_CHAT_PROXY_BASE_URL alone are not sufficient)"
                         .to_string(),
                 );
             }
@@ -485,11 +527,17 @@ pub fn validate_provider_gateway_envs(
                 .get("KIMI_BASE_URL")
                 .or_else(|| secret_env.get("KIMI_BASE_URL"))
             {
-                validate_provider_base_url("KIMI_BASE_URL", val, &[])?;
+                validate_provider_base_url("KIMI_BASE_URL", val, KIMI_FORBIDDEN_DOMAINS)?;
                 true
             } else {
                 false
             };
+            if let Some(val) = plain_env
+                .get("KIMI_MODEL_BASE_URL")
+                .or_else(|| secret_env.get("KIMI_MODEL_BASE_URL"))
+            {
+                validate_provider_base_url("KIMI_MODEL_BASE_URL", val, KIMI_FORBIDDEN_DOMAINS)?;
+            }
             let has_token = KIMI_CREDENTIAL_ENV_VARS
                 .iter()
                 .any(|k| secret_env.get(*k).is_some_and(|v| !v.trim().is_empty()));
@@ -996,6 +1044,10 @@ mod tests {
         let mut caller = BTreeMap::new();
         caller.insert("KIMI_API_KEY".to_string(), "kimi-secret".to_string());
         caller.insert(
+            "KIMI_MODEL_API_KEY".to_string(),
+            "kimi-model-secret".to_string(),
+        );
+        caller.insert(
             "MOONSHOT_API_KEY".to_string(),
             "moonshot-secret".to_string(),
         );
@@ -1013,6 +1065,7 @@ mod tests {
 
         let (_, kimi_sec) = classify_provider_env("kimi", &caller, &[]);
         assert!(kimi_sec.contains_key("KIMI_API_KEY"));
+        assert!(kimi_sec.contains_key("KIMI_MODEL_API_KEY"));
         assert!(kimi_sec.contains_key("MOONSHOT_API_KEY"));
         assert!(kimi_sec.contains_key("AGENT_GATEWAY_TOKEN"));
         assert!(!kimi_sec.contains_key("OPENAI_API_KEY"));
@@ -1045,7 +1098,7 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(
             "OPENCODE_CONFIG_CONTENT".to_string(),
-            r#"{"provider":{"gw":{"options":{"apiKey":"secret-opencode-tok"}}}}"#.to_string(),
+            r#"{"provider":{"gw":{"options":{"baseURL":"https://gateway.example.com/v1","apiKey":"secret-opencode-tok"}}}}"#.to_string(),
         );
         let projected = resolve_opencode_config_projection("opencode", &env)
             .expect("valid")
@@ -1072,15 +1125,28 @@ mod tests {
         // Non-blank FOUNDRY_OPENCODE_CONFIG_JSON takes precedence
         env.insert(
             "FOUNDRY_OPENCODE_CONFIG_JSON".to_string(),
-            r#"{"model":"override"}"#.to_string(),
+            r#"{"model":"override","provider":{"gw":{"options":{"baseURL":"https://gateway.example.com/oc"}}}}"#.to_string(),
         );
         let override_json = resolve_opencode_config_projection("opencode", &env)
             .expect("valid")
             .expect("should project");
-        assert_eq!(override_json, r#"{"model":"override"}"#);
+        assert!(override_json.contains(r#""model":"override""#));
+        assert!(override_json.contains("https://gateway.example.com/oc"));
 
-        // Malformed JSON and non-objects fail closed
-        for bad in ["{not-json", "[1,2,3]", "\"string\"", "/etc/opencode.json"] {
+        // Malformed JSON, non-objects, empty configs, missing baseURL, and upstream opencode.ai fail closed
+        for bad in [
+            "{not-json",
+            "[1,2,3]",
+            "\"string\"",
+            "/etc/opencode.json",
+            "{}",
+            r#"{"provider":{}}"#,
+            r#"{"model":"override"}"#,
+            r#"{"provider":{"gw":{"options":{}}}}"#,
+            r#"{"provider":{"gw":{"options":{"baseURL":"https://opencode.ai/v1"}}}}"#,
+            r#"{"provider":{"gw":{"options":{"baseURL":"https://api.opencode.ai/v1"}}}}"#,
+            r#"{"provider":{"gw":{"options":{"baseURL":"https://gateway.example.com/v1"}},"bad":{"options":{"baseURL":"https://opencode.ai/v1"}}}}"#,
+        ] {
             let mut bad_env = BTreeMap::new();
             bad_env.insert("OPENCODE_CONFIG_CONTENT".to_string(), bad.to_string());
             assert!(
@@ -1113,18 +1179,36 @@ mod tests {
         }
         assert!(validate_provider_gateway_envs("grok", &grok_plain, &grok_secret).is_ok());
 
-        // Grok: token without any base URL fails closed.
+        // Grok: token without GROK_XAI_API_BASE_URL fails closed (including XAI_BASE_URL-only
+        // and GROK_CLI_CHAT_PROXY_BASE_URL-only).
         let mut grok_no_base = BTreeMap::new();
         grok_no_base.insert("AIS_GATEWAY_TOKEN".to_string(), "gw-tok".to_string());
         let (p, s) = classify_provider_env("grok", &grok_no_base, &[]);
         assert!(validate_provider_gateway_envs("grok", &p, &s).is_err());
 
-        // Grok: reject direct x.ai hosts, non-http(s) schemes, and embedded credentials.
+        for insufficient_var in ["XAI_BASE_URL", "GROK_CLI_CHAT_PROXY_BASE_URL"] {
+            let mut env = BTreeMap::new();
+            env.insert("XAI_API_KEY".to_string(), "gw-grok-tok".to_string());
+            env.insert(
+                insufficient_var.to_string(),
+                "https://gateway.example.com/v1".to_string(),
+            );
+            let (p, s) = classify_provider_env("grok", &env, &[]);
+            assert!(
+                validate_provider_gateway_envs("grok", &p, &s).is_err(),
+                "expected grok rejection when only {insufficient_var} is set"
+            );
+        }
+
+        // Grok: reject direct x.ai and grok.com hosts, non-http(s) schemes, and embedded credentials.
         for bad_url in [
             "https://api.x.ai/v1",
             "https://API.X.AI./v1",
             "https://x.ai/v1",
             "https://sub.x.ai/v1",
+            "https://grok.com/v1",
+            "https://cli-chat-proxy.grok.com/v1",
+            "https://CLI-CHAT-PROXY.GROK.COM./v1",
             "ftp://ais-gateway.internal/v1",
             "https://user:pass@ais-gateway.internal/v1",
             "https://gateway.example.com/v1?api_key=leak",
@@ -1134,7 +1218,7 @@ mod tests {
                 let mut env = BTreeMap::new();
                 env.insert("XAI_API_KEY".to_string(), "gw-grok-tok".to_string());
                 env.insert(
-                    "XAI_BASE_URL".to_string(),
+                    "GROK_XAI_API_BASE_URL".to_string(),
                     "https://gateway.example.com/v1".to_string(),
                 );
                 env.insert(var.to_string(), bad_url.to_string());
@@ -1146,40 +1230,80 @@ mod tests {
             }
         }
 
-        // Kimi: KIMI_BASE_URL is allowlisted and validated.
+        // Kimi: KIMI_BASE_URL, KIMI_MODEL_NAME, KIMI_MODEL_BASE_URL, and KIMI_MODEL_API_KEY are handled.
         let mut kimi_caller = BTreeMap::new();
         kimi_caller.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
         kimi_caller.insert(
+            "KIMI_MODEL_API_KEY".to_string(),
+            "gw-kimi-model-tok".to_string(),
+        );
+        kimi_caller.insert("KIMI_MODEL_NAME".to_string(), "kimi-k2".to_string());
+        kimi_caller.insert(
             "KIMI_BASE_URL".to_string(),
             "https://gateway.example.com/kimi/v1".to_string(),
+        );
+        kimi_caller.insert(
+            "KIMI_MODEL_BASE_URL".to_string(),
+            "https://gateway.example.com/kimi/model/v1".to_string(),
         );
         let (kimi_plain, kimi_secret) = classify_provider_env("kimi", &kimi_caller, &[]);
         assert_eq!(
             kimi_plain.get("KIMI_BASE_URL").map(String::as_str),
             Some("https://gateway.example.com/kimi/v1")
         );
+        assert_eq!(
+            kimi_plain.get("KIMI_MODEL_BASE_URL").map(String::as_str),
+            Some("https://gateway.example.com/kimi/model/v1")
+        );
+        assert_eq!(
+            kimi_plain.get("KIMI_MODEL_NAME").map(String::as_str),
+            Some("kimi-k2")
+        );
+        assert_eq!(
+            kimi_secret.get("KIMI_MODEL_API_KEY").map(String::as_str),
+            Some("gw-kimi-model-tok")
+        );
         assert!(validate_provider_gateway_envs("kimi", &kimi_plain, &kimi_secret).is_ok());
 
-        // Kimi: token without KIMI_BASE_URL fails closed.
-        let mut kimi_no_base = BTreeMap::new();
-        kimi_no_base.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
-        let (p, s) = classify_provider_env("kimi", &kimi_no_base, &[]);
-        assert!(validate_provider_gateway_envs("kimi", &p, &s).is_err());
+        // Kimi: token (including KIMI_MODEL_API_KEY alone) without KIMI_BASE_URL fails closed.
+        for cred_key in ["KIMI_API_KEY", "KIMI_MODEL_API_KEY"] {
+            let mut kimi_no_base = BTreeMap::new();
+            kimi_no_base.insert(cred_key.to_string(), "gw-kimi-tok".to_string());
+            let (p, s) = classify_provider_env("kimi", &kimi_no_base, &[]);
+            assert!(
+                validate_provider_gateway_envs("kimi", &p, &s).is_err(),
+                "expected kimi rejection for {cred_key} without KIMI_BASE_URL"
+            );
+        }
 
-        // Kimi: invalid KIMI_BASE_URL fails closed.
+        // Kimi: upstream moonshot/kimi hosts and invalid URLs fail closed for both base URL vars.
         for bad_url in [
+            "https://moonshot.cn/v1",
+            "https://api.moonshot.cn/v1",
+            "https://moonshot.ai/v1",
+            "https://api.moonshot.ai/v1",
+            "https://kimi.com/v1",
+            "https://api.kimi.com/v1",
+            "https://kimi.ai/v1",
+            "https://api.kimi.ai/v1",
             "ftp://ais-gateway.internal/kimi",
             "https://user:pass@ais-gateway.internal/kimi",
             "not-a-url",
         ] {
-            let mut env = BTreeMap::new();
-            env.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
-            env.insert("KIMI_BASE_URL".to_string(), bad_url.to_string());
-            let (p, s) = classify_provider_env("kimi", &env, &[]);
-            assert!(
-                validate_provider_gateway_envs("kimi", &p, &s).is_err(),
-                "expected kimi rejection for KIMI_BASE_URL={bad_url}"
-            );
+            for var in ["KIMI_BASE_URL", "KIMI_MODEL_BASE_URL"] {
+                let mut env = BTreeMap::new();
+                env.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
+                env.insert(
+                    "KIMI_BASE_URL".to_string(),
+                    "https://gateway.example.com/kimi/v1".to_string(),
+                );
+                env.insert(var.to_string(), bad_url.to_string());
+                let (p, s) = classify_provider_env("kimi", &env, &[]);
+                assert!(
+                    validate_provider_gateway_envs("kimi", &p, &s).is_err(),
+                    "expected kimi rejection for {var}={bad_url}"
+                );
+            }
         }
     }
 }
