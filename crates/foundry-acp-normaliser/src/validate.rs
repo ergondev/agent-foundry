@@ -273,6 +273,20 @@ fn scan_authorization_value_end(bytes: &[u8], start: usize, cred_start: usize) -
                 end += 1;
                 continue;
             }
+            // Mid-token apostrophe inside an unquoted parameter or token
+            // (e.g. `username=O'Brien`, `Custom ab'SECRET`, `Cookie: name=O'Brien; sid=...`)
+            // does not close an enclosing quote.
+            if b == b'\''
+                && end > start
+                && !matches!(bytes[end - 1], b' ' | b'\t' | b'=' | b':' | b',')
+                && matches!(
+                    bytes.get(end + 1),
+                    Some(b'\'') | Some(b'0'..=b'9') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+                )
+            {
+                end += 1;
+                continue;
+            }
             let mut prev = end;
             while prev > start && matches!(bytes[prev - 1], b' ' | b'\t') {
                 prev -= 1;

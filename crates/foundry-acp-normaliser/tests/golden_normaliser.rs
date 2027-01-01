@@ -2241,6 +2241,11 @@ fn r8_blocking_1_to_3_ext_value_percent_backslash_linear_time_and_doubly_escaped
         // NB-1: RFC 6265 quoted cookie value
         r#"Cookie: sid="S3CRETX""#,
         r#"Set-Cookie: session="S3CRETX"; HttpOnly"#,
+        // R9-1: mid-token apostrophe in unquoted auth/cookie params must not end redaction early
+        r#"Authorization: Digest username=O'Brien, realm="r", response="S3CRETX""#,
+        r#"Authorization: Custom ab'S3CRETX"#,
+        r#"x-api-key: Digest username=O'Brien, response="S3CRETX""#,
+        r#"Cookie: name=O'Brien; sid=S3CRETX"#,
     ];
 
     for input in cases {
