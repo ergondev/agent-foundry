@@ -8,7 +8,7 @@ Agent Foundry repository under `ergondev`.
 
 ## Specifications (`specs/`)
 
-- [`specs/message-delivery-v1.md`](specs/message-delivery-v1.md): Canonical User-Message Delivery States and Race-Free Transcript Ordering (`agent-foundry.message-delivery.v1`), aligned 1:1 with `ergondev/agent-surfaces`.
+- [`specs/message-delivery-v1.md`](specs/message-delivery-v1.md): Canonical User-Message Delivery States and Race-Free Transcript Ordering (`agent-foundry.message-delivery.v1`, contract `1.1.0` with `consumedByModelStep` and `steering -> queued` requeue).
 - [`specs/stop-hook-v1.md`](specs/stop-hook-v1.md): Standardised Turn-End Stop Hooks (`agent-foundry.stop-hook.v1`) for runtime-agnostic mechanical turn-end gates.
 - [`specs/agent-dots-v1.md`](specs/agent-dots-v1.md): Multi-Harness Agent Configuration Manifest Contract (`agent-foundry.agent-dots.v1`), registered from canonical `ergondev/agent-dots`.
 - [`specs/session-launch-v1.md`](specs/session-launch-v1.md): Host-agnostic Session Launch & Runtime Contract (`agent-foundry.session-launch.v1`).
