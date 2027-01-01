@@ -286,6 +286,25 @@
         },
         {
           "if": {
+            "properties": {
+              "fromState": { "const": "steering" },
+              "toState": { "const": "committed" }
+            },
+            "required": ["fromState", "toState"]
+          },
+          "then": {
+            "properties": {
+              "envelope": {
+                "properties": {
+                  "consumedByModelStep": { "$ref": "#/$defs/NonEmptyString" }
+                },
+                "required": ["consumedByModelStep"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
             "properties": { "fromState": { "const": "failed" } },
             "required": ["fromState"]
           },

@@ -1,8 +1,8 @@
 # User-Message Delivery States and Race-Free Transcript Ordering (v1)
 
 - **Schema version:** `agent-foundry.message-delivery.v1`
+- **Contract version:** `1.1.0` (adds `consumedByModelStep` watermark and `steering -> queued` requeue; downstream consumers `ergondev/agent-surfaces` and `ergon-core-types` must update to match `1.1.0`)
 - **Status:** Canonical v1 specification
-- **Alignment:** Aligned 1:1 with `ergondev/agent-surfaces`
 - **Schema file:** `schemas/message-delivery-v1.schema.json`
 
 ## 1. Purpose and Scope
@@ -19,13 +19,13 @@ Clients and servers that implement this contract prevent:
 
 A user message MUST occupy exactly one of the five canonical states below.
 
-| State | Meaning | `messageId` | `boundRunId` | `sequenceOrdinal` | `queuePosition` | `failureReason` | Rendering Surface |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `sending` | Client-local optimistic submit before server acknowledgement. | `null` | `null` | `null` | `null` | `null` | Pending/queue tray. Never mid-transcript. |
-| `queued` | Server persisted the message while the active run is busy or past its steering window. | non-empty string | `null` | `null` | integer `>= 1` | `null` | Dedicated non-jumping queue lane below the active run. |
-| `steering` | Server confirmed mid-run injection into an active run at a safe tool or turn boundary. | non-empty string | non-empty string | `uint64` (`>= 0`) | `null` | `null` | Inline at `sequenceOrdinal` inside the active run. |
-| `committed` | Message is permanently bound to a run and monotonic `sequenceOrdinal` in the canonical transcript. | non-empty string | non-empty string | `uint64` (`>= 0`) | `null` | `null` | Immutable canonical transcript position. |
-| `failed` | Server rejected the message or transport failed. | non-empty string or `null` | `null` | `null` | `null` | non-empty string | Retryable and editable error item in the pending tray. |
+| State | Meaning | `messageId` | `boundRunId` | `sequenceOrdinal` | `queuePosition` | `failureReason` | `consumedByModelStep` | Rendering Surface |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `sending` | Client-local optimistic submit before server acknowledgement. | `null` | `null` | `null` | `null` | `null` | `null` / omitted | Pending/queue tray. Never mid-transcript. |
+| `queued` | Server persisted the message while the active run is busy or past its steering window. | non-empty string | `null` | `null` | integer `>= 1` | `null` | `null` / omitted | Dedicated non-jumping queue lane below the active run. |
+| `steering` | Server confirmed mid-run injection into an active run at a safe tool or turn boundary. | non-empty string | non-empty string | `uint64` (`>= 0`) | `null` | `null` | optional non-empty string or `null` | Inline at `sequenceOrdinal` inside the active run. |
+| `committed` | Message is permanently bound to a run and monotonic `sequenceOrdinal` in the canonical transcript. | non-empty string | non-empty string | `uint64` (`>= 0`) | `null` | `null` | optional non-empty string or `null` (required on `steering -> committed`) | Immutable canonical transcript position. |
+| `failed` | Server rejected the message or transport failed. | non-empty string or `null` | `null` | `null` | `null` | non-empty string | `null` / omitted | Retryable and editable error item in the pending tray. |
 
 ### 2.1 Field Rules
 
@@ -93,7 +93,7 @@ Canonical state snapshot for a single user message.
 }
 ```
 
-All nine properties are required. Additional properties are forbidden.
+All nine core properties are required. `consumedByModelStep` is optional on envelopes (and required to be a non-empty string on `steering -> committed` transition events). Additional properties are forbidden.
 
 ### 4.2 `DeliveryTransitionEventV1`
 
@@ -117,7 +117,8 @@ Emitted when a message moves between delivery states.
     "sequenceOrdinal": 42,
     "queuePosition": null,
     "failureReason": null,
-    "updatedAt": "2026-12-26T00:00:01Z"
+    "updatedAt": "2026-12-26T00:00:01Z",
+    "consumedByModelStep": "step_1"
   }
 }
 ```
@@ -126,6 +127,7 @@ Invariants for `DeliveryTransitionEventV1`:
 
 - `fromState` -> `toState` MUST match Section 3 (enforced by JSON Schema).
 - `envelope.deliveryState` MUST equal `toState` (enforced by JSON Schema).
+- `steering` -> `committed` MUST include a non-empty `envelope.consumedByModelStep` string (enforced by JSON Schema, Python, and Rust validators).
 - `envelope.clientMessageId` MUST equal `clientMessageId`. Because JSON Schema cannot compare sibling fields, consumers MUST verify this equality in application code before applying the event.
 - `envelope.messageId` MUST equal `messageId`. Because JSON Schema cannot compare sibling fields, consumers MUST verify this equality in application code before applying the event.
 
@@ -159,8 +161,10 @@ Once a message binds to `(boundRunId, sequenceOrdinal)` upon entering `steering`
 
 Every accepted user message or steer MUST have an explicit model-step consumption watermark (`consumedByModelStep`) distinct from server acknowledgement, attachment, or transcript persistence.
 
-- When a run completes (`complete_run`), only `steering` messages with a non-null `consumedByModelStep` transition to `committed`.
+- When a run ends via `complete_run`, `fail_run`, or `cancel_run`, only `steering` messages with a non-null `consumedByModelStep` transition to `committed`.
+- The consumption watermark (`consumedByModelStep`) is immutable once set: repeating the same `step_id` is idempotent, and attempting to overwrite it with a different `step_id` MUST fail.
 - Any `steering` message whose `consumedByModelStep` is `null` when the run finishes MUST be automatically requeued (`steering` -> `queued`, clearing `boundRunId` and `sequenceOrdinal`) at the front of the FIFO queue lane so a follow-up turn is started. This covers all three race windows:
   1. **Text-only model step:** steer arrives with no subsequent tool boundary in the active run.
   2. **Final output emission:** steer arrives after final text is emitted and before post-turn hooks complete.
   3. **Post-turn Stop hook evaluation / retry / teardown:** steer arrives during Stop-hook execution. If a Stop hook blocks and retries a new model step that *does* consume the steer (advancing `consumedByModelStep`), the message transitions to `committed` and MUST NOT be duplicated as a follow-up turn.
+- Follow-up run startup SHOULD use `begin_run_with_next_follow_up` so the new run starts and promotes the front queued message under a single lock acquisition, preventing newly arriving steers from overtaking requeued steers.

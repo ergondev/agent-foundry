@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::thread;
 
 use foundry_delivery::{
-    DeliveryState, DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1, SCHEMA_VERSION,
-    ThreadDeliveryCoordinator, validate_envelope, validate_transition_event,
+    CoordinatorError, DeliveryState, DeliveryTransitionEventV1, MessageDeliveryEnvelopeV1,
+    SCHEMA_VERSION, ThreadDeliveryCoordinator, validate_envelope, validate_transition_event,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -516,4 +516,311 @@ fn window_3_stop_hook_retry_consumes_without_duplicate_and_teardown_requeues_unc
         coord.next_follow_up().unwrap().client_message_id,
         "c_w3_late"
     );
+}
+
+#[test]
+fn multiple_unconsumed_steers_requeue_in_original_order_ahead_of_queued() {
+    let coord = ThreadDeliveryCoordinator::new("thr_multi_unconsumed");
+    let ts = "2027-01-01T12:10:00Z";
+
+    coord.begin_run("run_1").expect("begin run_1");
+    for (c, m) in [("s1", "ms1"), ("s2", "ms2"), ("s3", "ms3")] {
+        coord.submit_local(c, ts).expect("submit steer");
+        coord
+            .acknowledge(c, m, Some("run_1"), ts)
+            .expect("ack steer");
+    }
+
+    coord.close_steering_window("run_1").expect("close window");
+    coord.submit_local("q1", ts).expect("submit q1");
+    coord
+        .acknowledge("q1", "mq1", Some("run_1"), ts)
+        .expect("ack q1");
+
+    let events = coord.complete_run("run_1", ts).expect("complete run_1");
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.to_state == DeliveryState::Queued));
+
+    let queue_ids: Vec<_> = coord
+        .queue_snapshot()
+        .into_iter()
+        .map(|e| (e.client_message_id, e.queue_position))
+        .collect();
+    assert_eq!(
+        queue_ids,
+        vec![
+            ("s1".to_string(), Some(1)),
+            ("s2".to_string(), Some(2)),
+            ("s3".to_string(), Some(3)),
+            ("q1".to_string(), Some(4)),
+        ]
+    );
+}
+
+#[test]
+fn mixed_consumed_and_unconsumed_steers_preserve_order() {
+    let coord = ThreadDeliveryCoordinator::new("thr_mixed");
+    let ts = "2027-01-01T12:11:00Z";
+
+    coord.begin_run("run_1").expect("begin run_1");
+    for (c, m) in [("s1", "ms1"), ("s2", "ms2"), ("s3", "ms3"), ("s4", "ms4")] {
+        coord.submit_local(c, ts).expect("submit");
+        coord.acknowledge(c, m, Some("run_1"), ts).expect("ack");
+    }
+    coord
+        .mark_consumed_by_model_step("s1", "run_1", "step_1", ts)
+        .expect("consume s1");
+    coord
+        .mark_consumed_by_model_step("s3", "run_1", "step_2", ts)
+        .expect("consume s3");
+
+    coord.close_steering_window("run_1").expect("close window");
+    coord.submit_local("q1", ts).expect("submit q1");
+    coord
+        .acknowledge("q1", "mq1", Some("run_1"), ts)
+        .expect("ack q1");
+
+    let events = coord.complete_run("run_1", ts).expect("complete run_1");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].client_message_id, "s1");
+    assert_eq!(events[0].to_state, DeliveryState::Committed);
+    assert_eq!(events[1].client_message_id, "s3");
+    assert_eq!(events[1].to_state, DeliveryState::Committed);
+    assert_eq!(events[2].client_message_id, "s2");
+    assert_eq!(events[2].to_state, DeliveryState::Queued);
+    assert_eq!(events[3].client_message_id, "s4");
+    assert_eq!(events[3].to_state, DeliveryState::Queued);
+
+    let queue_ids: Vec<_> = coord
+        .queue_snapshot()
+        .into_iter()
+        .map(|e| (e.client_message_id, e.queue_position))
+        .collect();
+    assert_eq!(
+        queue_ids,
+        vec![
+            ("s2".to_string(), Some(1)),
+            ("s4".to_string(), Some(2)),
+            ("q1".to_string(), Some(3)),
+        ]
+    );
+}
+
+#[test]
+fn mark_consumed_by_model_step_guards_and_idempotency() {
+    let coord = ThreadDeliveryCoordinator::new("thr_guards");
+    let ts = "2027-01-01T12:12:00Z";
+
+    // queued state rejected.
+    coord.submit_local("c_queued", ts).expect("submit");
+    coord
+        .acknowledge("c_queued", "m_queued", None, ts)
+        .expect("queue");
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_queued", "run_1", "step_1", ts),
+        Err(CoordinatorError::ForbiddenTransition { .. })
+    ));
+
+    // failed state rejected.
+    coord.submit_local("c_failed", ts).expect("submit");
+    coord.fail_message("c_failed", "boom", ts).expect("fail");
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_failed", "run_1", "step_1", ts),
+        Err(CoordinatorError::ForbiddenTransition { .. })
+    ));
+
+    // steering guards: wrong run_id, blank step_id, idempotent repeat, immutable overwrite.
+    coord.begin_run("run_1").expect("begin");
+    coord.submit_local("c_steer", ts).expect("submit");
+    coord
+        .acknowledge("c_steer", "m_steer", Some("run_1"), ts)
+        .expect("steer");
+
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_steer", "wrong_run", "step_1", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_steer", "run_1", "   ", ts),
+        Err(CoordinatorError::InvalidArgument(_))
+    ));
+
+    let first = coord
+        .mark_consumed_by_model_step("c_steer", "run_1", "step_1", ts)
+        .expect("first consume");
+    assert_eq!(first.consumed_by_model_step.as_deref(), Some("step_1"));
+
+    // Idempotent repeat with same step_id succeeds.
+    let repeat = coord
+        .mark_consumed_by_model_step("c_steer", "run_1", "step_1", ts)
+        .expect("idempotent consume");
+    assert_eq!(repeat.consumed_by_model_step.as_deref(), Some("step_1"));
+
+    // Different step_id is rejected (watermark immutability).
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_steer", "run_1", "step_2", ts),
+        Err(CoordinatorError::WatermarkAlreadySet { .. })
+    ));
+    assert_eq!(
+        coord
+            .get_envelope("c_steer")
+            .unwrap()
+            .consumed_by_model_step
+            .as_deref(),
+        Some("step_1")
+    );
+
+    // committed state rejected.
+    coord.complete_run("run_1", ts).expect("complete");
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("c_steer", "run_1", "step_1", ts),
+        Err(CoordinatorError::ForbiddenTransition { .. })
+    ));
+}
+
+#[test]
+fn commit_message_enforces_watermark_and_run_binding() {
+    let coord = ThreadDeliveryCoordinator::new("thr_commit_guards");
+    let ts = "2027-01-01T12:13:00Z";
+
+    // Sending and queued cannot be committed without explicit step proof.
+    coord.submit_local("c_send", ts).expect("submit");
+    assert!(matches!(
+        coord.commit_message("c_send", Some("m_send"), "run_1", ts),
+        Err(CoordinatorError::UnconsumedSteerCannotCommit { .. })
+    ));
+    coord
+        .acknowledge("c_send", "m_send", None, ts)
+        .expect("queue");
+    assert!(matches!(
+        coord.commit_message("c_send", None, "run_1", ts),
+        Err(CoordinatorError::UnconsumedSteerCannotCommit { .. })
+    ));
+
+    // Steering without watermark or with mismatched run_id cannot be committed.
+    coord.begin_run("run_1").expect("begin");
+    coord.submit_local("c_steer", ts).expect("submit");
+    coord
+        .acknowledge("c_steer", "m_steer", Some("run_1"), ts)
+        .expect("steer");
+    assert!(matches!(
+        coord.commit_message("c_steer", None, "run_other", ts),
+        Err(CoordinatorError::RunNotActive { .. })
+    ));
+    assert!(matches!(
+        coord.commit_message("c_steer", None, "run_1", ts),
+        Err(CoordinatorError::UnconsumedSteerCannotCommit { .. })
+    ));
+
+    // After marking consumed, commit_message succeeds.
+    coord
+        .mark_consumed_by_model_step("c_steer", "run_1", "step_9", ts)
+        .expect("mark consumed");
+    let evt = coord
+        .commit_message("c_steer", None, "run_1", ts)
+        .expect("commit consumed steer");
+    validate_transition_event(&evt).expect("valid event");
+    assert_eq!(evt.to_state, DeliveryState::Committed);
+    assert_eq!(
+        evt.envelope.consumed_by_model_step.as_deref(),
+        Some("step_9")
+    );
+
+    // commit_message_with_step succeeds for queued and sending with explicit step watermark.
+    let q_evt = coord
+        .commit_message_with_step("c_send", None, "run_1", "step_10", ts)
+        .expect("commit queued with step");
+    validate_transition_event(&q_evt).expect("valid queued commit event");
+    assert_eq!(
+        q_evt.envelope.consumed_by_model_step.as_deref(),
+        Some("step_10")
+    );
+    coord.submit_local("c_direct", ts).expect("submit direct");
+    let s_evt = coord
+        .commit_message_with_step("c_direct", Some("m_direct"), "run_1", "step_11", ts)
+        .expect("commit sending with step");
+    validate_transition_event(&s_evt).expect("valid sending commit event");
+    assert_eq!(
+        s_evt.envelope.consumed_by_model_step.as_deref(),
+        Some("step_11")
+    );
+}
+
+#[test]
+fn fail_run_and_cancel_run_requeue_unconsumed_steers_and_clear_active_run() {
+    let coord = ThreadDeliveryCoordinator::new("thr_terminal_paths");
+    let ts = "2027-01-01T12:14:00Z";
+
+    // fail_run commits consumed steer, requeues unconsumed steer, and allows next run.
+    coord.begin_run("run_fail").expect("begin run_fail");
+    coord.submit_local("s_ok", ts).expect("submit");
+    coord
+        .acknowledge("s_ok", "m_ok", Some("run_fail"), ts)
+        .expect("steer ok");
+    coord
+        .mark_consumed_by_model_step("s_ok", "run_fail", "step_1", ts)
+        .expect("consume ok");
+    coord.submit_local("s_lost", ts).expect("submit");
+    coord
+        .acknowledge("s_lost", "m_lost", Some("run_fail"), ts)
+        .expect("steer lost");
+
+    let fail_events = coord
+        .fail_run("run_fail", "provider error", ts)
+        .expect("fail_run");
+    assert_eq!(fail_events.len(), 2);
+    assert_eq!(fail_events[0].client_message_id, "s_ok");
+    assert_eq!(fail_events[0].to_state, DeliveryState::Committed);
+    assert_eq!(fail_events[1].client_message_id, "s_lost");
+    assert_eq!(fail_events[1].to_state, DeliveryState::Queued);
+    assert_eq!(fail_events[1].envelope.queue_position, Some(1));
+
+    // cancel_run after atomic follow-up startup requeues again and clears active run.
+    let prom = coord
+        .begin_run_with_next_follow_up("run_cancel", ts)
+        .expect("begin_run_with_next_follow_up")
+        .expect("promoted event");
+    assert_eq!(prom.client_message_id, "s_lost");
+    assert_eq!(prom.envelope.bound_run_id.as_deref(), Some("run_cancel"));
+
+    let cancel_events = coord
+        .cancel_run("run_cancel", "user cancelled", ts)
+        .expect("cancel_run");
+    assert_eq!(cancel_events.len(), 1);
+    assert_eq!(cancel_events[0].client_message_id, "s_lost");
+    assert_eq!(cancel_events[0].to_state, DeliveryState::Queued);
+    assert_eq!(cancel_events[0].envelope.queue_position, Some(1));
+
+    // Active run is cleared so a new run can begin cleanly.
+    coord.begin_run("run_after").expect("begin run_after");
+}
+
+#[test]
+fn begin_run_with_next_follow_up_prevents_new_steer_overtaking_requeued_steer() {
+    let coord = ThreadDeliveryCoordinator::new("thr_atomic_followup");
+    let ts = "2027-01-01T12:15:00Z";
+
+    coord.begin_run("run_1").expect("begin run_1");
+    coord.submit_local("requeued", ts).expect("submit requeued");
+    coord
+        .acknowledge("requeued", "m_requeued", Some("run_1"), ts)
+        .expect("steer requeued");
+    coord.complete_run("run_1", ts).expect("complete run_1");
+
+    // Atomic startup promotes the requeued steer BEFORE any newly arriving steer can bind.
+    let prom = coord
+        .begin_run_with_next_follow_up("run_2", ts)
+        .expect("begin_run_with_next_follow_up")
+        .expect("promoted requeued");
+    assert_eq!(prom.client_message_id, "requeued");
+    assert_eq!(prom.envelope.delivery_state, DeliveryState::Steering);
+    assert_eq!(prom.envelope.sequence_ordinal, Some(1));
+
+    coord.submit_local("new_steer", ts).expect("submit new");
+    let (new_env, _) = coord
+        .acknowledge("new_steer", "m_new", Some("run_2"), ts)
+        .expect("ack new");
+    assert_eq!(new_env.delivery_state, DeliveryState::Steering);
+    assert_eq!(new_env.sequence_ordinal, Some(2));
+    assert!(prom.envelope.sequence_ordinal < new_env.sequence_ordinal);
 }

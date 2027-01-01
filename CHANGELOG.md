@@ -4,6 +4,9 @@ All notable changes to `ergondev/agent-foundry` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Bumped `message-delivery-v1` contract version to `1.1.0` in `compatibility.json` with optional `consumedByModelStep` watermark (required on `steering -> committed`), `steering -> queued` requeue on unconsumed run end (`complete_run`, `fail_run`, `cancel_run`), immutable watermark enforcement, atomic `begin_run_with_next_follow_up`, and strict `commit_message` / `commit_message_with_step` invariants.
+
 ### Added
 - `app-identity-v1` (`agent-foundry.app-identity.v1`) and `project-secret-namespace-v1` (`agent-foundry.project-secret-namespace.v1`) specifications, JSON Schema Draft 2020-12 contracts, conformance fixtures, Python/Rust parity validators with no-secret-echo error reporting, `foundry-validate` CLI kinds, and `foundry_validate_app_identity` / `foundry_validate_project_secret_namespace` MCP tools.
 - `connected-account-v1` (`agent-foundry.connected-account.v1`) specification, JSON Schema Draft 2020-12 contract, conformance fixtures, Python/Rust parity validators with no-secret-echo error reporting, `foundry-validate` CLI kind, and `foundry_validate_connected_account` MCP tool.

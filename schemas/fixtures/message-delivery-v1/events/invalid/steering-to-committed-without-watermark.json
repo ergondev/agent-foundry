@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "agent-foundry.message-delivery.v1",
+  "eventId": "evt_01j9invalid0014",
+  "clientMessageId": "cmsg_01j9invalid0014",
+  "messageId": "msg_01j9invalid0014",
+  "fromState": "steering",
+  "toState": "committed",
+  "occurredAt": "2026-12-26T00:00:05Z",
+  "envelope": {
+    "schemaVersion": "agent-foundry.message-delivery.v1",
+    "clientMessageId": "cmsg_01j9invalid0014",
+    "messageId": "msg_01j9invalid0014",
+    "deliveryState": "committed",
+    "boundRunId": "run_01j9invalid0014",
+    "sequenceOrdinal": 12,
+    "queuePosition": null,
+    "failureReason": null,
+    "updatedAt": "2026-12-26T00:00:05Z"
+  }
+}

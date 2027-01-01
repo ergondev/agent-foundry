@@ -15,6 +15,7 @@
     "sequenceOrdinal": 12,
     "queuePosition": null,
     "failureReason": null,
-    "updatedAt": "2026-12-26T00:00:05Z"
+    "updatedAt": "2026-12-26T00:00:05Z",
+    "consumedByModelStep": "step_1"
   }
 }

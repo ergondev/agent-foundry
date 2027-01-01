@@ -464,6 +464,11 @@ def validate_event_stdlib(data: object) -> list[str]:
             errors.append("envelope.clientMessageId != event.clientMessageId")
         if envelope["messageId"] != data["messageId"]:
             errors.append("envelope.messageId != event.messageId")
+        if from_state == "steering" and to_state == "committed":
+            if not is_non_empty_str(envelope.get("consumedByModelStep")):
+                errors.append(
+                    "steering -> committed requires non-empty envelope.consumedByModelStep"
+                )
 
     return errors
 

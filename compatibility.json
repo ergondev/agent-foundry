@@ -6,7 +6,7 @@
   "contracts": {
     "message-delivery-v1": {
       "schemaVersion": "agent-foundry.message-delivery.v1",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "schemaPath": "schemas/message-delivery-v1.schema.json",
       "specPath": "specs/message-delivery-v1.md"
     },

@@ -394,6 +394,21 @@ pub enum CoordinatorError {
     RunAlreadyActive { run_id: String },
     #[error("run {run_id} is not active")]
     RunNotActive { run_id: String },
+    #[error(
+        "cannot commit unconsumed steering message {client_message_id} for run {run_id}: consumedByModelStep is not set"
+    )]
+    UnconsumedSteerCannotCommit {
+        client_message_id: String,
+        run_id: String,
+    },
+    #[error(
+        "consumption watermark already set for {client_message_id}: existing={existing}, attempted={attempted}"
+    )]
+    WatermarkAlreadySet {
+        client_message_id: String,
+        existing: String,
+        attempted: String,
+    },
     #[error("sequence ordinal overflow")]
     SequenceOverflow,
     #[error("coordinator lock poisoned")]
@@ -656,6 +671,18 @@ pub fn validate_transition_event(event: &DeliveryTransitionEventV1) -> Result<()
         if event.envelope.message_id != event.message_id {
             v.push("envelope.messageId != event.messageId".to_string());
         }
+        if event.from_state == Some(DeliveryState::Steering)
+            && event.to_state == DeliveryState::Committed
+            && !event
+                .envelope
+                .consumed_by_model_step
+                .as_deref()
+                .is_some_and(is_non_empty)
+        {
+            v.push(
+                "steering -> committed requires non-empty envelope.consumedByModelStep".to_string(),
+            );
+        }
     }
 
     ValidationError::from_violations(v)
@@ -790,6 +817,83 @@ impl ThreadDeliveryCoordinator {
         Ok(())
     }
 
+    /// Atomically starts an active run with its steering window open and, if a
+    /// `queued` follow-up message is waiting, promotes the front message into
+    /// `steering` for the new run before releasing the lock.
+    ///
+    /// This prevents a newly arriving steer from overtaking a requeued steer
+    /// during follow-up run startup.
+    pub fn begin_run_with_next_follow_up(
+        &self,
+        run_id: impl Into<String>,
+        now_rfc3339: impl Into<String>,
+    ) -> Result<Option<DeliveryTransitionEventV1>, CoordinatorError> {
+        let run_id = run_id.into();
+        let now = now_rfc3339.into();
+        if !is_non_empty(&run_id) {
+            return Err(CoordinatorError::InvalidArgument(
+                "run_id must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&now) {
+            return Err(CoordinatorError::InvalidArgument(
+                "updated_at must be valid RFC 3339".to_string(),
+            ));
+        }
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| CoordinatorError::LockPoisoned)?;
+        if let Some(active) = &st.active_run {
+            return Err(CoordinatorError::RunAlreadyActive {
+                run_id: active.run_id.clone(),
+            });
+        }
+        st.active_run = Some(ActiveRun {
+            run_id: run_id.clone(),
+            steering_window_open: true,
+        });
+
+        let Some(front_id) = st.queue.front().cloned() else {
+            return Ok(None);
+        };
+        let Some(current) = st.messages.get(&front_id).cloned() else {
+            st.queue.pop_front();
+            st.reindex_queue();
+            return Ok(None);
+        };
+        if current.delivery_state != DeliveryState::Queued {
+            return Err(CoordinatorError::ForbiddenTransition {
+                client_message_id: front_id,
+                from: Some(current.delivery_state),
+                to: DeliveryState::Steering,
+            });
+        }
+
+        let ordinal = st.alloc_ordinal()?;
+        st.queue.pop_front();
+        st.reindex_queue();
+
+        let updated = MessageDeliveryEnvelopeV1 {
+            schema_version: SCHEMA_VERSION.to_string(),
+            client_message_id: current.client_message_id,
+            message_id: current.message_id,
+            delivery_state: DeliveryState::Steering,
+            bound_run_id: Some(run_id),
+            sequence_ordinal: Some(ordinal),
+            queue_position: None,
+            failure_reason: None,
+            updated_at: now.clone(),
+            consumed_by_model_step: None,
+        };
+        st.messages.insert(front_id, updated.clone());
+        Ok(Some(st.make_event(
+            Some(DeliveryState::Queued),
+            updated,
+            now,
+        )))
+    }
+
     /// Closes the steering window for the active run without completing it.
     pub fn close_steering_window(&self, run_id: &str) -> Result<(), CoordinatorError> {
         let mut st = self
@@ -822,7 +926,53 @@ impl ThreadDeliveryCoordinator {
         run_id: &str,
         now_rfc3339: impl Into<String>,
     ) -> Result<Vec<DeliveryTransitionEventV1>, CoordinatorError> {
-        let now = now_rfc3339.into();
+        self.finish_run_internal(run_id, now_rfc3339.into())
+    }
+
+    /// Atomically terminates a failed active run with the same zero-dropped-steer
+    /// guarantee as [`Self::complete_run`]: consumed steers commit, unconsumed
+    /// steers requeue to the front of the FIFO queue in original order, and the
+    /// active run slot is cleared so a subsequent run can start.
+    pub fn fail_run(
+        &self,
+        run_id: &str,
+        reason: impl Into<String>,
+        now_rfc3339: impl Into<String>,
+    ) -> Result<Vec<DeliveryTransitionEventV1>, CoordinatorError> {
+        let reason = reason.into();
+        if !is_non_empty(&reason) {
+            return Err(CoordinatorError::InvalidArgument(
+                "reason must be non-empty".to_string(),
+            ));
+        }
+        self.finish_run_internal(run_id, now_rfc3339.into())
+    }
+
+    /// Atomically terminates a cancelled/aborted active run with the same
+    /// zero-dropped-steer guarantee as [`Self::complete_run`]: consumed steers
+    /// commit, unconsumed steers requeue to the front of the FIFO queue in
+    /// original order, and the active run slot is cleared so a subsequent run
+    /// can start.
+    pub fn cancel_run(
+        &self,
+        run_id: &str,
+        reason: impl Into<String>,
+        now_rfc3339: impl Into<String>,
+    ) -> Result<Vec<DeliveryTransitionEventV1>, CoordinatorError> {
+        let reason = reason.into();
+        if !is_non_empty(&reason) {
+            return Err(CoordinatorError::InvalidArgument(
+                "reason must be non-empty".to_string(),
+            ));
+        }
+        self.finish_run_internal(run_id, now_rfc3339.into())
+    }
+
+    fn finish_run_internal(
+        &self,
+        run_id: &str,
+        now: String,
+    ) -> Result<Vec<DeliveryTransitionEventV1>, CoordinatorError> {
         if !is_valid_rfc3339(&now) {
             return Err(CoordinatorError::InvalidArgument(
                 "updated_at must be valid RFC 3339".to_string(),
@@ -902,8 +1052,12 @@ impl ThreadDeliveryCoordinator {
     ///
     /// This watermark is distinct from server acknowledgement or transcript
     /// persistence. Only messages marked consumed will transition to
-    /// `committed` when `complete_run` executes; unconsumed steers are
-    /// automatically requeued for a follow-up turn.
+    /// `committed` when the run finishes; unconsumed steers are automatically
+    /// requeued for a follow-up turn.
+    ///
+    /// Idempotent when called again with the same `model_step_id`. Returns
+    /// [`CoordinatorError::WatermarkAlreadySet`] if a different step id was
+    /// already recorded.
     pub fn mark_consumed_by_model_step(
         &self,
         client_message_id: &str,
@@ -949,6 +1103,16 @@ impl ThreadDeliveryCoordinator {
                 run_id: run_id.to_string(),
             });
         }
+        if let Some(existing) = env.consumed_by_model_step.as_deref() {
+            if existing == model_step_id {
+                return Ok(env.clone());
+            }
+            return Err(CoordinatorError::WatermarkAlreadySet {
+                client_message_id: client_message_id.to_string(),
+                existing: existing.to_string(),
+                attempted: model_step_id,
+            });
+        }
         env.consumed_by_model_step = Some(model_step_id);
         env.updated_at = now;
         Ok(env.clone())
@@ -956,16 +1120,19 @@ impl ThreadDeliveryCoordinator {
 
     /// Returns `true` if any `queued` message is waiting for a follow-up turn.
     pub fn has_pending_follow_up(&self) -> bool {
-        self.state.lock().is_ok_and(|st| !st.queue.is_empty())
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.queue.is_empty()
     }
 
-    /// Pops the next FIFO `queued` message for starting a follow-up turn,
+    /// Peeks the next FIFO `queued` message for starting a follow-up turn,
     /// returning its envelope snapshot without removing it from tracking.
     ///
-    /// Callers should start the new run via [`Self::begin_run`] and then call
-    /// [`Self::promote_queued_to_steering`] on the returned `client_message_id`.
+    /// Callers should start the new run atomically with
+    /// [`Self::begin_run_with_next_follow_up`] (or call [`Self::begin_run`]
+    /// followed by [`Self::promote_queued_to_steering`] on the returned
+    /// `client_message_id`).
     pub fn next_follow_up(&self) -> Option<MessageDeliveryEnvelopeV1> {
-        let st = self.state.lock().ok()?;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = st.queue.front()?;
         st.messages.get(id).cloned()
     }
@@ -1165,12 +1332,21 @@ impl ThreadDeliveryCoordinator {
         Ok(st.make_event(Some(DeliveryState::Queued), updated, now))
     }
 
-    /// Commits a message to `run_id`. If the message is already `steering`, its
-    /// exact `boundRunId` and `sequenceOrdinal` are preserved.
+    /// Commits a `steering` message to `run_id`, preserving its exact
+    /// `boundRunId` and `sequenceOrdinal`.
+    ///
+    /// Enforces the zero-dropped-steer invariant:
+    /// - For `steering`: `boundRunId` must match `run_id` and
+    ///   `consumedByModelStep` must already be set via
+    ///   [`Self::mark_consumed_by_model_step`].
+    /// - For `queued` and `sending`: direct commit without explicit model-step
+    ///   consumption proof is rejected. Callers should either promote to
+    ///   `steering` and call [`Self::mark_consumed_by_model_step`] first, or
+    ///   use [`Self::commit_message_with_step`].
     pub fn commit_message(
         &self,
         client_message_id: &str,
-        message_id_if_sending: Option<&str>,
+        _message_id_if_sending: Option<&str>,
         run_id: &str,
         now_rfc3339: impl Into<String>,
     ) -> Result<DeliveryTransitionEventV1, CoordinatorError> {
@@ -1204,11 +1380,107 @@ impl ThreadDeliveryCoordinator {
         }
 
         let updated = match current.delivery_state {
-            DeliveryState::Steering => MessageDeliveryEnvelopeV1 {
-                delivery_state: DeliveryState::Committed,
-                updated_at: now.clone(),
-                ..current.clone()
-            },
+            DeliveryState::Steering => {
+                if current.bound_run_id.as_deref() != Some(run_id) {
+                    return Err(CoordinatorError::RunNotActive {
+                        run_id: run_id.to_string(),
+                    });
+                }
+                if current.consumed_by_model_step.is_none() {
+                    return Err(CoordinatorError::UnconsumedSteerCannotCommit {
+                        client_message_id: client_message_id.to_string(),
+                        run_id: run_id.to_string(),
+                    });
+                }
+                MessageDeliveryEnvelopeV1 {
+                    delivery_state: DeliveryState::Committed,
+                    updated_at: now.clone(),
+                    ..current.clone()
+                }
+            }
+            DeliveryState::Queued | DeliveryState::Sending => {
+                return Err(CoordinatorError::UnconsumedSteerCannotCommit {
+                    client_message_id: client_message_id.to_string(),
+                    run_id: run_id.to_string(),
+                });
+            }
+            DeliveryState::Committed | DeliveryState::Failed => unreachable!(),
+        };
+
+        st.messages
+            .insert(client_message_id.to_string(), updated.clone());
+        Ok(st.make_event(Some(current.delivery_state), updated, now))
+    }
+
+    /// Commits a message to `run_id` with an explicit model-step consumption
+    /// watermark (`model_step_id`), upholding the zero-dropped-steer invariant
+    /// across `steering`, `queued`, and `sending` transitions.
+    pub fn commit_message_with_step(
+        &self,
+        client_message_id: &str,
+        message_id_if_sending: Option<&str>,
+        run_id: &str,
+        model_step_id: impl Into<String>,
+        now_rfc3339: impl Into<String>,
+    ) -> Result<DeliveryTransitionEventV1, CoordinatorError> {
+        let model_step_id = model_step_id.into();
+        let now = now_rfc3339.into();
+        if !is_non_empty(run_id) {
+            return Err(CoordinatorError::InvalidArgument(
+                "run_id must be non-empty".to_string(),
+            ));
+        }
+        if !is_non_empty(&model_step_id) {
+            return Err(CoordinatorError::InvalidArgument(
+                "model_step_id must be non-empty".to_string(),
+            ));
+        }
+        if !is_valid_rfc3339(&now) {
+            return Err(CoordinatorError::InvalidArgument(
+                "updated_at must be valid RFC 3339".to_string(),
+            ));
+        }
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| CoordinatorError::LockPoisoned)?;
+        let current = st
+            .messages
+            .get(client_message_id)
+            .cloned()
+            .ok_or_else(|| CoordinatorError::MessageNotFound(client_message_id.to_string()))?;
+
+        if !is_transition_allowed(Some(current.delivery_state), DeliveryState::Committed) {
+            return Err(CoordinatorError::ForbiddenTransition {
+                client_message_id: client_message_id.to_string(),
+                from: Some(current.delivery_state),
+                to: DeliveryState::Committed,
+            });
+        }
+
+        let updated = match current.delivery_state {
+            DeliveryState::Steering => {
+                if current.bound_run_id.as_deref() != Some(run_id) {
+                    return Err(CoordinatorError::RunNotActive {
+                        run_id: run_id.to_string(),
+                    });
+                }
+                if let Some(existing) = current.consumed_by_model_step.as_deref()
+                    && existing != model_step_id
+                {
+                    return Err(CoordinatorError::WatermarkAlreadySet {
+                        client_message_id: client_message_id.to_string(),
+                        existing: existing.to_string(),
+                        attempted: model_step_id,
+                    });
+                }
+                MessageDeliveryEnvelopeV1 {
+                    delivery_state: DeliveryState::Committed,
+                    updated_at: now.clone(),
+                    consumed_by_model_step: Some(model_step_id),
+                    ..current.clone()
+                }
+            }
             DeliveryState::Queued => {
                 st.remove_from_queue(client_message_id);
                 let ordinal = st.alloc_ordinal()?;
@@ -1222,7 +1494,7 @@ impl ThreadDeliveryCoordinator {
                     queue_position: None,
                     failure_reason: None,
                     updated_at: now.clone(),
-                    consumed_by_model_step: None,
+                    consumed_by_model_step: Some(model_step_id),
                 }
             }
             DeliveryState::Sending => {
@@ -1244,7 +1516,7 @@ impl ThreadDeliveryCoordinator {
                     queue_position: None,
                     failure_reason: None,
                     updated_at: now.clone(),
-                    consumed_by_model_step: None,
+                    consumed_by_model_step: Some(model_step_id),
                 }
             }
             DeliveryState::Committed | DeliveryState::Failed => unreachable!(),
