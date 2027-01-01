@@ -22,8 +22,9 @@ use crate::config::K8sRuntimeConfig;
 use crate::k8s_client::K8sTransport;
 use crate::pod_spec::{ExecInvocation, ProjectedSecretMount};
 use crate::scrub::{
-    AGY_BLOCKED_GOOGLE_HOSTS, AGY_OAUTH_TOKEN_SECRET_KEY, classify_provider_env,
-    extract_secret_config_args, resolve_agy_oauth_token_projection,
+    AGY_BLOCKED_GOOGLE_HOSTS, AGY_OAUTH_TOKEN_SECRET_KEY, OPENCODE_CONFIG_MOUNT_PATH,
+    OPENCODE_CONFIG_SECRET_KEY, classify_provider_env, extract_secret_config_args,
+    resolve_agy_oauth_token_projection, resolve_opencode_config_projection,
 };
 
 /// Supported provider binaries that can be fronted by `foundry-t3-shim`.
@@ -36,6 +37,9 @@ pub const SUPPORTED_PROVIDERS: &[&str] = &[
     "opencode",
     "cursor",
     "cursor-agent",
+    "kimi",
+    "grok",
+    "zcode",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -60,7 +64,7 @@ pub enum ShimAction {
     LaunchPod {
         provider: String,
         spec: Box<SessionLaunchSpecV1>,
-        invocation: ExecInvocation,
+        invocation: Box<ExecInvocation>,
     },
 }
 
@@ -99,6 +103,9 @@ pub fn provider_container_binary(provider: &str) -> &'static str {
         "agy" | "antigravity" => "agy",
         "opencode" => "opencode",
         "cursor" | "cursor-agent" => "cursor-agent",
+        "kimi" => "kimi",
+        "grok" => "grok",
+        "zcode" => "zcode",
         _ => "claude",
     }
 }
@@ -111,6 +118,9 @@ fn canonical_gateway_provider(provider: &str) -> &'static str {
         "gemini" | "agy" | "antigravity" => "gemini",
         "opencode" => "opencode",
         "cursor" | "cursor-agent" => "cursor",
+        "kimi" => "kimi",
+        "grok" => "grok",
+        "zcode" => "zcode",
         _ => "claude",
     }
 }
@@ -243,10 +253,27 @@ pub fn plan_shim_invocation_with_cwd(
         return Ok(probe);
     }
 
-    let (scrubbed_args, secret_files) =
+    let (scrubbed_args, mut secret_files) =
         extract_secret_config_args(args).map_err(ShimError::ScrubRejected)?;
     let (mut plain_env, mut secret_env) =
         classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
+
+    // Project `opencode` inline config JSON into `/run/foundry-secrets/opencode.json`
+    // (`0400`, read-only via the per-session Secret) and strip the raw env vars so
+    // embedded gateway tokens never appear in Pod env.
+    if let Some(opencode_json) =
+        resolve_opencode_config_projection(&provider, env).map_err(ShimError::ScrubRejected)?
+    {
+        secret_files.insert(OPENCODE_CONFIG_SECRET_KEY.to_string(), opencode_json);
+        plain_env.remove("OPENCODE_CONFIG_CONTENT");
+        plain_env.remove("FOUNDRY_OPENCODE_CONFIG_JSON");
+        secret_env.remove("OPENCODE_CONFIG_CONTENT");
+        secret_env.remove("FOUNDRY_OPENCODE_CONFIG_JSON");
+        plain_env.insert(
+            "OPENCODE_CONFIG".to_string(),
+            OPENCODE_CONFIG_MOUNT_PATH.to_string(),
+        );
+    }
 
     let mut secret_file_mounts = Vec::new();
     let mut blocked_hostnames = Vec::new();
@@ -415,6 +442,15 @@ pub fn plan_shim_invocation_with_cwd(
     // Always resolve the container binary deterministically from the allowlisted provider.
     let container_bin = provider_container_binary(&provider).to_string();
 
+    let workspace_git_token = if cfg.workspace_git_url.is_some() {
+        env.get("FOUNDRY_WORKSPACE_GIT_TOKEN")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
     let invocation = ExecInvocation {
         command: vec![container_bin],
         args: scrubbed_args,
@@ -423,13 +459,14 @@ pub fn plan_shim_invocation_with_cwd(
         secret_files,
         secret_file_mounts,
         blocked_hostnames,
+        workspace_git_token,
         interactive_stdin: true,
     };
 
     Ok(ShimAction::LaunchPod {
         provider,
         spec: Box::new(spec),
-        invocation,
+        invocation: Box::new(invocation),
     })
 }
 
@@ -743,5 +780,91 @@ mod tests {
         assert_eq!(parsed["token"]["access_token"], "gw-agy-secret-token-42");
         assert_eq!(parsed["token"]["token_type"], "Bearer");
         assert_eq!(parsed["auth_method"], "consumer");
+    }
+
+    #[test]
+    fn resolves_kimi_grok_and_zcode_providers_and_dockerfile_symlinks() {
+        let env = BTreeMap::new();
+        for p in ["kimi", "grok", "zcode"] {
+            assert_eq!(
+                resolve_provider(&format!("/usr/local/bin/t3-providers/{p}"), &env).unwrap(),
+                p
+            );
+            assert_eq!(provider_container_binary(p), p);
+            assert_eq!(canonical_gateway_provider(p), p);
+        }
+
+        let dockerfile = include_str!("../../../Dockerfile");
+        for p in ["kimi", "grok", "zcode"] {
+            assert!(
+                dockerfile.contains(p),
+                "Dockerfile missing t3-providers symlink for {p}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shim_projects_opencode_config_and_strips_raw_env() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"provider":{"gw":{"options":{"apiKey":"opencode-gw-secret-99"}}}}"#.to_string(),
+        );
+        env.insert("T3CODE_THREAD_ID".to_string(), "thread-oc-1".to_string());
+        env.insert("T3CODE_RUN_ID".to_string(), "run-oc-1".to_string());
+
+        let mock = Arc::new(MockK8sTransport::with_exit_code(0));
+        let exit = run_shim_with_transport(
+            "/usr/local/bin/t3-providers/opencode",
+            &["acp".to_string()],
+            &env,
+            test_cfg(),
+            mock.clone(),
+        )
+        .await
+        .expect("opencode shim run");
+        assert_eq!(exit, 0);
+
+        let pods = mock.deleted_pods();
+        assert_eq!(pods.len(), 1);
+        let pod = mock.created_pod(&pods[0]).expect("pod created");
+        let pod_text = serde_json::to_string(&pod).unwrap();
+        assert!(!pod_text.contains("opencode-gw-secret-99"));
+        assert!(!pod_text.contains("OPENCODE_CONFIG_CONTENT"));
+        assert!(!pod_text.contains("FOUNDRY_OPENCODE_CONFIG_JSON"));
+
+        let env_list = pod["spec"]["containers"][0]["env"].as_array().unwrap();
+        assert!(
+            env_list
+                .iter()
+                .any(|e| e["name"] == "OPENCODE_CONFIG" && e["value"] == OPENCODE_CONFIG_MOUNT_PATH)
+        );
+
+        let secrets = mock.deleted_secrets();
+        assert_eq!(secrets.len(), 1);
+        let sec = mock.created_secret(&secrets[0]).expect("secret created");
+        assert!(
+            sec["stringData"][OPENCODE_CONFIG_SECRET_KEY]
+                .as_str()
+                .unwrap()
+                .contains("opencode-gw-secret-99")
+        );
+    }
+
+    #[test]
+    fn shim_rejects_malformed_opencode_config_fail_closed() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            "{bad-json".to_string(),
+        );
+        let err = plan_shim_invocation(
+            "/usr/local/bin/t3-providers/opencode",
+            &["acp".to_string()],
+            &env,
+            &test_cfg(),
+        )
+        .expect_err("malformed opencode config must fail closed");
+        assert!(err.to_string().contains("OPENCODE_CONFIG_CONTENT"));
     }
 }

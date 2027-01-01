@@ -29,7 +29,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::K8sRuntimeConfig;
-use crate::scrub::{DEFAULT_AGENT_HOME, SECRET_FILES_MOUNT_DIR, value_has_embedded_credentials};
+use crate::scrub::{
+    DEFAULT_AGENT_HOME, SECRET_FILES_MOUNT_DIR, WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+    WORKSPACE_GIT_REFERENCE_MOUNT_DIR, WORKSPACE_GIT_SECRET_MOUNT_DIR,
+    WORKSPACE_GIT_TOKEN_SECRET_KEY, value_has_embedded_credentials,
+};
 
 const AGENT_CONTAINER_NAME: &str = "agent";
 const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
@@ -83,6 +87,10 @@ pub struct ExecInvocation {
     /// (for example blocking direct Google API/userinfo/telemetry egress when a gateway
     /// bearer token is projected into `agy`'s Google login file).
     pub blocked_hostnames: Vec<String>,
+    /// Optional git token used strictly by the `foundry-workspace-init` `initContainer`
+    /// via a `0400` Secret file and `GIT_ASKPASS` helper (never mounted in the main
+    /// `agent` container and never placed in Pod `args` or plaintext `env`).
+    pub workspace_git_token: Option<String>,
     /// Whether the container requires interactive stdin (`stdin: true, stdinOnce: true`).
     pub interactive_stdin: bool,
 }
@@ -104,6 +112,10 @@ impl fmt::Debug for ExecInvocation {
             .field("secret_file_names", &file_keys)
             .field("secret_file_mounts", &mount_targets)
             .field("blocked_hostnames", &self.blocked_hostnames)
+            .field(
+                "has_workspace_git_token",
+                &self.workspace_git_token.is_some(),
+            )
             .field("interactive_stdin", &self.interactive_stdin)
             .finish()
     }
@@ -244,9 +256,21 @@ pub fn build_session_manifests(
         }
     }
 
+    let workspace_git_token = if cfg.workspace_git_url.is_some() {
+        invocation
+            .workspace_git_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
     let has_secret_data = !effective_secret_env.is_empty()
         || !invocation.secret_files.is_empty()
-        || !invocation.secret_file_mounts.is_empty();
+        || !invocation.secret_file_mounts.is_empty()
+        || workspace_git_token.is_some();
     let secret_name = if has_secret_data {
         Some(deterministic_secret_name(&spec.session_id))
     } else {
@@ -258,6 +282,26 @@ pub fn build_session_manifests(
         &effective_secret_env,
         &invocation.secret_files,
     )?;
+    if workspace_git_token.is_some() {
+        for reserved in [
+            WORKSPACE_GIT_TOKEN_SECRET_KEY,
+            WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+        ] {
+            if effective_secret_env.contains_key(reserved)
+                || invocation.secret_files.contains_key(reserved)
+                || invocation
+                    .secret_file_mounts
+                    .iter()
+                    .any(|m| m.secret_key == reserved)
+            {
+                return Err(SessionError::Invalid(ValidationError {
+                    violations: vec![format!(
+                        "secret key `{reserved}` is reserved for foundry-workspace-init"
+                    )],
+                }));
+            }
+        }
+    }
     validate_blocked_hostnames(&invocation.blocked_hostnames)?;
 
     let cpu_limit_m = spec
@@ -412,7 +456,7 @@ pub fn build_session_manifests(
     if let Some(sub) = effective_pvc_subpath {
         ws_mount["subPath"] = json!(sub);
     }
-    volume_mounts.push(ws_mount);
+    volume_mounts.push(ws_mount.clone());
 
     // Mount projected read-only secret config files (mode 0400) if present.
     if let Some(ref sec_name) = secret_name
@@ -691,6 +735,7 @@ pub fn build_session_manifests(
         "volumes": volumes
     });
 
+    let mut init_containers: Vec<Value> = Vec::new();
     if !init_prepare_dirs.is_empty() {
         let mut init_args = vec![
             "-c".to_string(),
@@ -700,7 +745,7 @@ pub fn build_session_manifests(
         for dir in &init_prepare_dirs {
             init_args.push(escape_k8s_var_expansion(dir));
         }
-        pod_spec["initContainers"] = json!([{
+        init_containers.push(json!({
             "name": "foundry-prepare-dirs",
             "image": image,
             "imagePullPolicy": cfg.image_pull_policy,
@@ -732,8 +777,146 @@ pub fn build_session_manifests(
                     "type": "RuntimeDefault"
                 }
             }
-        }]);
+        }));
     }
+
+    // Optional hardened non-root git workspace materialization initContainer.
+    // Runs idempotently (skips clone if `<workspace>/.git` already exists on a reused PVC),
+    // supports an optional read-only reference PVC via `--reference-if-able`, and keeps any
+    // git token strictly in a `0400` Secret file mounted ONLY into this initContainer.
+    if let Some(ref git_url) = cfg.workspace_git_url {
+        let mut git_init_mounts = vec![
+            json!({ "name": "tmp", "mountPath": "/tmp" }),
+            json!({ "name": "agent-home", "mountPath": "/home/agent" }),
+            ws_mount.clone(),
+        ];
+
+        let mut git_init_env = vec![
+            json!({ "name": "HOME", "value": DEFAULT_AGENT_HOME }),
+            json!({ "name": "TMPDIR", "value": "/tmp" }),
+            json!({ "name": "GIT_TERMINAL_PROMPT", "value": "0" }),
+            json!({ "name": "FOUNDRY_WS_MOUNT", "value": escape_k8s_var_expansion(&cfg.workspace_mount_path) }),
+            json!({ "name": "FOUNDRY_WS_GIT_URL", "value": escape_k8s_var_expansion(git_url) }),
+        ];
+
+        if let Some(ref git_ref) = cfg.workspace_git_ref {
+            git_init_env.push(json!({
+                "name": "FOUNDRY_WS_GIT_REF",
+                "value": escape_k8s_var_expansion(git_ref)
+            }));
+        }
+
+        if let Some(ref ref_pvc) = cfg.workspace_git_reference_pvc {
+            volumes.push(json!({
+                "name": "foundry-git-reference",
+                "persistentVolumeClaim": { "claimName": ref_pvc, "readOnly": true }
+            }));
+            let mut ref_mount = json!({
+                "name": "foundry-git-reference",
+                "mountPath": WORKSPACE_GIT_REFERENCE_MOUNT_DIR,
+                "readOnly": true
+            });
+            if let Some(ref sub) = cfg.workspace_git_reference_subpath {
+                ref_mount["subPath"] = json!(sub);
+            }
+            git_init_mounts.push(ref_mount);
+            git_init_env.push(json!({
+                "name": "FOUNDRY_WS_GIT_REFERENCE",
+                "value": WORKSPACE_GIT_REFERENCE_MOUNT_DIR
+            }));
+        }
+
+        if workspace_git_token.is_some()
+            && let Some(ref sec_name) = secret_name
+        {
+            volumes.push(json!({
+                "name": "foundry-git-secrets",
+                "secret": {
+                    "secretName": sec_name,
+                    "defaultMode": 256,
+                    "items": [
+                        {
+                            "key": WORKSPACE_GIT_TOKEN_SECRET_KEY,
+                            "path": WORKSPACE_GIT_TOKEN_SECRET_KEY,
+                            "mode": 256
+                        },
+                        {
+                            "key": WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+                            "path": WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+                            "mode": 320
+                        }
+                    ]
+                }
+            }));
+            git_init_mounts.push(json!({
+                "name": "foundry-git-secrets",
+                "mountPath": WORKSPACE_GIT_SECRET_MOUNT_DIR,
+                "readOnly": true
+            }));
+            git_init_env.push(json!({
+                "name": "GIT_ASKPASS",
+                "value": format!("{WORKSPACE_GIT_SECRET_MOUNT_DIR}/{WORKSPACE_GIT_ASKPASS_SECRET_KEY}")
+            }));
+        }
+
+        let clone_script = r#"set -eu
+if [ -d "$FOUNDRY_WS_MOUNT/.git" ] || [ -f "$FOUNDRY_WS_MOUNT/.git" ]; then
+  exit 0
+fi
+mkdir -p -- "$FOUNDRY_WS_MOUNT"
+set -- clone --no-checkout
+if [ -n "${FOUNDRY_WS_GIT_REFERENCE:-}" ] && [ -d "$FOUNDRY_WS_GIT_REFERENCE" ]; then
+  set -- "$@" --reference-if-able "$FOUNDRY_WS_GIT_REFERENCE"
+fi
+set -- "$@" -- "$FOUNDRY_WS_GIT_URL" "$FOUNDRY_WS_MOUNT"
+git "$@"
+if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+  git -C "$FOUNDRY_WS_MOUNT" checkout --detach -- "$FOUNDRY_WS_GIT_REF"
+else
+  git -C "$FOUNDRY_WS_MOUNT" checkout --
+fi
+"#;
+
+        init_containers.push(json!({
+            "name": "foundry-workspace-init",
+            "image": image,
+            "imagePullPolicy": cfg.image_pull_policy,
+            "command": ["/bin/sh"],
+            "args": ["-c", escape_k8s_var_expansion(clone_script)],
+            "env": git_init_env,
+            "volumeMounts": git_init_mounts,
+            "resources": {
+                "requests": {
+                    "cpu": "100m",
+                    "memory": "128Mi",
+                    "ephemeral-storage": "64Mi"
+                },
+                "limits": {
+                    "cpu": "1000m",
+                    "memory": "512Mi",
+                    "ephemeral-storage": "512Mi"
+                }
+            },
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": cfg.run_as_user,
+                "runAsGroup": cfg.run_as_group,
+                "allowPrivilegeEscalation": false,
+                "readOnlyRootFilesystem": true,
+                "capabilities": {
+                    "drop": ["ALL"]
+                },
+                "seccompProfile": {
+                    "type": "RuntimeDefault"
+                }
+            }
+        }));
+    }
+
+    if !init_containers.is_empty() {
+        pod_spec["initContainers"] = json!(init_containers);
+    }
+    pod_spec["volumes"] = json!(volumes);
     if !invocation.blocked_hostnames.is_empty() {
         let unique_hosts: BTreeSet<&str> = invocation
             .blocked_hostnames
@@ -778,6 +961,13 @@ pub fn build_session_manifests(
         }
         for mount in &invocation.secret_file_mounts {
             string_data.insert(mount.secret_key.clone(), mount.content.clone());
+        }
+        if let Some(ref git_token) = workspace_git_token {
+            string_data.insert(WORKSPACE_GIT_TOKEN_SECRET_KEY.to_string(), git_token.clone());
+            let askpass_script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' 'x-access-token' ;;\n  *) cat '{WORKSPACE_GIT_SECRET_MOUNT_DIR}/{WORKSPACE_GIT_TOKEN_SECRET_KEY}' ;;\nesac\n"
+            );
+            string_data.insert(WORKSPACE_GIT_ASKPASS_SECRET_KEY.to_string(), askpass_script);
         }
         json!({
             "apiVersion": "v1",
@@ -1081,6 +1271,7 @@ mod tests {
             secret_files,
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
 
@@ -1157,6 +1348,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
         assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
@@ -1176,6 +1368,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
@@ -1195,6 +1388,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: false,
         };
 
@@ -1239,6 +1433,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: vec![good_mount],
             blocked_hostnames: vec!["www.googleapis.com".to_string()],
+            workspace_git_token: None,
             interactive_stdin: true,
         };
         let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid projected mount");
@@ -1319,5 +1514,112 @@ mod tests {
             ..inv
         };
         assert!(build_session_manifests(&spec, &cfg, &dup_inv).is_err());
+    }
+
+    #[test]
+    fn builds_hardened_workspace_init_container_with_reference_pvc_and_isolated_git_token() {
+        let spec = sample_spec();
+        let cfg = K8sRuntimeConfig {
+            namespace: "agent-dev".to_string(),
+            workspace_pvc: Some("ws-pvc".to_string()),
+            workspace_git_url: Some("https://github.com/org/repo.git".to_string()),
+            workspace_git_ref: Some("v1.2.3".to_string()),
+            workspace_git_reference_pvc: Some("git-ref-pvc".to_string()),
+            workspace_git_reference_subpath: Some("org/repo.git".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let inv = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
+            workspace_git_token: Some("git-init-super-secret-token".to_string()),
+            interactive_stdin: true,
+        };
+        assert!(!format!("{inv:?}").contains("git-init-super-secret-token"));
+
+        let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid manifests");
+        let pod_str = manifests.pod.to_string();
+        assert!(!pod_str.contains("hostPath"));
+        assert!(!pod_str.contains("git-init-super-secret-token"));
+
+        let init_c = manifests.pod["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "foundry-workspace-init")
+            .expect("foundry-workspace-init present");
+        assert_eq!(init_c["securityContext"]["runAsNonRoot"], json!(true));
+        assert_eq!(
+            init_c["securityContext"]["readOnlyRootFilesystem"],
+            json!(true)
+        );
+        assert_eq!(
+            init_c["securityContext"]["allowPrivilegeEscalation"],
+            json!(false)
+        );
+        assert_eq!(
+            init_c["securityContext"]["capabilities"]["drop"],
+            json!(["ALL"])
+        );
+        assert_eq!(
+            init_c["securityContext"]["seccompProfile"]["type"],
+            json!("RuntimeDefault")
+        );
+        let init_mounts = init_c["volumeMounts"].as_array().unwrap();
+        let ref_mount = init_mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-git-reference")
+            .expect("reference mount present on initContainer");
+        assert_eq!(
+            ref_mount["mountPath"],
+            json!(WORKSPACE_GIT_REFERENCE_MOUNT_DIR)
+        );
+        assert_eq!(ref_mount["subPath"], json!("org/repo.git"));
+        assert_eq!(ref_mount["readOnly"], json!(true));
+        let git_sec_mount = init_mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-git-secrets")
+            .expect("git secret mount present on initContainer");
+        assert_eq!(
+            git_sec_mount["mountPath"],
+            json!(WORKSPACE_GIT_SECRET_MOUNT_DIR)
+        );
+        assert_eq!(git_sec_mount["readOnly"], json!(true));
+
+        let init_script = init_c["args"][1].as_str().unwrap();
+        assert!(init_script.contains("--reference-if-able"));
+        assert!(init_script.contains("clone --no-checkout"));
+        assert!(init_script.contains("$$FOUNDRY_WS_MOUNT/.git"));
+
+        // Main agent container must NOT receive the git token or reference PVC mounts.
+        let agent_mounts = manifests.pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !agent_mounts
+                .iter()
+                .any(|m| m["name"] == "foundry-git-secrets")
+        );
+        assert!(
+            !agent_mounts
+                .iter()
+                .any(|m| m["name"] == "foundry-git-reference")
+        );
+
+        let sec = manifests.secret.expect("secret created for git token");
+        assert_eq!(
+            sec["stringData"][WORKSPACE_GIT_TOKEN_SECRET_KEY],
+            json!("git-init-super-secret-token")
+        );
+        assert!(
+            sec["stringData"][WORKSPACE_GIT_ASKPASS_SECRET_KEY]
+                .as_str()
+                .unwrap()
+                .contains(WORKSPACE_GIT_TOKEN_SECRET_KEY)
+        );
     }
 }
