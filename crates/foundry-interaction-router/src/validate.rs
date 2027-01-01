@@ -36,11 +36,12 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Validates an RFC 3339 date-time string with mandatory timezone designator.
-pub fn is_valid_rfc3339(value: &str) -> bool {
+/// Parses a valid RFC 3339 date-time string into a comparable UTC tuple
+/// `(utc_seconds_since_unix_epoch, nanos)`. Returns `None` if invalid.
+pub fn parse_rfc3339_utc(value: &str) -> Option<(i128, u32)> {
     let bytes = value.as_bytes();
     if bytes.len() < 20 {
-        return false;
+        return None;
     }
     let parse_digits = |start: usize, len: usize| -> Option<u32> {
         let slice = bytes.get(start..start + len)?;
@@ -56,19 +57,17 @@ pub fn is_valid_rfc3339(value: &str) -> bool {
         || bytes.get(13) != Some(&b':')
         || bytes.get(16) != Some(&b':')
     {
-        return false;
+        return None;
     }
 
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        parse_digits(0, 4),
-        parse_digits(5, 2),
-        parse_digits(8, 2),
-        parse_digits(11, 2),
-        parse_digits(14, 2),
-        parse_digits(17, 2),
-    ) else {
-        return false;
-    };
+    let (year, month, day, hour, minute, second) = (
+        parse_digits(0, 4)?,
+        parse_digits(5, 2)?,
+        parse_digits(8, 2)?,
+        parse_digits(11, 2)?,
+        parse_digits(14, 2)?,
+        parse_digits(17, 2)?,
+    );
 
     if !(1..=12).contains(&month)
         || !(1..=days_in_month(year, month)).contains(&day)
@@ -76,10 +75,11 @@ pub fn is_valid_rfc3339(value: &str) -> bool {
         || minute > 59
         || second > 59
     {
-        return false;
+        return None;
     }
 
     let mut idx = 19;
+    let mut nanos: u32 = 0;
     if bytes.get(idx) == Some(&b'.') {
         idx += 1;
         let frac_start = idx;
@@ -87,23 +87,49 @@ pub fn is_valid_rfc3339(value: &str) -> bool {
             idx += 1;
         }
         if idx == frac_start {
-            return false;
+            return None;
+        }
+        let frac_slice = &bytes[frac_start..idx];
+        let mut mult: u32 = 100_000_000;
+        for &b in frac_slice.iter().take(9) {
+            nanos += u32::from(b - b'0') * mult;
+            mult /= 10;
         }
     }
 
-    match bytes.get(idx) {
-        Some(b'Z') => idx + 1 == bytes.len(),
-        Some(b'+' | b'-') => {
+    let offset_secs: i128 = match bytes.get(idx) {
+        Some(b'Z') if idx + 1 == bytes.len() => 0,
+        Some(sign @ (b'+' | b'-')) => {
             if idx + 6 != bytes.len() || bytes.get(idx + 3) != Some(&b':') {
-                return false;
+                return None;
             }
-            let (Some(oh), Some(om)) = (parse_digits(idx + 1, 2), parse_digits(idx + 4, 2)) else {
-                return false;
-            };
-            oh <= 23 && om <= 59
+            let (oh, om) = (parse_digits(idx + 1, 2)?, parse_digits(idx + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = i128::from(oh) * 3600 + i128::from(om) * 60;
+            if *sign == b'+' { total } else { -total }
         }
-        _ => false,
-    }
+        _ => return None,
+    };
+
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = i128::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i128::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i128::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let local_secs =
+        days * 86_400 + i128::from(hour) * 3600 + i128::from(minute) * 60 + i128::from(second);
+    Some((local_secs - offset_secs, nanos))
+}
+
+/// Validates an RFC 3339 date-time string with mandatory timezone designator.
+pub fn is_valid_rfc3339(value: &str) -> bool {
+    parse_rfc3339_utc(value).is_some()
 }
 
 /// Validates an [`InteractionSinkV1`] document against all v1 invariants.
@@ -175,6 +201,15 @@ pub fn validate_interaction_sink(doc: &InteractionSinkV1) -> Result<(), Validati
         }
         if d.transport_accepted_at.is_none() {
             v.push("delivery.handledAt requires non-null transportAcceptedAt".to_string());
+        }
+        if let (Some(t_han), Some(t_acc)) = (
+            parse_rfc3339_utc(han),
+            d.transport_accepted_at
+                .as_deref()
+                .and_then(parse_rfc3339_utc),
+        ) && t_han < t_acc
+        {
+            v.push("delivery.handledAt must be >= transportAcceptedAt".to_string());
         }
     }
     if d.target_state == TargetThreadState::Settled

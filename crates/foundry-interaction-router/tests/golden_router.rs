@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use foundry_interaction_router::{
     AnswerMappingError, BackgroundPermissionOutcome, DeliveryRecordV1,
     INTERACTION_SINK_SCHEMA_VERSION, InteractionKind, InteractionOptionV1, InteractionRequestV1,
@@ -6,11 +8,12 @@ use foundry_interaction_router::{
     router::{evaluate_background_permission, map_exact_one_of_answer},
     validate_interaction_sink,
 };
+use serde_json::json;
 
 struct StubSink {
     name: String,
     available: bool,
-    dispatched: Vec<String>,
+    dispatched: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl StubSink {
@@ -18,7 +21,15 @@ impl StubSink {
         Self {
             name: name.to_string(),
             available,
-            dispatched: Vec::new(),
+            dispatched: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn with_log(name: &str, available: bool, log: Arc<Mutex<Vec<(String, String)>>>) -> Self {
+        Self {
+            name: name.to_string(),
+            available,
+            dispatched: log,
         }
     }
 }
@@ -35,12 +46,16 @@ impl InteractionSink for StubSink {
     fn dispatch(
         &mut self,
         request: &InteractionRequestV1,
+        effective_target_thread: &str,
         now_rfc3339: &str,
     ) -> Result<SinkAcceptance, String> {
         if !self.available {
             return Err("sink offline".to_string());
         }
-        self.dispatched.push(request.request_id.clone());
+        self.dispatched.lock().unwrap().push((
+            request.request_id.clone(),
+            effective_target_thread.to_string(),
+        ));
         Ok(SinkAcceptance {
             sink_name: self.name.clone(),
             transport_accepted_at: now_rfc3339.to_string(),
@@ -175,14 +190,19 @@ fn case_03_distinct_target_states_archived_deleted_unknown_env() {
 }
 
 #[test]
-fn case_04_settled_asker_policies_resume_vs_reassign_to_owner() {
+fn case_04_settled_asker_policies_pass_effective_target_to_sink() {
     let config = InteractionRouterConfig {
         default_sink: "issue-tracker".to_string(),
         fail_closed: true,
         routes: vec![],
     };
+    let dispatch_log = Arc::new(Mutex::new(Vec::new()));
     let mut router = InteractionRouter::new(config);
-    router.register_sink(Box::new(StubSink::new("issue-tracker", true)));
+    router.register_sink(Box::new(StubSink::with_log(
+        "issue-tracker",
+        true,
+        dispatch_log.clone(),
+    )));
 
     let resume_req = InteractionRequestV1 {
         request_id: "req-settled-resume".to_string(),
@@ -210,10 +230,26 @@ fn case_04_settled_asker_policies_resume_vs_reassign_to_owner() {
         .route_request(&reassign_req, "2027-01-01T10:00:00Z")
         .expect("reassign_to_owner must target ownerThread");
     assert_eq!(reassign_dec.effective_target_thread, "thread-orch-1");
+
+    // Verify the sink itself received the reassigned effective_target_thread
+    let log = dispatch_log.lock().unwrap();
+    assert_eq!(
+        log.as_slice(),
+        &[
+            (
+                "req-settled-resume".to_string(),
+                "thread-worker-1".to_string()
+            ),
+            (
+                "req-settled-reassign".to_string(),
+                "thread-orch-1".to_string()
+            ),
+        ]
+    );
 }
 
 #[test]
-fn case_05_exact_one_of_answer_mapping_never_fuzzy_matches_negatives() {
+fn case_05_exact_one_of_answer_mapping_redacts_raw_answer_and_rejects_negatives() {
     let options = vec![
         InteractionOptionV1 {
             id: "approve_once".to_string(),
@@ -236,15 +272,14 @@ fn case_05_exact_one_of_answer_mapping_never_fuzzy_matches_negatives() {
         );
     }
 
-    // Near-match / label text is also rejected unless exact ID
-    assert!(matches!(
-        map_exact_one_of_answer(&options, "Approve once"),
-        Err(AnswerMappingError::NoExactMatch { .. })
-    ));
+    // Near-match / secret free-text is rejected AND never echoed in error message
+    let err = map_exact_one_of_answer(&options, "sensitive-free-text-answer").unwrap_err();
+    assert_eq!(err, AnswerMappingError::NoExactMatch);
+    assert!(!err.to_string().contains("sensitive-free-text-answer"));
 }
 
 #[test]
-fn case_06_orphaned_asks_cancelled_and_background_permissions_cancelled() {
+fn case_06_per_thread_orphaned_asks_cancelled_id_and_expiry_enforcement() {
     let config = InteractionRouterConfig {
         default_sink: "local-ui".to_string(),
         fail_closed: true,
@@ -253,25 +288,76 @@ fn case_06_orphaned_asks_cancelled_and_background_permissions_cancelled() {
     let mut router = InteractionRouter::new(config);
     router.register_sink(Box::new(StubSink::new("local-ui", true)));
 
-    let req = InteractionRequestV1 {
-        request_id: "req-orphan-1".to_string(),
+    // Thread A ask
+    let req_a = InteractionRequestV1 {
+        request_id: "req-orphan-a".to_string(),
         kind: InteractionKind::Question,
-        prompt: "Proceed?".to_string(),
+        prompt: "Proceed A?".to_string(),
         options: vec![],
         delivery: base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker),
     };
     router
-        .route_request(&req, "2027-01-01T10:00:00Z")
-        .expect("route ok");
-    assert!(router.orphan_tracker.is_open("req-orphan-1"));
+        .route_request(&req_a, "2027-01-01T10:00:00Z")
+        .expect("route A ok");
 
-    // Next prompt arrives before user answers -> cancel unanswered ask
-    let cancelled = router.orphan_tracker.cancel_unanswered_before_next_prompt();
-    assert_eq!(cancelled, vec!["req-orphan-1".to_string()]);
-    assert!(router.orphan_tracker.is_cancelled("req-orphan-1"));
+    // Thread B ask
+    let mut delivery_b = base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker);
+    delivery_b.asker_thread = "thread-worker-2".to_string();
+    let req_b = InteractionRequestV1 {
+        request_id: "req-orphan-b".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Proceed B?".to_string(),
+        options: vec![],
+        delivery: delivery_b,
+    };
+    router
+        .route_request(&req_b, "2027-01-01T10:00:00Z")
+        .expect("route B ok");
 
-    // Late answer is dropped
-    assert!(!router.orphan_tracker.accept_answer("req-orphan-1"));
+    // New prompt on thread-worker-1 cancels ONLY thread-worker-1's ask, NOT thread-worker-2's!
+    let cancelled = router
+        .orphan_tracker
+        .cancel_unanswered_before_next_prompt("thread-worker-1");
+    assert_eq!(cancelled, vec!["req-orphan-a".to_string()]);
+    assert!(router.orphan_tracker.is_cancelled("req-orphan-a"));
+    assert!(router.orphan_tracker.is_open("req-orphan-b"));
+
+    // Late answer for cancelled ask is dropped
+    assert!(
+        !router
+            .orphan_tracker
+            .accept_answer("req-orphan-a", "2027-01-01T10:05:00Z")
+    );
+
+    // Re-registering an already-cancelled request ID is rejected
+    assert_eq!(
+        router.route_request(&req_a, "2027-01-01T10:06:00Z"),
+        Err(RouterError::CancelledRequestId {
+            request_id: "req-orphan-a".to_string()
+        })
+    );
+
+    // Expired answer on thread-worker-2 is rejected (expiry is 15:00:00Z)
+    assert!(
+        !router
+            .orphan_tracker
+            .accept_answer("req-orphan-b", "2027-01-01T16:00:00Z")
+    );
+
+    // Routing an already-expired request is rejected
+    let expired_req = InteractionRequestV1 {
+        request_id: "req-expired-1".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Too late?".to_string(),
+        options: vec![],
+        delivery: base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker),
+    };
+    assert_eq!(
+        router.route_request(&expired_req, "2027-01-01T15:00:00Z"),
+        Err(RouterError::RequestExpired {
+            request_id: "req-expired-1".to_string()
+        })
+    );
 
     // Background turn permission request with no open user run returns Cancelled
     assert_eq!(
@@ -281,5 +367,60 @@ fn case_06_orphaned_asks_cancelled_and_background_permissions_cancelled() {
     assert_eq!(
         evaluate_background_permission(true),
         BackgroundPermissionOutcome::RouteToSink
+    );
+}
+
+#[test]
+fn case_07_schema_validator_parity_handled_before_accepted_and_strict_fields() {
+    // handledAt < transportAcceptedAt must be rejected
+    let mut delivery = base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker);
+    delivery.attempts = 1;
+    delivery.transport_accepted_at = Some("2027-01-01T10:05:00Z".to_string());
+    delivery.handled_at = Some("2027-01-01T10:02:00Z".to_string());
+    let wire = InteractionSinkV1 {
+        schema_version: INTERACTION_SINK_SCHEMA_VERSION.to_string(),
+        request_id: "req-order-1".to_string(),
+        kind: InteractionKind::Question,
+        routing: InteractionRouterConfig {
+            default_sink: "issue-tracker".to_string(),
+            fail_closed: true,
+            routes: vec![],
+        },
+        delivery,
+    };
+    let err =
+        validate_interaction_sink(&wire).expect_err("handledAt < transportAcceptedAt must fail");
+    assert!(
+        err.violations
+            .iter()
+            .any(|v| v.contains("handledAt must be >= transportAcceptedAt"))
+    );
+
+    // `failClosed: null` on a route must fail deserialization
+    let null_fail_closed = json!({
+        "kind": "approval",
+        "sink": "resource-broker",
+        "failClosed": null
+    });
+    assert!(
+        serde_json::from_value::<InteractionRouteV1>(null_fail_closed).is_err(),
+        "failClosed: null on route must be rejected"
+    );
+
+    // Missing required nullable `ownerThread` in DeliveryRecordV1 must fail deserialization
+    let missing_owner = json!({
+        "askerThread": "thread-worker-1",
+        "environment": "cluster-east",
+        "revision": 1,
+        "expiry": null,
+        "attempts": 0,
+        "transportAcceptedAt": null,
+        "handledAt": null,
+        "targetState": "active",
+        "settledAskerPolicy": "resume_asker"
+    });
+    assert!(
+        serde_json::from_value::<DeliveryRecordV1>(missing_owner).is_err(),
+        "missing nullable ownerThread must be rejected"
     );
 }

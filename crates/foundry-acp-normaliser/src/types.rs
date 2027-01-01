@@ -1,3 +1,6 @@
+use std::fmt;
+
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 /// Canonical schema version for `FailureEnvelopeV1`.
@@ -58,8 +61,8 @@ pub enum FailureCategory {
 }
 
 /// Canonical v1 failure envelope (`agent-foundry.failure-envelope.v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FailureEnvelopeV1 {
     pub schema_version: String,
     pub origin: FailureOrigin,
@@ -73,6 +76,144 @@ pub struct FailureEnvelopeV1 {
     pub reset_at: Option<String>,
     pub reason: String,
     pub bounded_stderr: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for FailureEnvelopeV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FailureEnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for FailureEnvelopeVisitor {
+            type Value = FailureEnvelopeV1;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a FailureEnvelopeV1 JSON object with all required fields")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut origin: Option<FailureOrigin> = None;
+                let mut stage: Option<FailureStage> = None;
+                let mut category: Option<FailureCategory> = None;
+                let mut turn_accepted: Option<bool> = None;
+                let mut retryable: Option<bool> = None;
+                let mut exit_code: Option<Option<i32>> = None;
+                let mut signal: Option<Option<String>> = None;
+                let mut http_status: Option<Option<u16>> = None;
+                let mut reset_at: Option<Option<String>> = None;
+                let mut reason: Option<String> = None;
+                let mut bounded_stderr: Option<Option<String>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "origin" => {
+                            if origin.is_some() {
+                                return Err(de::Error::duplicate_field("origin"));
+                            }
+                            origin = Some(map.next_value()?);
+                        }
+                        "stage" => {
+                            if stage.is_some() {
+                                return Err(de::Error::duplicate_field("stage"));
+                            }
+                            stage = Some(map.next_value()?);
+                        }
+                        "category" => {
+                            if category.is_some() {
+                                return Err(de::Error::duplicate_field("category"));
+                            }
+                            category = Some(map.next_value()?);
+                        }
+                        "turnAccepted" => {
+                            if turn_accepted.is_some() {
+                                return Err(de::Error::duplicate_field("turnAccepted"));
+                            }
+                            turn_accepted = Some(map.next_value()?);
+                        }
+                        "retryable" => {
+                            if retryable.is_some() {
+                                return Err(de::Error::duplicate_field("retryable"));
+                            }
+                            retryable = Some(map.next_value()?);
+                        }
+                        "exitCode" => {
+                            if exit_code.is_some() {
+                                return Err(de::Error::duplicate_field("exitCode"));
+                            }
+                            exit_code = Some(map.next_value()?);
+                        }
+                        "signal" => {
+                            if signal.is_some() {
+                                return Err(de::Error::duplicate_field("signal"));
+                            }
+                            signal = Some(map.next_value()?);
+                        }
+                        "httpStatus" => {
+                            if http_status.is_some() {
+                                return Err(de::Error::duplicate_field("httpStatus"));
+                            }
+                            http_status = Some(map.next_value()?);
+                        }
+                        "resetAt" => {
+                            if reset_at.is_some() {
+                                return Err(de::Error::duplicate_field("resetAt"));
+                            }
+                            reset_at = Some(map.next_value()?);
+                        }
+                        "reason" => {
+                            if reason.is_some() {
+                                return Err(de::Error::duplicate_field("reason"));
+                            }
+                            reason = Some(map.next_value()?);
+                        }
+                        "boundedStderr" => {
+                            if bounded_stderr.is_some() {
+                                return Err(de::Error::duplicate_field("boundedStderr"));
+                            }
+                            bounded_stderr = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unexpected field '{other}' in FailureEnvelopeV1"
+                            )));
+                        }
+                    }
+                }
+
+                Ok(FailureEnvelopeV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
+                    stage: stage.ok_or_else(|| de::Error::missing_field("stage"))?,
+                    category: category.ok_or_else(|| de::Error::missing_field("category"))?,
+                    turn_accepted: turn_accepted
+                        .ok_or_else(|| de::Error::missing_field("turnAccepted"))?,
+                    retryable: retryable.ok_or_else(|| de::Error::missing_field("retryable"))?,
+                    exit_code: exit_code.ok_or_else(|| de::Error::missing_field("exitCode"))?,
+                    signal: signal.ok_or_else(|| de::Error::missing_field("signal"))?,
+                    http_status: http_status
+                        .ok_or_else(|| de::Error::missing_field("httpStatus"))?,
+                    reset_at: reset_at.ok_or_else(|| de::Error::missing_field("resetAt"))?,
+                    reason: reason.ok_or_else(|| de::Error::missing_field("reason"))?,
+                    bounded_stderr: bounded_stderr
+                        .ok_or_else(|| de::Error::missing_field("boundedStderr"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(FailureEnvelopeVisitor)
+    }
 }
 
 impl FailureEnvelopeV1 {
@@ -129,8 +270,8 @@ pub enum AcpEventKind {
 }
 
 /// Redacted vendor extension telemetry attached to unrecognised or malformed frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VendorTelemetryV1 {
     pub vendor_prefix: String,
     pub frame_type: String,
@@ -141,9 +282,106 @@ pub struct VendorTelemetryV1 {
     pub byte_size: u64,
 }
 
+impl<'de> Deserialize<'de> for VendorTelemetryV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TelemetryVisitor;
+
+        impl<'de> Visitor<'de> for TelemetryVisitor {
+            type Value = VendorTelemetryV1;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a VendorTelemetryV1 JSON object with all required fields")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut vendor_prefix: Option<String> = None;
+                let mut frame_type: Option<String> = None;
+                let mut reason: Option<String> = None;
+                let mut validation_error: Option<Option<String>> = None;
+                let mut harness_name: Option<String> = None;
+                let mut session_id: Option<String> = None;
+                let mut byte_size: Option<u64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "vendorPrefix" => {
+                            if vendor_prefix.is_some() {
+                                return Err(de::Error::duplicate_field("vendorPrefix"));
+                            }
+                            vendor_prefix = Some(map.next_value()?);
+                        }
+                        "frameType" => {
+                            if frame_type.is_some() {
+                                return Err(de::Error::duplicate_field("frameType"));
+                            }
+                            frame_type = Some(map.next_value()?);
+                        }
+                        "reason" => {
+                            if reason.is_some() {
+                                return Err(de::Error::duplicate_field("reason"));
+                            }
+                            reason = Some(map.next_value()?);
+                        }
+                        "validationError" => {
+                            if validation_error.is_some() {
+                                return Err(de::Error::duplicate_field("validationError"));
+                            }
+                            validation_error = Some(map.next_value()?);
+                        }
+                        "harnessName" => {
+                            if harness_name.is_some() {
+                                return Err(de::Error::duplicate_field("harnessName"));
+                            }
+                            harness_name = Some(map.next_value()?);
+                        }
+                        "sessionId" => {
+                            if session_id.is_some() {
+                                return Err(de::Error::duplicate_field("sessionId"));
+                            }
+                            session_id = Some(map.next_value()?);
+                        }
+                        "byteSize" => {
+                            if byte_size.is_some() {
+                                return Err(de::Error::duplicate_field("byteSize"));
+                            }
+                            byte_size = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unexpected field '{other}' in VendorTelemetryV1"
+                            )));
+                        }
+                    }
+                }
+
+                Ok(VendorTelemetryV1 {
+                    vendor_prefix: vendor_prefix
+                        .ok_or_else(|| de::Error::missing_field("vendorPrefix"))?,
+                    frame_type: frame_type.ok_or_else(|| de::Error::missing_field("frameType"))?,
+                    reason: reason.ok_or_else(|| de::Error::missing_field("reason"))?,
+                    validation_error: validation_error
+                        .ok_or_else(|| de::Error::missing_field("validationError"))?,
+                    harness_name: harness_name
+                        .ok_or_else(|| de::Error::missing_field("harnessName"))?,
+                    session_id: session_id.ok_or_else(|| de::Error::missing_field("sessionId"))?,
+                    byte_size: byte_size.ok_or_else(|| de::Error::missing_field("byteSize"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(TelemetryVisitor)
+    }
+}
+
 /// Canonical normalised ACP event (`agent-foundry.acp-normalised-event.v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AcpNormalisedEventV1 {
     pub schema_version: String,
     pub event_id: String,
@@ -156,6 +394,136 @@ pub struct AcpNormalisedEventV1 {
     pub payload_truncated: bool,
     pub failure: Option<FailureEnvelopeV1>,
     pub telemetry: Option<VendorTelemetryV1>,
+}
+
+impl<'de> Deserialize<'de> for AcpNormalisedEventV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = AcpNormalisedEventV1;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an AcpNormalisedEventV1 JSON object with all required fields")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut event_id: Option<String> = None;
+                let mut event_kind: Option<AcpEventKind> = None;
+                let mut session_id: Option<String> = None;
+                let mut turn_id: Option<Option<String>> = None;
+                let mut occurred_at: Option<String> = None;
+                let mut harness_name: Option<String> = None;
+                let mut payload: Option<Option<String>> = None;
+                let mut payload_truncated: Option<bool> = None;
+                let mut failure: Option<Option<FailureEnvelopeV1>> = None;
+                let mut telemetry: Option<Option<VendorTelemetryV1>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schemaVersion" => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        "eventId" => {
+                            if event_id.is_some() {
+                                return Err(de::Error::duplicate_field("eventId"));
+                            }
+                            event_id = Some(map.next_value()?);
+                        }
+                        "eventKind" => {
+                            if event_kind.is_some() {
+                                return Err(de::Error::duplicate_field("eventKind"));
+                            }
+                            event_kind = Some(map.next_value()?);
+                        }
+                        "sessionId" => {
+                            if session_id.is_some() {
+                                return Err(de::Error::duplicate_field("sessionId"));
+                            }
+                            session_id = Some(map.next_value()?);
+                        }
+                        "turnId" => {
+                            if turn_id.is_some() {
+                                return Err(de::Error::duplicate_field("turnId"));
+                            }
+                            turn_id = Some(map.next_value()?);
+                        }
+                        "occurredAt" => {
+                            if occurred_at.is_some() {
+                                return Err(de::Error::duplicate_field("occurredAt"));
+                            }
+                            occurred_at = Some(map.next_value()?);
+                        }
+                        "harnessName" => {
+                            if harness_name.is_some() {
+                                return Err(de::Error::duplicate_field("harnessName"));
+                            }
+                            harness_name = Some(map.next_value()?);
+                        }
+                        "payload" => {
+                            if payload.is_some() {
+                                return Err(de::Error::duplicate_field("payload"));
+                            }
+                            payload = Some(map.next_value()?);
+                        }
+                        "payloadTruncated" => {
+                            if payload_truncated.is_some() {
+                                return Err(de::Error::duplicate_field("payloadTruncated"));
+                            }
+                            payload_truncated = Some(map.next_value()?);
+                        }
+                        "failure" => {
+                            if failure.is_some() {
+                                return Err(de::Error::duplicate_field("failure"));
+                            }
+                            failure = Some(map.next_value()?);
+                        }
+                        "telemetry" => {
+                            if telemetry.is_some() {
+                                return Err(de::Error::duplicate_field("telemetry"));
+                            }
+                            telemetry = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unexpected field '{other}' in AcpNormalisedEventV1"
+                            )));
+                        }
+                    }
+                }
+
+                Ok(AcpNormalisedEventV1 {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schemaVersion"))?,
+                    event_id: event_id.ok_or_else(|| de::Error::missing_field("eventId"))?,
+                    event_kind: event_kind.ok_or_else(|| de::Error::missing_field("eventKind"))?,
+                    session_id: session_id.ok_or_else(|| de::Error::missing_field("sessionId"))?,
+                    turn_id: turn_id.ok_or_else(|| de::Error::missing_field("turnId"))?,
+                    occurred_at: occurred_at
+                        .ok_or_else(|| de::Error::missing_field("occurredAt"))?,
+                    harness_name: harness_name
+                        .ok_or_else(|| de::Error::missing_field("harnessName"))?,
+                    payload: payload.ok_or_else(|| de::Error::missing_field("payload"))?,
+                    payload_truncated: payload_truncated
+                        .ok_or_else(|| de::Error::missing_field("payloadTruncated"))?,
+                    failure: failure.ok_or_else(|| de::Error::missing_field("failure"))?,
+                    telemetry: telemetry.ok_or_else(|| de::Error::missing_field("telemetry"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
 }
 
 /// Display mode for vendor extension frames in client UIs.

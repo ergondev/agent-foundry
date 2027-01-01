@@ -1,10 +1,17 @@
+use std::time::Instant;
+
 use foundry_acp_normaliser::{
-    AcpEventKind, AcpNormaliser, AgentLogEntry, AgentLogReader, AgentQuirkProfile,
-    EscalationAction, FailureCategory, FailureOrigin, FailureStage, InvalidArgumentAction,
-    MAX_BOUNDED_PAYLOAD_BYTES, NoopLogReader, NormaliserConfig, QuirkProfileRegistry, RawAcpFrame,
-    RecoveryLifecycleState, ResumeOutcome, VendorExtensionDisplayMode, ZeroOutputClassification,
-    normaliser::{classify_http_failure, classify_process_exit, classify_tool_exit},
-    validate_acp_normalised_event, validate_failure_envelope, validate_vendor_extension_display,
+    AcpEventKind, AcpNormalisedEventV1, AcpNormaliser, AgentLogEntry, AgentLogReader,
+    AgentQuirkProfile, EscalationAction, FailureCategory, FailureEnvelopeV1, FailureOrigin,
+    FailureStage, InvalidArgumentAction, MAX_BOUNDED_PAYLOAD_BYTES, NoopLogReader,
+    NormaliserConfig, QuirkProfileRegistry, RawAcpFrame, RecoveryLifecycleState, ResumeOutcome,
+    StdioFrame, StdioFrameReader, VendorExtensionDisplayMode, ZeroOutputClassification,
+    normaliser::{
+        classify_http_failure, classify_process_exit, classify_process_exit_with_acceptance,
+        classify_tool_exit,
+    },
+    redact_secrets, validate_acp_normalised_event, validate_failure_envelope,
+    validate_vendor_extension_display,
 };
 use serde_json::json;
 
@@ -84,10 +91,10 @@ fn case_01_known_unknown_and_malformed_vendor_frames_bounded_and_redacted() {
     assert_eq!(tel.byte_size, raw_big.len() as u64);
     validate_acp_normalised_event(&unknown).expect("unrecognised vendor event must validate");
 
-    // Malformed JSON -> vendor.extension.malformed with validationError
+    // Malformed JSON -> vendor.extension.malformed with validationError, frameType redacted
     let malformed = norm.ingest_vendor_frame(
         &RawAcpFrame {
-            method: "_vendor_codex_broken".to_string(),
+            method: "_vendor_codex_broken_sk-secret999".to_string(),
             raw_payload: "{not-valid-json".to_string(),
             turn_id: Some("turn-1".to_string()),
             tool_call_id: None,
@@ -96,18 +103,14 @@ fn case_01_known_unknown_and_malformed_vendor_frames_bounded_and_redacted() {
         3_000,
     );
     assert_eq!(malformed.event_kind, AcpEventKind::VendorExtensionMalformed);
-    assert!(
-        malformed
-            .telemetry
-            .as_ref()
-            .and_then(|t| t.validation_error.as_ref())
-            .is_some()
-    );
+    let mal_tel = malformed.telemetry.as_ref().expect("telemetry required");
+    assert!(mal_tel.validation_error.is_some());
+    assert!(!mal_tel.frame_type.contains("sk-secret999"));
     validate_acp_normalised_event(&malformed).expect("malformed vendor event must validate");
 }
 
 #[test]
-fn case_02_false_end_turn_promoted_via_log_reader() {
+fn case_02_false_end_turn_promoted_only_on_zero_output_and_empty_never_silent_success() {
     let mut norm = make_normaliser("claude");
     norm.start_turn("turn-2", "prompt-2", 1_000);
     let logs = StubLogReader {
@@ -126,6 +129,37 @@ fn case_02_false_end_turn_promoted_via_log_reader() {
     assert_eq!(fail.reset_at.as_deref(), Some("2027-01-01T10:05:00Z"));
     assert!(fail.retryable);
     validate_acp_normalised_event(&evt).expect("promoted failure must validate");
+
+    // ADR 4.2.1: If the turn DID produce a complete answer after a recovered 429,
+    // preserve the answer as turn.summary instead of overwriting with turn.failure.
+    norm.start_turn("turn-2b", "prompt-2b", 11_000);
+    let recovered = norm.handle_end_turn(
+        "turn-2b",
+        Some("Recovered and completed answer."),
+        "2027-01-01T10:00:20Z",
+        &logs,
+        20_000,
+    );
+    assert_eq!(recovered.event_kind, AcpEventKind::TurnSummary);
+    assert_eq!(
+        recovered.payload.as_deref(),
+        Some("Recovered and completed answer.")
+    );
+    validate_acp_normalised_event(&recovered).expect("recovered summary must validate");
+
+    // ADR 4.2.3: An empty end_turn with zero output and no log error must NEVER
+    // become a silent delivered turn.summary.
+    norm.start_turn("turn-2c", "prompt-2c", 21_000);
+    let empty_end = norm.handle_end_turn(
+        "turn-2c",
+        None,
+        "2027-01-01T10:00:30Z",
+        &NoopLogReader,
+        30_000,
+    );
+    assert_eq!(empty_end.event_kind, AcpEventKind::TurnFailure);
+    assert!(empty_end.failure.is_some());
+    validate_acp_normalised_event(&empty_end).expect("empty end_turn failure must validate");
 }
 
 #[test]
@@ -181,11 +215,17 @@ fn case_04_zero_output_turn_classification() {
 }
 
 #[test]
-fn case_05_agent_busy_bounded_backoff_remap_and_escalation() {
+fn case_05_agent_busy_per_request_backoff_remap_and_escalation() {
     let mut norm = make_normaliser("codex");
     let mut last_remapped = String::new();
     for expected_attempt in 1..=3 {
-        match norm.busy_backoff.on_agent_busy("req-42") {
+        // Passing either original or previously remapped ID resolves to "req-42"
+        let input_id = if expected_attempt == 1 {
+            "req-42"
+        } else {
+            last_remapped.as_str()
+        };
+        match norm.busy_backoff.on_agent_busy(input_id) {
             EscalationAction::RetryAfterMs {
                 remapped_request_id,
                 delay_ms,
@@ -204,7 +244,13 @@ fn case_05_agent_busy_bounded_backoff_remap_and_escalation() {
     }
     assert_ne!(last_remapped, "req-42");
 
-    match norm.busy_backoff.on_agent_busy("req-42") {
+    // Exhausting req-42 does NOT exhaust an independent req-99
+    match norm.busy_backoff.on_agent_busy("req-99") {
+        EscalationAction::RetryAfterMs { attempt, .. } => assert_eq!(attempt, 1),
+        other => panic!("independent request must start at attempt 1, got {other:?}"),
+    }
+
+    match norm.busy_backoff.on_agent_busy(&last_remapped) {
         EscalationAction::CancelThenTerminate { reason } => {
             assert!(reason.contains("bounded retry limit"));
         }
@@ -213,7 +259,7 @@ fn case_05_agent_busy_bounded_backoff_remap_and_escalation() {
 }
 
 #[test]
-fn case_06_session_resume_fencing_pending_timeout_and_late_reply() {
+fn case_06_session_resume_fencing_pending_timeout_and_direct_reply_timeout() {
     let mut norm = make_normaliser("claude");
 
     // Reject pending:* locally
@@ -243,8 +289,20 @@ fn case_06_session_resume_fencing_pending_timeout_and_late_reply() {
 
     // Late reply for timed-out attempt is dropped
     assert_eq!(
-        norm.handle_resume_reply(attempt_id),
+        norm.handle_resume_reply(attempt_id, 56_000),
         ResumeOutcome::DroppedLateReply { attempt_id }
+    );
+
+    // Direct timeout enforcement inside handle_resume_reply even without polling check_resume_timeout
+    let attempt_2 = match norm.begin_session_resume("sess-real-02", 100_000) {
+        ResumeOutcome::Accepted { attempt_id } => attempt_id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    assert_eq!(
+        norm.handle_resume_reply(attempt_2, 145_000),
+        ResumeOutcome::DroppedLateReply {
+            attempt_id: attempt_2
+        }
     );
 }
 
@@ -254,7 +312,7 @@ fn case_07_quota_exhausted_vs_rate_limit_classification() {
         429,
         false,
         Some("2027-01-01T11:00:00Z".to_string()),
-        "throttled",
+        "Quota exceeded: requests per minute limit reached",
         FailureStage::MidStream,
         true,
     );
@@ -273,10 +331,25 @@ fn case_07_quota_exhausted_vs_rate_limit_classification() {
     assert_eq!(quota.category, FailureCategory::QuotaExhausted);
     assert!(!quota.retryable);
     validate_failure_envelope(&quota).unwrap();
+
+    // Quota exhaustion without HTTP status code -> quota_exhausted (not protocol_error)
+    let mut norm = make_normaliser("codex");
+    let no_http = norm.promote_jsonrpc_error(
+        -32603,
+        "Internal error",
+        Some(&json!({ "detail": "insufficient_quota: billing quota reached" })),
+        Some("turn-7".to_string()),
+        "2027-01-01T10:01:00Z",
+    );
+    let fail = no_http.failure.as_ref().unwrap();
+    assert_eq!(fail.category, FailureCategory::QuotaExhausted);
+    assert!(!fail.retryable);
+    assert_eq!(fail.http_status, None);
+    validate_acp_normalised_event(&no_http).unwrap();
 }
 
 #[test]
-fn case_08_mid_stream_invalid_argument_400_recovery_vs_pre_model_failure() {
+fn case_08_mid_stream_invalid_argument_400_recovery_terminal_and_cancel_guards() {
     // Pre-model 400 with no output or tool calls -> honest failure
     let mut pre = make_normaliser("antigravity");
     pre.start_turn("turn-8a", "prompt-8a", 1_000);
@@ -290,7 +363,37 @@ fn case_08_mid_stream_invalid_argument_400_recovery_vs_pre_model_failure() {
         other => panic!("expected SurfaceFailure on pre-model 400, got {other:?}"),
     }
 
-    // Mid-stream 400 after tool calls -> suppress poison chunk and continue once
+    // Mid-stream 400 with terminal error classes must NEVER be suppressed
+    let mut term = make_normaliser("antigravity");
+    term.start_turn("turn-8t", "prompt-8t", 1_000);
+    term.mark_tool_call_finished("tool-t1", 2_000);
+    for terminal_msg in [
+        "context length exceeded for model",
+        "invalid_request_error: bad schema",
+        "content_policy violation detected",
+        "authentication failed",
+        "billing account disabled",
+    ] {
+        assert!(
+            matches!(
+                term.handle_invalid_argument_400(terminal_msg),
+                InvalidArgumentAction::SurfaceFailure(_)
+            ),
+            "terminal 400 '{terminal_msg}' must never be suppressed"
+        );
+    }
+
+    // Cancelled turn must NEVER be continued even on transient 400
+    let mut cancelled = make_normaliser("antigravity");
+    cancelled.start_turn("turn-8c", "prompt-8c", 1_000);
+    cancelled.mark_tool_call_finished("tool-c1", 2_000);
+    cancelled.mark_cancelled_or_steered();
+    assert!(matches!(
+        cancelled.handle_invalid_argument_400("INVALID_ARGUMENT: transient stream chunk"),
+        InvalidArgumentAction::SurfaceFailure(_)
+    ));
+
+    // Mid-stream transient 400 after tool calls -> suppress poison chunk and continue once
     let mut mid = make_normaliser("antigravity");
     mid.start_turn("turn-8b", "prompt-8b", 1_000);
     mid.mark_tool_call_finished("tool-1", 2_000);
@@ -300,13 +403,13 @@ fn case_08_mid_stream_invalid_argument_400_recovery_vs_pre_model_failure() {
     );
     // Second 400 in same turn surfaces honest failure
     assert!(matches!(
-        mid.handle_invalid_argument_400("INVALID_ARGUMENT: repeated"),
+        mid.handle_invalid_argument_400("INVALID_ARGUMENT: transient stream chunk"),
         InvalidArgumentAction::SurfaceFailure(_)
     ));
 }
 
 #[test]
-fn case_09_keepalive_30s_and_late_tool_update_fencing() {
+fn case_09_keepalive_stops_after_end_turn_and_tool_fence_survives_turns() {
     let mut norm = make_normaliser("codex");
     norm.start_turn("turn-9", "prompt-9", 1_000);
 
@@ -328,27 +431,64 @@ fn case_09_keepalive_30s_and_late_tool_update_fencing() {
         norm.ingest_tool_update("tc-100", "late stdout", "2027-01-01T10:00:33Z", 33_000)
             .is_none()
     );
-    // Unfinished tool call still emits tool.trace
+    // Unfinished tool call still emits tool.trace with secrets redacted
     let live = norm
-        .ingest_tool_update("tc-101", "running", "2027-01-01T10:00:34Z", 34_000)
+        .ingest_tool_update(
+            "tc-101",
+            "running with api_key=\"secret-999\"",
+            "2027-01-01T10:00:34Z",
+            34_000,
+        )
         .expect("live tool call must emit");
     assert_eq!(live.event_kind, AcpEventKind::ToolTrace);
+    assert!(!live.payload.as_deref().unwrap().contains("secret-999"));
     validate_acp_normalised_event(&live).unwrap();
+
+    // End turn -> keepalives must STOP
+    let summary = norm.handle_end_turn(
+        "turn-9",
+        Some("Done"),
+        "2027-01-01T10:00:35Z",
+        &NoopLogReader,
+        35_000,
+    );
+    assert_eq!(summary.event_kind, AcpEventKind::TurnSummary);
+    assert!(
+        norm.poll_keepalive(100_000, "2027-01-01T10:01:40Z")
+            .is_none(),
+        "keepalives must stop after end_turn"
+    );
+
+    // Start turn 2 -> finished tool fence from turn 1 must STILL block late updates
+    norm.start_turn("turn-9b", "prompt-9b", 101_000);
+    assert!(
+        norm.ingest_tool_update(
+            "tc-100",
+            "very late stdout",
+            "2027-01-01T10:01:42Z",
+            102_000
+        )
+        .is_none(),
+        "completed tool fence must survive start_turn"
+    );
 }
 
 #[test]
-fn case_10_process_end_answers_each_open_prompt_once_and_preserves_post_output() {
+fn case_10_process_end_answers_only_open_prompts_and_respawn_resets_answered() {
     let mut norm = make_normaliser("codex");
-    norm.start_turn("turn-10", "prompt-10", 1_000);
+    // Turn 1 completes cleanly via end_turn -> removed from open_prompts
+    norm.start_turn("turn-10a", "prompt-10a", 1_000);
     let summary = norm.handle_end_turn(
-        "turn-10",
+        "turn-10a",
         Some("Final answer delivered."),
         "2027-01-01T10:01:00Z",
         &NoopLogReader,
         5_000,
     );
     assert_eq!(summary.event_kind, AcpEventKind::TurnSummary);
+    validate_acp_normalised_event(&summary).unwrap();
 
+    // Late transport failure after delivered turn records PostOutput
     let late = norm.record_late_transport_failure("broken pipe", "2027-01-01T10:01:01Z");
     assert_eq!(
         late.failure.as_ref().unwrap().stage,
@@ -356,24 +496,49 @@ fn case_10_process_end_answers_each_open_prompt_once_and_preserves_post_output()
     );
     validate_acp_normalised_event(&late).unwrap();
 
+    // Turn 2 starts and is still open when process dies
+    norm.start_turn("turn-10b", "prompt-10b", 6_000);
+    norm.record_assistant_output(12, 6_500);
     let first_end = norm.on_process_end(Some(1), None, Some("broken pipe"));
     assert_eq!(first_end.len(), 1);
-    assert_eq!(first_end[0].prompt_id, "prompt-10");
-    assert_eq!(first_end[0].failure.stage, FailureStage::PostOutput);
+    assert_eq!(first_end[0].prompt_id, "prompt-10b");
+    assert_eq!(first_end[0].failure.stage, FailureStage::MidStream);
+    validate_failure_envelope(&first_end[0].failure).unwrap();
 
     // Calling on_process_end again does not double-answer
     let second_end = norm.on_process_end(Some(1), None, None);
     assert!(second_end.is_empty());
+
+    // After process respawn, reset_for_respawn clears answered_prompts so reused IDs work
+    norm.reset_for_respawn();
+    norm.start_turn("turn-10c", "prompt-10b", 10_000);
+    let after_respawn = norm.on_process_end(Some(1), None, Some("crash after respawn"));
+    assert_eq!(after_respawn.len(), 1);
+    assert_eq!(after_respawn[0].prompt_id, "prompt-10b");
 }
 
 #[test]
-fn case_11_exit_64_vs_tool_exit_1_vs_sqlite_busy_vs_oom_kill() {
-    let exit64 = classify_process_exit(Some(64), None, Some("bad flags"), false);
-    assert_eq!(exit64.origin, FailureOrigin::Launcher);
-    assert_eq!(exit64.stage, FailureStage::PreStart);
-    assert_eq!(exit64.category, FailureCategory::LaunchFailure);
-    assert!(!exit64.turn_accepted);
-    validate_failure_envelope(&exit64).unwrap();
+fn case_11_exit_64_pre_vs_mid_stream_and_exact_oom_detection() {
+    // Pre-start exit 64
+    let exit64_pre = classify_process_exit(Some(64), None, Some("bad flags"), false);
+    assert_eq!(exit64_pre.origin, FailureOrigin::Launcher);
+    assert_eq!(exit64_pre.stage, FailureStage::PreStart);
+    assert_eq!(exit64_pre.category, FailureCategory::LaunchFailure);
+    assert!(!exit64_pre.turn_accepted);
+    validate_failure_envelope(&exit64_pre).unwrap();
+
+    // Exit 64 AFTER turn already accepted / tool call ran -> MidStream, turnAccepted: true
+    let exit64_mid = classify_process_exit_with_acceptance(
+        Some(64),
+        None,
+        Some("subcommand exited 64"),
+        false,
+        true,
+    );
+    assert_eq!(exit64_mid.stage, FailureStage::MidStream);
+    assert!(exit64_mid.turn_accepted);
+    assert_eq!(exit64_mid.category, FailureCategory::ProcessExit);
+    validate_failure_envelope(&exit64_mid).unwrap();
 
     let tool1 = classify_tool_exit(1, Some("grep: no matches"));
     assert_eq!(tool1.origin, FailureOrigin::Tool);
@@ -385,6 +550,29 @@ fn case_11_exit_64_vs_tool_exit_1_vs_sqlite_busy_vs_oom_kill() {
     assert_eq!(sqlite.category, FailureCategory::SqliteBusy);
     assert!(sqlite.retryable);
     validate_failure_envelope(&sqlite).unwrap();
+
+    // OOM false positives ("no room left", "zoom failed") MUST NOT be OOM
+    for non_oom in ["no room left on device", "zoom failed to connect"] {
+        let env = classify_process_exit(Some(1), None, Some(non_oom), false);
+        assert_ne!(
+            env.category,
+            FailureCategory::OomKill,
+            "'{non_oom}' must not be classified as OOM"
+        );
+        validate_failure_envelope(&env).unwrap();
+    }
+
+    // Genuine OOM markers
+    for oom_stderr in [
+        "Killed: out of memory",
+        "container OOMKilled",
+        "cgroup oom-kill triggered",
+        "fatal: oom detected",
+    ] {
+        let env = classify_process_exit(Some(1), None, Some(oom_stderr), false);
+        assert_eq!(env.category, FailureCategory::OomKill);
+        validate_failure_envelope(&env).unwrap();
+    }
 
     let oom = classify_process_exit(Some(137), Some("SIGKILL"), Some("Killed"), false);
     assert_eq!(oom.origin, FailureOrigin::Host);
@@ -411,7 +599,7 @@ fn case_12_unknown_start_outcome_32054_never_auto_resent() {
 }
 
 #[test]
-fn case_13_single_recovery_owner_and_lifecycle_transitions() {
+fn case_13_single_recovery_owner_lifecycle_and_release() {
     let mut norm = make_normaliser("grok");
     norm.recovery_guard
         .claim_owner(FailureCategory::RateLimit, "supervisor-a")
@@ -450,16 +638,25 @@ fn case_13_single_recovery_owner_and_lifecycle_transitions() {
         .expect("scheduled -> started must succeed");
     assert_eq!(state, RecoveryLifecycleState::RecoveryStarted);
 
-    // Second transition from terminal state is rejected
+    // Reclaiming after terminal state without release/reset is rejected
     assert!(
         norm.recovery_guard
-            .finish_recovery(
-                FailureCategory::RateLimit,
-                "supervisor-a",
-                RecoveryLifecycleState::RecoveryFailed
-            )
+            .claim_owner(FailureCategory::RateLimit, "supervisor-a")
             .is_err()
     );
+
+    // Releasing by wrong owner fails; releasing by owner succeeds and allows fresh claim
+    assert!(
+        norm.recovery_guard
+            .release_owner(FailureCategory::RateLimit, "supervisor-b")
+            .is_err()
+    );
+    norm.recovery_guard
+        .release_owner(FailureCategory::RateLimit, "supervisor-a")
+        .expect("owner release must succeed");
+    norm.recovery_guard
+        .claim_owner(FailureCategory::RateLimit, "supervisor-b")
+        .expect("fresh claim after release must succeed");
 }
 
 #[test]
@@ -495,5 +692,229 @@ fn case_14_vendor_extension_display_modes_and_quirk_profile_registry() {
     assert_eq!(
         registry.resolve("unknown-future-agent"),
         AgentQuirkProfile::generic()
+    );
+}
+
+#[test]
+fn case_15_secret_redaction_completeness_no_over_redaction_and_linear_time() {
+    // Word-boundary guard: "task-runner" must NOT be mangled!
+    assert_eq!(redact_secrets("task-runner started"), "task-runner started");
+    assert_eq!(redact_secrets("disk-cache ok"), "disk-cache ok");
+
+    // All required secret patterns
+    let sample = concat!(
+        r#"{"password": "p1", "api_key": "k1", "apiKey": "k2", "token": "t1", "secret": "s1"} "#,
+        "Cookie: sid=abc123; theme=dark\n",
+        "Set-Cookie: session=xyz789; HttpOnly\n",
+        "Authorization: bearer   multi-space-tok ",
+        "url=https://alice:hunter2@db.example.com/app ",
+        "sk_live_1111 sk_test_2222 glpat-3333 ",
+        "refresh_token=rt4444 access_token=at5555 ",
+        "ghp_6666 gho_7777 AIzaSy8888 ",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+    );
+    let redacted = redact_secrets(sample);
+    for leaked in [
+        "p1",
+        "k1",
+        "k2",
+        "t1",
+        "s1",
+        "sid=abc123",
+        "session=xyz789",
+        "multi-space-tok",
+        "alice:hunter2",
+        "sk_live_1111",
+        "sk_test_2222",
+        "glpat-3333",
+        "rt4444",
+        "at5555",
+        "ghp_6666",
+        "gho_7777",
+        "AIzaSy8888",
+        "MIIEowIBAAKCAQEA",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "secret '{leaked}' leaked in redacted output: {redacted}"
+        );
+    }
+    assert!(redacted.contains("https://[REDACTED]@db.example.com/app"));
+
+    // O(n) DoS regression: 256 KiB of repeated "sk-a " must finish in < 50 ms even in debug builds
+    let dos_input = "sk-a ".repeat(52_428); // ~262 KiB
+    let t0 = Instant::now();
+    let dos_out = redact_secrets(&dos_input);
+    let elapsed = t0.elapsed();
+    assert!(!dos_out.contains("sk-a"));
+    assert!(
+        elapsed.as_millis() < 50,
+        "O(n) redactor took {} ms on 256 KiB input (must be < 50 ms)",
+        elapsed.as_millis()
+    );
+}
+
+#[test]
+fn case_16_normaliser_always_emits_validator_valid_events() {
+    let mut norm = make_normaliser("codex");
+
+    // Overlong reason (> 8192 chars), httpStatus 0, unparseable resetAt
+    let huge_reason = "x".repeat(20_000);
+    let evt1 = norm.promote_jsonrpc_error(
+        -32603,
+        "Internal error",
+        Some(&json!({
+            "detail": huge_reason,
+            "httpStatus": 0,
+            "resetAt": "in 5 minutes",
+        })),
+        Some("turn-16".to_string()),
+        "2027-01-01T10:00:00Z",
+    );
+    let f1 = evt1.failure.as_ref().unwrap();
+    assert_eq!(f1.http_status, None);
+    assert_eq!(f1.reset_at, None);
+    assert!(f1.reason.chars().count() <= 8192);
+    validate_acp_normalised_event(&evt1).expect("overlong/status0/bad-reset event must validate");
+
+    // Empty reason falls back to non-empty string
+    let evt2 = norm.promote_jsonrpc_error(
+        -32603,
+        "   ",
+        None,
+        Some("turn-16".to_string()),
+        "2027-01-01T10:00:01Z",
+    );
+    assert!(!evt2.failure.as_ref().unwrap().reason.trim().is_empty());
+    validate_acp_normalised_event(&evt2).expect("empty-reason fallback must validate");
+
+    // Empty and overlong vendor method names produce validator-valid events
+    for method in ["", &"m".repeat(500)] {
+        let evt = norm.ingest_vendor_frame(
+            &RawAcpFrame {
+                method: method.to_string(),
+                raw_payload: r#"{"ok":true}"#.to_string(),
+                turn_id: Some("turn-16".to_string()),
+                tool_call_id: None,
+                occurred_at: "2027-01-01T10:00:02Z".to_string(),
+            },
+            2_000,
+        );
+        validate_acp_normalised_event(&evt).expect("empty/overlong vendor method must validate");
+    }
+}
+
+#[test]
+fn case_17_adr_typed_vendor_frames_and_stdio_frame_reader() {
+    let mut norm = make_normaliser("codex");
+
+    // _zcode_turn_summary -> turn.summary (ADR 4.1)
+    let zcode = norm.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_zcode_turn_summary".to_string(),
+            raw_payload: r#"{"summary":"All checks green"}"#.to_string(),
+            turn_id: Some("turn-17".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:00Z".to_string(),
+        },
+        1_000,
+    );
+    assert_eq!(zcode.event_kind, AcpEventKind::TurnSummary);
+    validate_acp_normalised_event(&zcode).unwrap();
+
+    // Known vendor progress, usage, limit frames
+    for (method, expected_kind) in [
+        ("_vendor_codex_turn_progress", AcpEventKind::TurnProgress),
+        ("_vendor_codex_model_usage", AcpEventKind::ModelUsage),
+        ("_vendor_codex_turn_limit", AcpEventKind::TurnLimit),
+    ] {
+        let evt = norm.ingest_vendor_frame(
+            &RawAcpFrame {
+                method: method.to_string(),
+                raw_payload: r#"{"tokens":123}"#.to_string(),
+                turn_id: Some("turn-17".to_string()),
+                tool_call_id: None,
+                occurred_at: "2027-01-01T10:00:01Z".to_string(),
+            },
+            2_000,
+        );
+        assert_eq!(evt.event_kind, expected_kind);
+        validate_acp_normalised_event(&evt).unwrap();
+    }
+
+    // ADR 4.2.9: StdioFrameReader bounded framing, oversized line recovery, EOF partial-line drain
+    let mut reader = StdioFrameReader::new(64, 128);
+    let oversized = format!("{}\n{{\"ok\":1}}\n{{\"partial\":true}}", "a".repeat(200));
+    let frames = reader.push_stdout(oversized.as_bytes());
+    assert_eq!(frames.len(), 2);
+    assert!(matches!(frames[0], StdioFrame::OversizedLine { .. }));
+    assert_eq!(frames[1], StdioFrame::Line(r#"{"ok":1}"#.to_string()));
+
+    reader.push_stderr(b"warn: Bearer leaked-tok-999\n");
+    let drain = reader.finish_eof();
+    assert_eq!(
+        drain.trailing_frame,
+        Some(StdioFrame::Line(r#"{"partial":true}"#.to_string()))
+    );
+    let stderr_str = drain.bounded_stderr.expect("stderr must be drained");
+    assert!(!stderr_str.contains("leaked-tok-999"));
+}
+
+#[test]
+fn case_18_strict_deserialization_parity_missing_nullable_fields() {
+    // Missing required nullable `exitCode` in FailureEnvelopeV1 must fail deserialization
+    let missing_exit_code = json!({
+        "schemaVersion": "agent-foundry.failure-envelope.v1",
+        "origin": "provider",
+        "stage": "mid_stream",
+        "category": "rate_limit",
+        "turnAccepted": true,
+        "retryable": true,
+        "signal": null,
+        "httpStatus": 429,
+        "resetAt": "2027-01-01T12:00:00Z",
+        "reason": "throttled",
+        "boundedStderr": null
+    });
+    assert!(
+        serde_json::from_value::<FailureEnvelopeV1>(missing_exit_code).is_err(),
+        "missing nullable exitCode must be rejected"
+    );
+
+    // Missing required nullable `turnId` in AcpNormalisedEventV1 must fail deserialization
+    let missing_turn_id = json!({
+        "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+        "eventId": "evt-1",
+        "eventKind": "turn.summary",
+        "sessionId": "sess-1",
+        "occurredAt": "2027-01-01T10:00:00Z",
+        "harnessName": "codex",
+        "payload": "ok",
+        "payloadTruncated": false,
+        "failure": null,
+        "telemetry": null
+    });
+    assert!(
+        serde_json::from_value::<AcpNormalisedEventV1>(missing_turn_id).is_err(),
+        "missing nullable turnId must be rejected"
+    );
+
+    // Non-vendor event with junk telemetry object must fail deserialization
+    let junk_telemetry = json!({
+        "schemaVersion": "agent-foundry.acp-normalised-event.v1",
+        "eventId": "evt-2",
+        "eventKind": "turn.summary",
+        "sessionId": "sess-1",
+        "turnId": "turn-1",
+        "occurredAt": "2027-01-01T10:00:00Z",
+        "harnessName": "codex",
+        "payload": "ok",
+        "payloadTruncated": false,
+        "failure": null,
+        "telemetry": { "junk": 1 }
+    });
+    assert!(
+        serde_json::from_value::<AcpNormalisedEventV1>(junk_telemetry).is_err(),
+        "junk telemetry object on non-vendor event must be rejected"
     );
 }

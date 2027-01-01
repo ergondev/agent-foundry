@@ -6,6 +6,7 @@ use crate::types::{
     DeliveryRecordV1, InteractionOptionV1, InteractionRequestV1, InteractionRouterConfig,
     SettledAskerPolicy, TargetThreadState,
 };
+use crate::validate::parse_rfc3339_utc;
 
 /// Result of sink transport acceptance (explicitly distinct from recipient handling).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,13 +27,17 @@ pub enum RouterError {
     },
     #[error("settled asker '{asker}' requires ownerThread under reassign_to_owner policy")]
     MissingOwnerForReassign { asker: String },
+    #[error("request '{request_id}' was previously cancelled and cannot be re-registered")]
+    CancelledRequestId { request_id: String },
+    #[error("request '{request_id}' has already expired")]
+    RequestExpired { request_id: String },
 }
 
 /// Errors returned by exact `oneOf` answer mapping.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AnswerMappingError {
-    #[error("answer '{answer}' does not exactly match any declared oneOf option")]
-    NoExactMatch { answer: String },
+    #[error("answer does not exactly match any declared oneOf option")]
+    NoExactMatch,
     #[error("negative or ambiguous free-text answer rejected without fuzzy matching")]
     NegativeAnswerRejected,
 }
@@ -44,6 +49,7 @@ pub trait InteractionSink {
     fn dispatch(
         &mut self,
         request: &InteractionRequestV1,
+        effective_target_thread: &str,
         now_rfc3339: &str,
     ) -> Result<SinkAcceptance, String>;
 }
@@ -82,6 +88,8 @@ pub const fn evaluate_background_permission(
 /// Maps a raw answer strictly against `options` (`oneOf`), preserving exact
 /// option IDs and never fuzzy-matching negative answers (such as `"no"`,
 /// `"cancel"`, `"reject"`, `"deny"`, `"skip"`).
+///
+/// Raw user answer text is never echoed in the returned error.
 pub fn map_exact_one_of_answer<'a>(
     options: &'a [InteractionOptionV1],
     raw_answer: &str,
@@ -98,53 +106,101 @@ pub fn map_exact_one_of_answer<'a>(
         return Err(AnswerMappingError::NegativeAnswerRejected);
     }
 
-    Err(AnswerMappingError::NoExactMatch {
-        answer: raw_answer.to_string(),
-    })
+    Err(AnswerMappingError::NoExactMatch)
 }
 
-/// Tracks open asks per thread so unanswered asks are cancelled before the next
-/// prompt and late answers for cancelled asks are dropped.
+#[derive(Debug, Clone)]
+struct OpenAskRecord {
+    thread_id: String,
+    expiry: Option<String>,
+}
+
+/// Tracks open asks **per thread** so unanswered asks on one thread are
+/// cancelled before that thread's next prompt without affecting other threads,
+/// cancelled request IDs cannot be re-registered, and expired or late answers
+/// are rejected.
 #[derive(Debug, Default, Clone)]
 pub struct OrphanedAskTracker {
-    open_asks: BTreeSet<String>,
+    open_asks: BTreeMap<String, OpenAskRecord>,
     cancelled_asks: BTreeSet<String>,
 }
 
 impl OrphanedAskTracker {
-    pub fn register_ask(&mut self, request_id: impl Into<String>) {
+    /// Registers an open ask for `thread_id` with an optional RFC 3339 `expiry`.
+    /// Rejects re-registering an already-cancelled `request_id`.
+    pub fn register_ask(
+        &mut self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+        expiry: Option<String>,
+    ) -> Result<(), RouterError> {
         let id = request_id.into();
-        self.cancelled_asks.remove(&id);
-        self.open_asks.insert(id);
+        if self.cancelled_asks.contains(&id) {
+            return Err(RouterError::CancelledRequestId { request_id: id });
+        }
+        self.open_asks.insert(
+            id,
+            OpenAskRecord {
+                thread_id: thread_id.into(),
+                expiry,
+            },
+        );
+        Ok(())
     }
 
-    /// Cancels all currently unanswered asks before dispatching a new prompt
-    /// and returns the list of cancelled request IDs.
-    pub fn cancel_unanswered_before_next_prompt(&mut self) -> Vec<String> {
-        let cancelled: Vec<String> = self.open_asks.iter().cloned().collect();
+    /// Cancels all currently unanswered asks scoped to `thread_id` before
+    /// dispatching a new prompt on that thread, leaving other threads' asks
+    /// untouched. Returns the list of cancelled request IDs.
+    pub fn cancel_unanswered_before_next_prompt(&mut self, thread_id: &str) -> Vec<String> {
+        let cancelled: Vec<String> = self
+            .open_asks
+            .iter()
+            .filter(|(_, rec)| rec.thread_id == thread_id)
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in &cancelled {
+            self.open_asks.remove(id);
             self.cancelled_asks.insert(id.clone());
         }
-        self.open_asks.clear();
         cancelled
     }
 
-    /// Attempts to accept an incoming answer for `request_id`.
-    /// Returns `true` if the ask was open (and closes it), or `false` if the
-    /// ask was already cancelled/orphaned (dropping the late answer).
-    pub fn accept_answer(&mut self, request_id: &str) -> bool {
+    /// Attempts to accept an incoming answer for `request_id` at `now_rfc3339`.
+    /// Returns `true` if the ask was open and not expired (and closes it), or
+    /// `false` if the ask was already cancelled, unknown, or expired.
+    pub fn accept_answer(&mut self, request_id: &str, now_rfc3339: &str) -> bool {
         if self.cancelled_asks.contains(request_id) {
             return false;
         }
-        self.open_asks.remove(request_id)
+        let Some(rec) = self.open_asks.get(request_id) else {
+            return false;
+        };
+        if let Some(exp) = &rec.expiry
+            && is_expired(exp, now_rfc3339)
+        {
+            self.open_asks.remove(request_id);
+            self.cancelled_asks.insert(request_id.to_string());
+            return false;
+        }
+        self.open_asks.remove(request_id).is_some()
     }
 
     pub fn is_open(&self, request_id: &str) -> bool {
-        self.open_asks.contains(request_id)
+        self.open_asks.contains_key(request_id)
     }
 
     pub fn is_cancelled(&self, request_id: &str) -> bool {
         self.cancelled_asks.contains(request_id)
+    }
+}
+
+fn is_expired(expiry_rfc3339: &str, now_rfc3339: &str) -> bool {
+    match (
+        parse_rfc3339_utc(expiry_rfc3339),
+        parse_rfc3339_utc(now_rfc3339),
+    ) {
+        (Some(t_exp), Some(t_now)) => t_now >= t_exp,
+        _ => false,
     }
 }
 
@@ -171,13 +227,26 @@ impl InteractionRouter {
     }
 
     /// Resolves the target thread according to `target_state` and
-    /// `settled_asker_policy`, selects the configured sink, and dispatches
-    /// fail-closed when `fail_closed = true`.
+    /// `settled_asker_policy`, enforces expiry and cancelled-ID guards, selects
+    /// the configured sink, and dispatches fail-closed when `fail_closed = true`.
     pub fn route_request(
         &mut self,
         request: &InteractionRequestV1,
         now_rfc3339: &str,
     ) -> Result<RouteDecision, RouterError> {
+        if self.orphan_tracker.is_cancelled(&request.request_id) {
+            return Err(RouterError::CancelledRequestId {
+                request_id: request.request_id.clone(),
+            });
+        }
+        if let Some(exp) = &request.delivery.expiry
+            && is_expired(exp, now_rfc3339)
+        {
+            return Err(RouterError::RequestExpired {
+                request_id: request.request_id.clone(),
+            });
+        }
+
         let effective_target_thread = match request.delivery.target_state {
             TargetThreadState::Active => request.delivery.asker_thread.clone(),
             TargetThreadState::Settled => match request.delivery.settled_asker_policy {
@@ -233,11 +302,11 @@ impl InteractionRouter {
                     sink: chosen_sink.clone(),
                 })?;
 
-        let acceptance =
-            sink.dispatch(request, now_rfc3339)
-                .map_err(|_| RouterError::SinkUnavailable {
-                    sink: chosen_sink.clone(),
-                })?;
+        let acceptance = sink
+            .dispatch(request, &effective_target_thread, now_rfc3339)
+            .map_err(|_| RouterError::SinkUnavailable {
+                sink: chosen_sink.clone(),
+            })?;
 
         let mut delivery = request.delivery.clone();
         delivery.attempts = delivery.attempts.saturating_add(1);
@@ -245,7 +314,11 @@ impl InteractionRouter {
         // Transport acceptance does NOT imply recipient handling.
         delivery.handled_at = None;
 
-        self.orphan_tracker.register_ask(request.request_id.clone());
+        self.orphan_tracker.register_ask(
+            effective_target_thread.clone(),
+            request.request_id.clone(),
+            delivery.expiry.clone(),
+        )?;
 
         Ok(RouteDecision {
             sink_name: acceptance.sink_name,

@@ -8,9 +8,10 @@ pub mod types;
 pub mod validate;
 
 pub use normaliser::{
-    AcpNormaliser, AgentLogEntry, AgentLogReader, BusyBackoffState, EscalationAction,
-    InvalidArgumentAction, NoopLogReader, NormaliserConfig, PromptOutcome, RawAcpFrame,
-    RecoveryOwnerGuard, ResumeAttempt, ResumeOutcome, TurnContext, ZeroOutputClassification,
+    AcpNormaliser, AgentLogEntry, AgentLogReader, BusyBackoffState, DEFAULT_MAX_STDIO_LINE_BYTES,
+    EscalationAction, InvalidArgumentAction, NoopLogReader, NormaliserConfig, PromptOutcome,
+    RawAcpFrame, RecoveryOwnerGuard, ResumeAttempt, ResumeOutcome, StdioEofDrain, StdioFrame,
+    StdioFrameReader, TurnContext, ZeroOutputClassification,
 };
 pub use profiles::{AgentQuirkProfile, QuirkProfileRegistry};
 pub use types::{
@@ -21,6 +22,7 @@ pub use types::{
     VendorExtensionDisplayV1, VendorTelemetryV1, VisibilityRulesV1,
 };
 pub use validate::{
-    ValidationError, is_valid_rfc3339, redact_secrets, truncate_utf8_bytes,
-    validate_acp_normalised_event, validate_failure_envelope, validate_vendor_extension_display,
+    ValidationError, is_valid_rfc3339, redact_and_bound_bytes, redact_and_bound_chars,
+    redact_secrets, truncate_utf8_bytes, truncate_utf8_chars, validate_acp_normalised_event,
+    validate_failure_envelope, validate_vendor_extension_display,
 };

@@ -9,7 +9,86 @@ use crate::types::{
     FailureEnvelopeV1, FailureOrigin, FailureStage, MAX_BOUNDED_PAYLOAD_BYTES,
     MAX_BOUNDED_STDERR_CHARS, RecoveryLifecycleState, VendorTelemetryV1,
 };
-use crate::validate::{redact_secrets, truncate_utf8_bytes};
+use crate::validate::{
+    is_valid_rfc3339, redact_and_bound_bytes, redact_and_bound_chars, truncate_utf8_bytes,
+    truncate_utf8_chars,
+};
+
+/// Maximum raw input bytes scanned before redacting a `reason` or diagnostic string.
+const MAX_REASON_REDACT_INPUT_BYTES: usize = 32_768;
+
+/// Maximum schema character length for `FailureEnvelopeV1::reason`.
+const MAX_REASON_CHARS: usize = 8_192;
+
+/// Maximum schema character length for `VendorTelemetryV1::frame_type` and `vendor_prefix`.
+const MAX_TELEMETRY_IDENT_CHARS: usize = 128;
+
+/// Maximum schema character length for `VendorTelemetryV1::validation_error`.
+const MAX_VALIDATION_ERROR_CHARS: usize = 2_048;
+
+/// Maximum raw input bytes scanned before redacting a bounded event payload (64 KiB + 16 KiB headroom).
+const MAX_PAYLOAD_REDACT_INPUT_BYTES: usize = MAX_BOUNDED_PAYLOAD_BYTES + 16_384;
+
+/// Maximum raw input bytes scanned before redacting `boundedStderr`.
+const MAX_STDERR_REDACT_INPUT_BYTES: usize = MAX_BOUNDED_STDERR_CHARS + 16_384;
+
+/// Default maximum byte length of a single stdio JSON-RPC line before
+/// [`StdioFrameReader`] marks it oversized and discards the excess bytes without OOM.
+pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sanitises an arbitrary reason string so it is redacted in O(n) time,
+/// non-empty (falling back to `fallback`), and `<= 8192` chars.
+fn sanitise_reason(raw: &str, fallback: &str) -> String {
+    let (bounded, _) = redact_and_bound_chars(raw, MAX_REASON_REDACT_INPUT_BYTES, MAX_REASON_CHARS);
+    if bounded.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        bounded
+    }
+}
+
+/// Sanitises a status code so only valid HTTP status codes (`100..=599`) are kept.
+fn sanitise_http_status(status: Option<u16>) -> Option<u16> {
+    status.filter(|s| (100..=599).contains(s))
+}
+
+/// Sanitises `resetAt`: returns `(valid_rfc3339_reset_at, optional_unparseable_note)`.
+/// If `raw` is not a valid RFC 3339 timestamp, `reset_at` is omitted (`None`) and
+/// the redacted text is returned so callers can preserve it in `reason`.
+fn sanitise_reset_at(raw: Option<String>) -> (Option<String>, Option<String>) {
+    match raw {
+        Some(val) if is_valid_rfc3339(&val) => (Some(val), None),
+        Some(val) => {
+            let (redacted, _) = redact_and_bound_chars(&val, 1024, 256);
+            if redacted.trim().is_empty() {
+                (None, None)
+            } else {
+                (None, Some(redacted))
+            }
+        }
+        None => (None, None),
+    }
+}
+
+/// Sanitises a bounded stderr string (bounded pre-redaction + O(n) redaction +
+/// schema char cap `<= MAX_BOUNDED_STDERR_CHARS`).
+fn sanitise_stderr(stderr: Option<&str>) -> Option<String> {
+    stderr.map(|s| {
+        let (bounded, _) =
+            redact_and_bound_chars(s, MAX_STDERR_REDACT_INPUT_BYTES, MAX_BOUNDED_STDERR_CHARS);
+        bounded
+    })
+}
+
+/// Sanitises a vendor frame method or prefix for `VendorTelemetryV1`.
+fn sanitise_telemetry_ident(raw: &str, fallback: &str) -> String {
+    let (redacted, _) = redact_and_bound_chars(raw, 4096, MAX_TELEMETRY_IDENT_CHARS);
+    if redacted.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        redacted
+    }
+}
 
 /// A single structured diagnostic entry extracted from an agent harness's local
 /// log stream by [`AgentLogReader`].
@@ -51,12 +130,14 @@ pub struct RawAcpFrame {
 #[derive(Debug, Clone, Default)]
 pub struct TurnContext {
     pub turn_id: String,
+    pub prompt_id: String,
     pub emitted_output_bytes: usize,
     pub completed_tool_calls: BTreeSet<String>,
     pub cancelled_or_steered: bool,
     pub background_active: bool,
     pub final_answer_delivered: bool,
     pub mid_stream_continue_attempted: bool,
+    pub turn_accepted: bool,
 }
 
 /// Classification of a turn that ended with zero assistant output.
@@ -82,12 +163,13 @@ pub enum EscalationAction {
 }
 
 /// Bounded backoff state machine for transient `turn.agent_busy` responses,
-/// with deterministic internal request ID remapping.
+/// tracking retries **per original request ID** with deterministic internal
+/// request ID remapping.
 #[derive(Debug, Clone)]
 pub struct BusyBackoffState {
     max_retries: u32,
     base_delay_ms: u64,
-    attempts: u32,
+    attempts_by_request: BTreeMap<String, u32>,
     remapped_ids: BTreeMap<String, String>,
 }
 
@@ -96,33 +178,40 @@ impl BusyBackoffState {
         Self {
             max_retries,
             base_delay_ms: base_delay_ms.max(100),
-            attempts: 0,
+            attempts_by_request: BTreeMap::new(),
             remapped_ids: BTreeMap::new(),
         }
     }
 
-    /// Records a `turn.agent_busy` response for `original_request_id` and
-    /// returns either a bounded backoff retry with a remapped internal request
-    /// ID or a cancel-then-terminate escalation.
-    pub fn on_agent_busy(&mut self, original_request_id: &str) -> EscalationAction {
-        self.attempts = self.attempts.saturating_add(1);
-        if self.attempts > self.max_retries {
+    /// Records a `turn.agent_busy` response for `request_id` (which may be
+    /// either the caller's original request ID or a previously remapped retry
+    /// ID) and returns either a bounded backoff retry with a remapped internal
+    /// request ID or a cancel-then-terminate escalation.
+    pub fn on_agent_busy(&mut self, request_id: &str) -> EscalationAction {
+        let original = self.resolve_original_id(request_id).to_string();
+        let entry = self
+            .attempts_by_request
+            .entry(original.clone())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        let attempt = *entry;
+
+        if attempt > self.max_retries {
             return EscalationAction::CancelThenTerminate {
                 reason: format!(
-                    "turn.agent_busy exceeded bounded retry limit ({})",
-                    self.max_retries
+                    "turn.agent_busy exceeded bounded retry limit ({}) for request '{}'",
+                    self.max_retries, original
                 ),
             };
         }
-        let remapped = format!("{original_request_id}__retry_{}", self.attempts);
-        self.remapped_ids
-            .insert(remapped.clone(), original_request_id.to_string());
-        let shift = (self.attempts - 1).min(6);
+        let remapped = format!("{original}__retry_{attempt}");
+        self.remapped_ids.insert(remapped.clone(), original);
+        let shift = (attempt - 1).min(6);
         let delay_ms = self.base_delay_ms.saturating_mul(1u64 << shift).min(30_000);
         EscalationAction::RetryAfterMs {
             remapped_request_id: remapped,
             delay_ms,
-            attempt: self.attempts,
+            attempt,
         }
     }
 
@@ -134,8 +223,15 @@ impl BusyBackoffState {
             .unwrap_or(internal_id)
     }
 
+    /// Clears retry state for a single completed request ID (and its remapped IDs).
+    pub fn complete_request(&mut self, request_id: &str) {
+        let original = self.resolve_original_id(request_id).to_string();
+        self.attempts_by_request.remove(&original);
+        self.remapped_ids.retain(|_, v| v != &original);
+    }
+
     pub fn reset(&mut self) {
-        self.attempts = 0;
+        self.attempts_by_request.clear();
         self.remapped_ids.clear();
     }
 }
@@ -162,10 +258,11 @@ pub enum ResumeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidArgumentAction {
     /// Suppress the poison chunk and issue a single `continue` retry because
-    /// the turn already produced real output or completed tool calls.
+    /// the turn already produced real output or completed tool calls and the
+    /// error matches a known transient mid-stream pattern.
     SuppressPoisonAndContinue,
-    /// Surface an honest `turn.failure` (either pre-model 400 with no prior
-    /// output/tools, unsupported profile, or retry already exhausted).
+    /// Surface an honest `turn.failure` (either pre-model 400, terminal error
+    /// class, cancelled turn, unsupported profile, or retry already exhausted).
     SurfaceFailure(FailureEnvelopeV1),
 }
 
@@ -187,13 +284,21 @@ pub struct RecoveryOwnerGuard {
 
 impl RecoveryOwnerGuard {
     /// Claims exclusive recovery ownership for `category`. Returns `Err` if
-    /// another owner already holds ownership for this failure class.
+    /// another owner already holds ownership OR if this category already
+    /// reached a terminal recovery state without an explicit release/reset.
     pub fn claim_owner(
         &mut self,
         category: FailureCategory,
         owner: impl Into<String>,
     ) -> Result<(), String> {
         let owner = owner.into();
+        if let Some(state) = self.states.get(&category)
+            && state.is_terminal()
+        {
+            return Err(format!(
+                "recovery for {category:?} already reached terminal state {state:?}; reset or release before reclaiming"
+            ));
+        }
         if let Some(existing) = self.owners.get(&category)
             && existing != &owner
         {
@@ -241,9 +346,212 @@ impl RecoveryOwnerGuard {
         Ok(terminal)
     }
 
+    /// Cleanly releases recovery ownership for `category` (only permitted for
+    /// the current owner).
+    pub fn release_owner(&mut self, category: FailureCategory, owner: &str) -> Result<(), String> {
+        match self.owners.get(&category) {
+            Some(existing) if existing == owner => {
+                self.owners.remove(&category);
+                self.states.remove(&category);
+                Ok(())
+            }
+            Some(existing) => Err(format!(
+                "owner '{owner}' cannot release recovery owned by '{existing}'"
+            )),
+            None => Err(format!("no recovery owner registered for {category:?}")),
+        }
+    }
+
+    /// Resets all recovery ownership and lifecycle state (e.g. on new turn or
+    /// process respawn).
+    pub fn reset_for_turn(&mut self) {
+        self.owners.clear();
+        self.states.clear();
+    }
+
     /// Returns the current recovery lifecycle state for `category`.
     pub fn state(&self, category: FailureCategory) -> Option<RecoveryLifecycleState> {
         self.states.get(&category).copied()
+    }
+}
+
+/// Output produced by [`StdioFrameReader`] when decoding newline-delimited
+/// JSON-RPC frames from an agent harness's stdout stream (ADR 4.2.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StdioFrame {
+    /// A complete newline-delimited (or EOF-terminated) UTF-8 line within the
+    /// configured byte limit.
+    Line(String),
+    /// A line that exceeded `max_line_bytes`; excess bytes were discarded
+    /// without unbounded allocation so the reader can recover at the next `\n`.
+    OversizedLine {
+        discarded_bytes: usize,
+        limit_bytes: usize,
+    },
+}
+
+/// Final drain result returned by [`StdioFrameReader::finish_eof`], ensuring
+/// stdout frames (including any trailing partial line) and bounded stderr are
+/// drained before process-exit classification (ADR 4.2.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdioEofDrain {
+    pub trailing_frame: Option<StdioFrame>,
+    pub bounded_stderr: Option<String>,
+    pub stderr_truncated: bool,
+}
+
+/// Bounded newline-delimited stdio frame reader with OOM-safe oversized line
+/// recovery, EOF partial-line drain, and bounded stderr capture (ADR 4.2.9).
+#[derive(Debug, Clone)]
+pub struct StdioFrameReader {
+    max_line_bytes: usize,
+    max_stderr_bytes: usize,
+    stdout_buf: Vec<u8>,
+    discarding_oversized: bool,
+    discarded_bytes: usize,
+    stderr_buf: Vec<u8>,
+    stderr_truncated: bool,
+    eof_reached: bool,
+}
+
+impl StdioFrameReader {
+    /// Creates a new reader with explicit line and stderr byte caps.
+    pub fn new(max_line_bytes: usize, max_stderr_bytes: usize) -> Self {
+        Self {
+            max_line_bytes: max_line_bytes.max(64),
+            max_stderr_bytes: max_stderr_bytes.max(64),
+            stdout_buf: Vec::new(),
+            discarding_oversized: false,
+            discarded_bytes: 0,
+            stderr_buf: Vec::new(),
+            stderr_truncated: false,
+            eof_reached: false,
+        }
+    }
+
+    /// Creates a reader using the canonical defaults (4 MiB line cap, 64 KiB stderr cap).
+    pub fn with_defaults() -> Self {
+        Self::new(DEFAULT_MAX_STDIO_LINE_BYTES, MAX_BOUNDED_STDERR_CHARS)
+    }
+
+    /// Feeds a chunk of raw bytes from the harness's stdout and returns any
+    /// complete [`StdioFrame`] items decoded from it.
+    pub fn push_stdout(&mut self, chunk: &[u8]) -> Vec<StdioFrame> {
+        let mut frames = Vec::new();
+        let mut cursor = 0;
+
+        while cursor < chunk.len() {
+            if self.discarding_oversized {
+                if let Some(nl_rel) = chunk[cursor..].iter().position(|&b| b == b'\n') {
+                    self.discarded_bytes = self.discarded_bytes.saturating_add(nl_rel + 1);
+                    frames.push(StdioFrame::OversizedLine {
+                        discarded_bytes: self.discarded_bytes,
+                        limit_bytes: self.max_line_bytes,
+                    });
+                    self.discarding_oversized = false;
+                    self.discarded_bytes = 0;
+                    cursor += nl_rel + 1;
+                } else {
+                    self.discarded_bytes =
+                        self.discarded_bytes.saturating_add(chunk.len() - cursor);
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(nl_rel) = chunk[cursor..].iter().position(|&b| b == b'\n') {
+                let seg = &chunk[cursor..cursor + nl_rel];
+                let total_len = self.stdout_buf.len().saturating_add(seg.len());
+                if total_len > self.max_line_bytes {
+                    let discarded = total_len.saturating_add(1);
+                    self.stdout_buf.clear();
+                    frames.push(StdioFrame::OversizedLine {
+                        discarded_bytes: discarded,
+                        limit_bytes: self.max_line_bytes,
+                    });
+                } else {
+                    self.stdout_buf.extend_from_slice(seg);
+                    if self.stdout_buf.last() == Some(&b'\r') {
+                        self.stdout_buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&self.stdout_buf).into_owned();
+                    self.stdout_buf.clear();
+                    frames.push(StdioFrame::Line(line));
+                }
+                cursor += nl_rel + 1;
+            } else {
+                let rem = &chunk[cursor..];
+                let total_len = self.stdout_buf.len().saturating_add(rem.len());
+                if total_len > self.max_line_bytes {
+                    self.discarded_bytes = total_len;
+                    self.stdout_buf.clear();
+                    self.discarding_oversized = true;
+                } else {
+                    self.stdout_buf.extend_from_slice(rem);
+                }
+                break;
+            }
+        }
+
+        frames
+    }
+
+    /// Feeds a chunk of raw bytes from the harness's stderr into a bounded buffer.
+    pub fn push_stderr(&mut self, chunk: &[u8]) {
+        if self.stderr_buf.len() >= self.max_stderr_bytes {
+            if !chunk.is_empty() {
+                self.stderr_truncated = true;
+            }
+            return;
+        }
+        let remaining = self.max_stderr_bytes - self.stderr_buf.len();
+        if chunk.len() > remaining {
+            self.stderr_buf.extend_from_slice(&chunk[..remaining]);
+            self.stderr_truncated = true;
+        } else {
+            self.stderr_buf.extend_from_slice(chunk);
+        }
+    }
+
+    /// Flushes any trailing partial stdout line (or active oversized discard)
+    /// and returns the bounded, redacted stderr snapshot on EOF.
+    pub fn finish_eof(&mut self) -> StdioEofDrain {
+        self.eof_reached = true;
+        let trailing_frame = if self.discarding_oversized {
+            let discarded = self.discarded_bytes;
+            self.discarding_oversized = false;
+            self.discarded_bytes = 0;
+            Some(StdioFrame::OversizedLine {
+                discarded_bytes: discarded,
+                limit_bytes: self.max_line_bytes,
+            })
+        } else if !self.stdout_buf.is_empty() {
+            if self.stdout_buf.last() == Some(&b'\r') {
+                self.stdout_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&self.stdout_buf).into_owned();
+            self.stdout_buf.clear();
+            Some(StdioFrame::Line(line))
+        } else {
+            None
+        };
+
+        let bounded_stderr = if self.stderr_buf.is_empty() {
+            None
+        } else {
+            let raw = String::from_utf8_lossy(&self.stderr_buf);
+            sanitise_stderr(Some(&raw))
+        };
+
+        StdioEofDrain {
+            trailing_frame,
+            bounded_stderr,
+            stderr_truncated: self.stderr_truncated,
+        }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof_reached
     }
 }
 
@@ -264,6 +572,9 @@ pub struct AcpNormaliser {
     next_resume_attempt: u64,
     active_resume: Option<ResumeAttempt>,
     active_turn: Option<TurnContext>,
+    /// Persistent set of finished tool call IDs across turns so late updates
+    /// can never reopen finished tool cards even after a subsequent turn starts.
+    completed_tool_calls: BTreeSet<String>,
     open_prompts: BTreeSet<String>,
     answered_prompts: BTreeSet<String>,
     last_activity_ms: u64,
@@ -282,6 +593,7 @@ impl AcpNormaliser {
             next_resume_attempt: 1,
             active_resume: None,
             active_turn: None,
+            completed_tool_calls: BTreeSet::new(),
             open_prompts: BTreeSet::new(),
             answered_prompts: BTreeSet::new(),
             last_activity_ms: 0,
@@ -311,13 +623,27 @@ impl AcpNormaliser {
         failure: Option<FailureEnvelopeV1>,
         telemetry: Option<VendorTelemetryV1>,
     ) -> AcpNormalisedEventV1 {
+        let occurred_at = occurred_at.into();
+        let safe_occurred_at = if is_valid_rfc3339(&occurred_at) {
+            occurred_at
+        } else {
+            "1970-01-01T00:00:00Z".to_string()
+        };
+        let safe_turn_id = turn_id.and_then(|t| {
+            let (bounded, _) = truncate_utf8_chars(&t, 256);
+            if bounded.trim().is_empty() {
+                None
+            } else {
+                Some(bounded)
+            }
+        });
         AcpNormalisedEventV1 {
             schema_version: ACP_NORMALISED_EVENT_SCHEMA_VERSION.to_string(),
             event_id: self.alloc_event_id(),
             event_kind: kind,
             session_id: self.session_id.clone(),
-            turn_id,
-            occurred_at: occurred_at.into(),
+            turn_id: safe_turn_id,
+            occurred_at: safe_occurred_at,
             harness_name: self.profile.harness_name.clone(),
             payload,
             payload_truncated,
@@ -327,6 +653,9 @@ impl AcpNormaliser {
     }
 
     /// Starts tracking a new user turn and registers its prompt ID as open.
+    ///
+    /// Note: completed tool-call fences are preserved across turns so late
+    /// updates from a previous turn can never reopen finished tool cards.
     pub fn start_turn(
         &mut self,
         turn_id: impl Into<String>,
@@ -337,9 +666,43 @@ impl AcpNormaliser {
         let prompt_id = prompt_id.into();
         self.active_turn = Some(TurnContext {
             turn_id,
+            prompt_id: prompt_id.clone(),
             ..TurnContext::default()
         });
         self.open_prompts.insert(prompt_id);
+        self.last_activity_ms = now_ms;
+    }
+
+    /// Resets process-scoped prompt/resume/backoff state when the harness
+    /// process is respawned so reused prompt IDs after a respawn are answered.
+    /// Completed tool-call fences remain intact.
+    pub fn reset_for_respawn(&mut self) {
+        self.active_resume = None;
+        self.active_turn = None;
+        self.open_prompts.clear();
+        self.answered_prompts.clear();
+        self.busy_backoff.reset();
+        self.recovery_guard.reset_for_turn();
+    }
+
+    /// Marks the active turn as accepted by the model/runtime (e.g. first
+    /// streamed token, progress frame, or tool invocation).
+    pub fn mark_turn_accepted(&mut self, now_ms: u64) {
+        if let Some(turn) = &mut self.active_turn {
+            turn.turn_accepted = true;
+        }
+        self.last_activity_ms = now_ms;
+    }
+
+    /// Records streamed assistant output bytes for the active turn without
+    /// yet marking the final answer as delivered.
+    pub fn record_assistant_output(&mut self, output_bytes: usize, now_ms: u64) {
+        if let Some(turn) = &mut self.active_turn {
+            turn.emitted_output_bytes = turn.emitted_output_bytes.saturating_add(output_bytes);
+            if output_bytes > 0 {
+                turn.turn_accepted = true;
+            }
+        }
         self.last_activity_ms = now_ms;
     }
 
@@ -348,21 +711,27 @@ impl AcpNormaliser {
         if let Some(turn) = &mut self.active_turn {
             turn.emitted_output_bytes = turn.emitted_output_bytes.saturating_add(output_bytes);
             turn.final_answer_delivered = true;
+            turn.turn_accepted = true;
         }
         self.last_activity_ms = now_ms;
     }
 
     /// Marks a tool call as finished; subsequent late updates for the same
-    /// `tool_call_id` are fenced so finished tool cards never reopen.
+    /// `tool_call_id` are fenced so finished tool cards never reopen, even
+    /// after subsequent turns start.
     pub fn mark_tool_call_finished(&mut self, tool_call_id: impl Into<String>, now_ms: u64) {
+        let id = tool_call_id.into();
+        self.completed_tool_calls.insert(id.clone());
         if let Some(turn) = &mut self.active_turn {
-            turn.completed_tool_calls.insert(tool_call_id.into());
+            turn.completed_tool_calls.insert(id);
+            turn.turn_accepted = true;
         }
         self.last_activity_ms = now_ms;
     }
 
     /// Records a tool update frame. Returns `None` if the tool call is already
-    /// finished (late-update fencing), or a `tool.trace` event otherwise.
+    /// finished (late-update fencing), or a redacted, bounded `tool.trace`
+    /// event otherwise.
     pub fn ingest_tool_update(
         &mut self,
         tool_call_id: &str,
@@ -370,15 +739,20 @@ impl AcpNormaliser {
         occurred_at: &str,
         now_ms: u64,
     ) -> Option<AcpNormalisedEventV1> {
-        if let Some(turn) = &self.active_turn
-            && turn.completed_tool_calls.contains(tool_call_id)
-        {
+        if self.completed_tool_calls.contains(tool_call_id) {
             // Fence late updates so finished tool cards never reopen.
             return None;
         }
+        if let Some(turn) = &mut self.active_turn {
+            turn.turn_accepted = true;
+        }
         self.last_activity_ms = now_ms;
         let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
-        let (bounded, truncated) = truncate_utf8_bytes(payload, MAX_BOUNDED_PAYLOAD_BYTES);
+        let (bounded, truncated) = redact_and_bound_bytes(
+            payload,
+            MAX_PAYLOAD_REDACT_INPUT_BYTES,
+            MAX_BOUNDED_PAYLOAD_BYTES,
+        );
         Some(self.make_event(
             AcpEventKind::ToolTrace,
             turn_id,
@@ -390,48 +764,70 @@ impl AcpNormaliser {
         ))
     }
 
-    /// Normalises a `_vendor_*` extension frame.
+    /// Normalises a `_vendor_*` or known vendor extension frame (ADR 4.1).
     ///
     /// Never crashes on unknown or malformed frames:
-    /// - Known prefix + valid JSON -> `turn.diagnostic`
-    /// - Known prefix + invalid JSON -> `vendor.extension.malformed`
+    /// - `_zcode_turn_summary` + valid JSON -> `turn.summary`
+    /// - Known vendor progress / usage / limit frames + valid JSON ->
+    ///   `turn.progress` / `model.usage` / `turn.limit`
+    /// - Other known prefix + valid JSON -> `turn.diagnostic`
     /// - Unknown prefix + valid JSON -> `vendor.extension.unrecognised`
-    /// - Unknown prefix + invalid JSON -> `vendor.extension.malformed`
+    /// - Invalid JSON -> `vendor.extension.malformed`
     ///
-    /// Payloads are safely truncated to 64 KiB on UTF-8 character boundaries
-    /// and secrets are redacted before emission.
+    /// Inputs are bounded BEFORE O(n) secret redaction so oversized payloads
+    /// cannot cause quadratic CPU exhaustion; `frameType` and `vendorPrefix`
+    /// are also redacted and bounded to schema limits.
     pub fn ingest_vendor_frame(
         &mut self,
         frame: &RawAcpFrame,
         now_ms: u64,
     ) -> AcpNormalisedEventV1 {
         self.last_activity_ms = now_ms;
-        let byte_size = frame.raw_payload.len() as u64;
-        let vendor_prefix = extract_vendor_prefix(&frame.method);
-        let is_known_prefix = self
-            .profile
-            .known_vendor_prefixes
-            .iter()
-            .any(|p| frame.method.starts_with(p));
+        let byte_size = (frame.raw_payload.len() as u64).min(1_073_741_824);
+        let safe_frame_type = sanitise_telemetry_ident(&frame.method, "_vendor_unknown_frame");
+        let vendor_prefix =
+            sanitise_telemetry_ident(&extract_vendor_prefix(&frame.method), "_vendor_unknown");
 
-        let redacted_payload = redact_secrets(&frame.raw_payload);
-        let (bounded_payload, truncated) =
-            truncate_utf8_bytes(&redacted_payload, MAX_BOUNDED_PAYLOAD_BYTES);
+        let is_zcode_turn_summary = frame.method == "_zcode_turn_summary";
+        let is_known_prefix = is_zcode_turn_summary
+            || self
+                .profile
+                .known_vendor_prefixes
+                .iter()
+                .any(|p| frame.method.starts_with(p));
+
+        let (bounded_payload, truncated) = redact_and_bound_bytes(
+            &frame.raw_payload,
+            MAX_PAYLOAD_REDACT_INPUT_BYTES,
+            MAX_BOUNDED_PAYLOAD_BYTES,
+        );
 
         match serde_json::from_str::<Value>(&frame.raw_payload) {
-            Ok(_) if is_known_prefix => self.make_event(
-                AcpEventKind::TurnDiagnostic,
-                frame.turn_id.clone(),
-                &frame.occurred_at,
-                Some(bounded_payload),
-                truncated,
-                None,
-                None,
-            ),
+            Ok(_) if is_known_prefix => {
+                let kind = classify_known_vendor_event_kind(&frame.method);
+                if let Some(turn) = &mut self.active_turn {
+                    turn.turn_accepted = true;
+                    if kind == AcpEventKind::TurnSummary {
+                        turn.emitted_output_bytes = turn
+                            .emitted_output_bytes
+                            .saturating_add(bounded_payload.len());
+                        turn.final_answer_delivered = true;
+                    }
+                }
+                self.make_event(
+                    kind,
+                    frame.turn_id.clone(),
+                    &frame.occurred_at,
+                    Some(bounded_payload),
+                    truncated,
+                    None,
+                    None,
+                )
+            }
             Ok(_) => {
                 let telemetry = VendorTelemetryV1 {
                     vendor_prefix,
-                    frame_type: frame.method.clone(),
+                    frame_type: safe_frame_type,
                     reason: "unrecognised vendor extension frame preserved as bounded telemetry"
                         .to_string(),
                     validation_error: None,
@@ -450,12 +846,21 @@ impl AcpNormaliser {
                 )
             }
             Err(parse_err) => {
-                let redacted_err = redact_secrets(&parse_err.to_string());
+                let (redacted_err, _) = redact_and_bound_chars(
+                    &parse_err.to_string(),
+                    4096,
+                    MAX_VALIDATION_ERROR_CHARS,
+                );
+                let validation_error = if redacted_err.trim().is_empty() {
+                    "malformed JSON payload".to_string()
+                } else {
+                    redacted_err
+                };
                 let telemetry = VendorTelemetryV1 {
                     vendor_prefix,
-                    frame_type: frame.method.clone(),
+                    frame_type: safe_frame_type,
                     reason: "malformed vendor extension frame".to_string(),
-                    validation_error: Some(redacted_err),
+                    validation_error: Some(validation_error),
                     harness_name: self.profile.harness_name.clone(),
                     session_id: self.session_id.clone(),
                     byte_size,
@@ -473,10 +878,19 @@ impl AcpNormaliser {
         }
     }
 
-    /// Evaluates an `end_turn` notification. If the harness quirk profile enables
-    /// log inspection and the pluggable [`AgentLogReader`] surfaces an HTTP
-    /// 400/429/5xx error for this turn, promotes the false `end_turn` into a
-    /// typed `turn.failure` event.
+    /// Evaluates an `end_turn` notification (ADR 4.2.1 & 4.2.3).
+    ///
+    /// - Computes whether the turn actually produced assistant output (either
+    ///   earlier streamed output or non-empty `summary_text`).
+    /// - Only promotes `end_turn` via `AgentLogReader` to a retryable
+    ///   `turn.failure` when the turn produced **zero assistant output**
+    ///   (ADR 4.2.1). If the turn produced a complete answer after a recovered
+    ///   429, the answer is preserved as `turn.summary`.
+    /// - An empty `end_turn` with zero output and no recovery error NEVER
+    ///   becomes a silent `turn.summary` (ADR 4.2.3): it is classified as
+    ///   cancelled/steered, background-busy, or an explicit empty-turn failure.
+    /// - Removes the completed prompt from `open_prompts` so later process
+    ///   exits or keepalives do not treat the finished turn as still open.
     pub fn handle_end_turn(
         &mut self,
         turn_id: &str,
@@ -486,11 +900,31 @@ impl AcpNormaliser {
         now_ms: u64,
     ) -> AcpNormalisedEventV1 {
         self.last_activity_ms = now_ms;
-        if self.profile.false_end_turn_requires_log_check {
+
+        let summary_non_empty = summary_text.is_some_and(|t| !t.trim().is_empty());
+        let prior_output_bytes = self
+            .active_turn
+            .as_ref()
+            .filter(|t| t.turn_id == turn_id)
+            .map_or(0, |t| t.emitted_output_bytes);
+        let has_assistant_output = summary_non_empty || prior_output_bytes > 0;
+
+        // Complete the prompt in `open_prompts` on end_turn.
+        let completed_prompt_id = self
+            .active_turn
+            .as_ref()
+            .filter(|t| t.turn_id == turn_id)
+            .map(|t| t.prompt_id.clone());
+
+        if !has_assistant_output && self.profile.false_end_turn_requires_log_check {
             for entry in log_reader.recent_errors(&self.session_id, turn_id) {
-                if let Some(status) = entry.http_status
+                if let Some(status) = sanitise_http_status(entry.http_status)
                     && (status == 400 || status == 429 || status >= 500)
                 {
+                    if let Some(pid) = &completed_prompt_id {
+                        self.open_prompts.remove(pid);
+                        self.answered_prompts.insert(pid.clone());
+                    }
                     let failure = classify_http_failure(
                         status,
                         entry.is_quota_exhausted,
@@ -512,6 +946,52 @@ impl AcpNormaliser {
             }
         }
 
+        if !has_assistant_output {
+            // ADR 4.2.3: never turn a zero-output end_turn into silent delivered success.
+            let classification = self.classify_zero_output_turn();
+            if let Some(pid) = &completed_prompt_id {
+                self.open_prompts.remove(pid);
+                self.answered_prompts.insert(pid.clone());
+            }
+            let (origin, category, retryable, reason) = match classification {
+                ZeroOutputClassification::CancelledOrSteered => (
+                    FailureOrigin::Agent,
+                    FailureCategory::ProcessExit,
+                    false,
+                    "turn ended with zero output after user cancellation or steering",
+                ),
+                ZeroOutputClassification::BackgroundBusy => (
+                    FailureOrigin::Agent,
+                    FailureCategory::ProtocolError,
+                    true,
+                    "turn ended with zero output while harness background work was active",
+                ),
+                ZeroOutputClassification::UnknownEmpty => (
+                    FailureOrigin::Agent,
+                    FailureCategory::ProtocolError,
+                    false,
+                    "turn ended with zero assistant output and no diagnostic error",
+                ),
+            };
+            let failure = FailureEnvelopeV1::new(
+                origin,
+                FailureStage::MidStream,
+                category,
+                true,
+                retryable,
+                reason,
+            );
+            return self.make_event(
+                AcpEventKind::TurnFailure,
+                Some(turn_id.to_string()),
+                occurred_at,
+                None,
+                false,
+                Some(failure),
+                None,
+            );
+        }
+
         let (payload, truncated) = match summary_text {
             Some(text) => {
                 let (b, t) = truncate_utf8_bytes(text, MAX_BOUNDED_PAYLOAD_BYTES);
@@ -526,6 +1006,11 @@ impl AcpNormaliser {
                 turn.emitted_output_bytes = turn.emitted_output_bytes.saturating_add(p.len());
             }
             turn.final_answer_delivered = true;
+            turn.turn_accepted = true;
+        }
+        if let Some(pid) = &completed_prompt_id {
+            self.open_prompts.remove(pid);
+            self.answered_prompts.insert(pid.clone());
         }
         self.make_event(
             AcpEventKind::TurnSummary,
@@ -578,42 +1063,54 @@ impl AcpNormaliser {
                 .or_else(|| d.as_str().map(ToString::to_string))
         });
 
-        let http_status = error_data
-            .and_then(|d| d.get("httpStatus").or_else(|| d.get("status")))
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok());
+        let http_status = sanitise_http_status(
+            error_data
+                .and_then(|d| d.get("httpStatus").or_else(|| d.get("status")))
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok()),
+        );
 
-        let reset_at = error_data
+        let raw_reset_at = error_data
             .and_then(|d| d.get("resetAt"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        let is_quota = error_data
+        let explicit_quota_flag = error_data
             .and_then(|d| d.get("quotaExhausted"))
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || detail
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("quota"));
+            .unwrap_or(false);
 
-        let promoted_reason = match detail {
-            Some(ref hidden) if !hidden.trim().is_empty() => redact_secrets(hidden),
-            _ => redact_secrets(message),
+        let raw_reason = match detail.as_deref() {
+            Some(hidden) if !hidden.trim().is_empty() => hidden,
+            _ => message,
         };
+        let promoted_reason = sanitise_reason(raw_reason, "unspecified JSON-RPC failure");
+        let reason_lower = promoted_reason.to_ascii_lowercase();
 
         let failure = if let Some(status) = http_status {
             classify_http_failure(
                 status,
-                is_quota,
-                reset_at,
+                explicit_quota_flag,
+                raw_reset_at,
                 &promoted_reason,
                 FailureStage::MidStream,
                 true,
             )
-        } else if promoted_reason.to_ascii_lowercase().contains("sqlite_busy")
-            || promoted_reason
-                .to_ascii_lowercase()
-                .contains("database is locked")
+        } else if is_quota_exhausted_message(&reason_lower, explicit_quota_flag) {
+            let (reset_at, unparseable_reset) = sanitise_reset_at(raw_reset_at);
+            let final_reason = append_reset_note(&promoted_reason, unparseable_reset.as_deref());
+            let mut env = FailureEnvelopeV1::new(
+                FailureOrigin::Provider,
+                FailureStage::MidStream,
+                FailureCategory::QuotaExhausted,
+                true,
+                false,
+                final_reason,
+            );
+            env.reset_at = reset_at;
+            env
+        } else if reason_lower.contains("sqlite_busy")
+            || reason_lower.contains("database is locked")
         {
             FailureEnvelopeV1::new(
                 FailureOrigin::Runtime,
@@ -715,9 +1212,12 @@ impl AcpNormaliser {
                 FailureCategory::ProtocolError,
                 false,
                 true,
-                format!(
-                    "session/resume timed out after {}s for session '{}'",
-                    self.profile.session_resume_timeout_secs, attempt.session_id
+                sanitise_reason(
+                    &format!(
+                        "session/resume timed out after {}s for session '{}'",
+                        self.profile.session_resume_timeout_secs, attempt.session_id
+                    ),
+                    "session/resume timed out",
                 ),
             );
             return Some(ResumeOutcome::TimedOut(failure));
@@ -725,11 +1225,23 @@ impl AcpNormaliser {
         None
     }
 
-    /// Handles a reply for `attempt_id`, dropping late replies for timed-out or
-    /// superseded attempts.
-    pub fn handle_resume_reply(&mut self, attempt_id: u64) -> ResumeOutcome {
-        match &self.active_resume {
-            Some(attempt) if attempt.attempt_id == attempt_id && !attempt.timed_out => {
+    /// Handles a reply for `attempt_id` at `now_ms`, directly enforcing the
+    /// resume timeout even if [`Self::check_resume_timeout`] was not polled
+    /// first, and dropping late replies for timed-out or superseded attempts.
+    pub fn handle_resume_reply(&mut self, attempt_id: u64, now_ms: u64) -> ResumeOutcome {
+        let timeout_ms = self
+            .profile
+            .session_resume_timeout_secs
+            .saturating_mul(1000);
+        match &mut self.active_resume {
+            Some(attempt) if attempt.attempt_id == attempt_id => {
+                if attempt.timed_out {
+                    return ResumeOutcome::DroppedLateReply { attempt_id };
+                }
+                if now_ms.saturating_sub(attempt.started_at_ms) >= timeout_ms {
+                    attempt.timed_out = true;
+                    return ResumeOutcome::DroppedLateReply { attempt_id };
+                }
                 self.active_resume = None;
                 ResumeOutcome::Accepted { attempt_id }
             }
@@ -737,15 +1249,23 @@ impl AcpNormaliser {
         }
     }
 
-    /// Handles a mid-stream HTTP 400 `INVALID_ARGUMENT` error.
+    /// Handles a mid-stream HTTP 400 `INVALID_ARGUMENT` error (ADR 4.2.7).
     ///
-    /// If the harness profile supports recovery and the active turn has already
-    /// produced real output or completed tool calls (and has not yet attempted
-    /// recovery), suppresses the poison chunk and requests a `continue` retry.
-    /// Otherwise returns an honest failure envelope.
+    /// Suppresses the poison chunk and requests a single `continue` retry ONLY
+    /// when ALL of the following hold:
+    /// 1. The harness quirk profile supports mid-stream 400 continue recovery.
+    /// 2. The active turn has NOT been cancelled/steered by the user.
+    /// 3. The active turn already produced real output or completed tool calls.
+    /// 4. Recovery has not already been attempted in this turn.
+    /// 5. The error reason is NOT a terminal 400 class (such as context length
+    ///    exceeded, content policy, authentication, billing, or malformed schema)
+    ///    and matches a known transient mid-stream 400 pattern.
     pub fn handle_invalid_argument_400(&mut self, reason: &str) -> InvalidArgumentAction {
+        let safe_reason = sanitise_reason(reason, "provider returned HTTP 400 INVALID_ARGUMENT");
         if self.profile.supports_mid_stream_invalid_argument_continue
+            && is_recoverable_mid_stream_400(&safe_reason)
             && let Some(turn) = &mut self.active_turn
+            && !turn.cancelled_or_steered
         {
             let has_real_progress =
                 turn.emitted_output_bytes > 0 || !turn.completed_tool_calls.is_empty();
@@ -755,10 +1275,9 @@ impl AcpNormaliser {
             }
         }
 
-        let turn_accepted = self
-            .active_turn
-            .as_ref()
-            .is_some_and(|t| t.emitted_output_bytes > 0 || !t.completed_tool_calls.is_empty());
+        let turn_accepted = self.active_turn.as_ref().is_some_and(|t| {
+            t.turn_accepted || t.emitted_output_bytes > 0 || !t.completed_tool_calls.is_empty()
+        });
         let stage = if turn_accepted {
             FailureStage::MidStream
         } else {
@@ -770,19 +1289,23 @@ impl AcpNormaliser {
             FailureCategory::ProtocolError,
             turn_accepted,
             false,
-            redact_secrets(reason),
+            safe_reason,
         );
         failure.http_status = Some(400);
         InvalidArgumentAction::SurfaceFailure(failure)
     }
 
     /// Emits a `session.keepalive` event if at least `keepalive_interval_secs`
-    /// (default 30s) have elapsed since the last activity while a turn is active.
+    /// (default 30s) have elapsed since the last activity while at least one
+    /// prompt is still open. Stops emitting keepalives after `end_turn`.
     pub fn poll_keepalive(
         &mut self,
         now_ms: u64,
         occurred_at: &str,
     ) -> Option<AcpNormalisedEventV1> {
+        if self.open_prompts.is_empty() {
+            return None;
+        }
         let interval_ms = self.profile.keepalive_interval_secs.saturating_mul(1000);
         if self.active_turn.is_some() && now_ms.saturating_sub(self.last_activity_ms) >= interval_ms
         {
@@ -823,7 +1346,7 @@ impl AcpNormaliser {
             FailureCategory::ProcessExit,
             true,
             false,
-            redact_secrets(reason),
+            sanitise_reason(reason, "late transport failure"),
         );
         let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
         self.make_event(
@@ -839,6 +1362,9 @@ impl AcpNormaliser {
 
     /// Answers every currently open prompt exactly once when the harness
     /// process exits, preventing duplicate or missing terminal prompt responses.
+    ///
+    /// Completed prompts removed on `end_turn` are NOT emitted as mid-stream
+    /// failures.
     pub fn on_process_end(
         &mut self,
         exit_code: Option<i32>,
@@ -849,7 +1375,19 @@ impl AcpNormaliser {
             .active_turn
             .as_ref()
             .is_some_and(|t| t.final_answer_delivered);
-        let base_failure = classify_process_exit(exit_code, signal, stderr, delivered);
+        let turn_accepted = self.active_turn.as_ref().is_some_and(|t| {
+            t.turn_accepted
+                || t.final_answer_delivered
+                || t.emitted_output_bytes > 0
+                || !t.completed_tool_calls.is_empty()
+        });
+        let base_failure = classify_process_exit_with_acceptance(
+            exit_code,
+            signal,
+            stderr,
+            delivered,
+            turn_accepted,
+        );
         let mut outcomes = Vec::new();
         let open: Vec<String> = self.open_prompts.iter().cloned().collect();
         for prompt_id in open {
@@ -865,6 +1403,150 @@ impl AcpNormaliser {
     }
 }
 
+fn append_reset_note(reason: &str, unparseable_reset: Option<&str>) -> String {
+    match unparseable_reset {
+        Some(note) => {
+            let combined = format!("{reason} (reset: {note})");
+            let (bounded, _) = truncate_utf8_chars(&combined, MAX_REASON_CHARS);
+            bounded
+        }
+        None => reason.to_string(),
+    }
+}
+
+fn is_rate_limit_message(lower: &str) -> bool {
+    const RATE_LIMIT_TOKENS: &[&str] = &[
+        "requests per minute",
+        "tokens per minute",
+        "requests per second",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "rpm",
+        "tpm",
+        "throttl",
+    ];
+    RATE_LIMIT_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
+    // Explicit rate-limit phrasing (e.g. "Quota exceeded: requests per minute")
+    // takes precedence over generic "quota" substrings.
+    if is_rate_limit_message(lower) {
+        return false;
+    }
+    if explicit_flag {
+        return true;
+    }
+    const QUOTA_TOKENS: &[&str] = &[
+        "quota exhausted",
+        "quota_exhausted",
+        "insufficient_quota",
+        "billing quota",
+        "monthly quota",
+        "daily quota",
+        "usage cap",
+        "out of credits",
+        "credits exhausted",
+        "hard limit reached",
+    ];
+    QUOTA_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn is_recoverable_mid_stream_400(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    const TERMINAL_PATTERNS: &[&str] = &[
+        "context length",
+        "context_length",
+        "maximum context",
+        "token limit",
+        "too many tokens",
+        "content_policy",
+        "content policy",
+        "safety",
+        "moderation",
+        "authentication",
+        "unauthorized",
+        "unauthenticated",
+        "permission_denied",
+        "permission denied",
+        "billing",
+        "insufficient_quota",
+        "quota",
+        "invalid_api_key",
+        "invalid api key",
+        "invalid_request_error",
+        "model_not_found",
+        "model not found",
+        "unsupported model",
+    ];
+    if TERMINAL_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+
+    const TRANSIENT_PATTERNS: &[&str] = &[
+        "transient",
+        "stream",
+        "poison",
+        "incomplete",
+        "tool_result",
+        "tool result",
+        "tool_use",
+        "tool call",
+        "thought_signature",
+        "thought signature",
+        "malformed chunk",
+        "truncated",
+        "corrupted",
+    ];
+    TRANSIENT_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn has_oom_stderr_marker(lower: &str) -> bool {
+    if lower.contains("out of memory")
+        || lower.contains("oom-kill")
+        || lower.contains("oom_kill")
+        || lower.contains("oomkilled")
+    {
+        return true;
+    }
+    // Check standalone word `\boom\b` so "no room left" / "zoom failed" never match.
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"oom" {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn classify_known_vendor_event_kind(method: &str) -> AcpEventKind {
+    if method == "_zcode_turn_summary" || method.ends_with("_turn_summary") {
+        return AcpEventKind::TurnSummary;
+    }
+    if method.ends_with("_turn_progress")
+        || method.ends_with("_progress")
+        || method.ends_with("/progress")
+    {
+        return AcpEventKind::TurnProgress;
+    }
+    if method.ends_with("_model_usage") || method.ends_with("_usage") || method.ends_with("/usage")
+    {
+        return AcpEventKind::ModelUsage;
+    }
+    if method.ends_with("_turn_limit") || method.ends_with("_limit") || method.ends_with("/limit") {
+        return AcpEventKind::TurnLimit;
+    }
+    AcpEventKind::TurnDiagnostic
+}
+
 /// Classifies an HTTP status error into `rate_limit`, `quota_exhausted`, or
 /// `protocol_error`.
 pub fn classify_http_failure(
@@ -875,11 +1557,17 @@ pub fn classify_http_failure(
     stage: FailureStage,
     turn_accepted: bool,
 ) -> FailureEnvelopeV1 {
-    let (category, retryable) = if is_quota_exhausted {
+    let safe_status = sanitise_http_status(Some(http_status));
+    let base_reason = sanitise_reason(reason, "upstream HTTP error");
+    let lower = base_reason.to_ascii_lowercase();
+    let (valid_reset_at, unparseable_reset) = sanitise_reset_at(reset_at);
+    let final_reason = append_reset_note(&base_reason, unparseable_reset.as_deref());
+
+    let (category, retryable) = if is_quota_exhausted_message(&lower, is_quota_exhausted) {
         (FailureCategory::QuotaExhausted, false)
-    } else if http_status == 429 {
+    } else if safe_status == Some(429) || is_rate_limit_message(&lower) {
         (FailureCategory::RateLimit, true)
-    } else if http_status >= 500 {
+    } else if safe_status.is_some_and(|s| s >= 500) {
         (FailureCategory::ProtocolError, true)
     } else {
         (FailureCategory::ProtocolError, false)
@@ -890,17 +1578,18 @@ pub fn classify_http_failure(
         category,
         turn_accepted,
         retryable,
-        redact_secrets(reason),
+        final_reason,
     );
-    env.http_status = Some(http_status);
-    env.reset_at = reset_at;
+    env.http_status = safe_status;
+    env.reset_at = valid_reset_at;
     env
 }
 
 /// Classifies a process exit code and optional OS signal into a canonical
 /// [`FailureEnvelopeV1`]:
-/// - Exit 64 pre-start -> `origin: launcher`, `stage: pre_start`, `category: launch_failure`, `turnAccepted: false`
-/// - SIGKILL / exit 137 / OOM stderr -> `origin: host`, `category: oom_kill`
+/// - Exit 64 pre-start (when turn was NOT yet accepted) -> `origin: launcher`,
+///   `stage: pre_start`, `category: launch_failure`, `turnAccepted: false`
+/// - SIGKILL / exit 137 / exact OOM stderr markers -> `origin: host`, `category: oom_kill`
 /// - SQLite busy stderr -> `origin: runtime`, `category: sqlite_busy`
 /// - Delivered final answer -> `stage: post_output`
 pub fn classify_process_exit(
@@ -909,17 +1598,40 @@ pub fn classify_process_exit(
     stderr: Option<&str>,
     final_answer_delivered: bool,
 ) -> FailureEnvelopeV1 {
-    let bounded_stderr = stderr.map(|s| {
-        let redacted = redact_secrets(s);
-        let (b, _) = truncate_utf8_bytes(&redacted, MAX_BOUNDED_STDERR_CHARS);
-        b
-    });
+    classify_process_exit_with_acceptance(
+        exit_code,
+        signal,
+        stderr,
+        final_answer_delivered,
+        final_answer_delivered,
+    )
+}
+
+/// Like [`classify_process_exit`], with explicit `turn_accepted` state so an
+/// exit 64 after a turn has already started/produced tool calls reports
+/// `stage: mid_stream` and `turnAccepted: true` rather than `pre_start`.
+pub fn classify_process_exit_with_acceptance(
+    exit_code: Option<i32>,
+    signal: Option<&str>,
+    stderr: Option<&str>,
+    final_answer_delivered: bool,
+    turn_accepted: bool,
+) -> FailureEnvelopeV1 {
+    let bounded_stderr = sanitise_stderr(stderr);
     let stderr_lower = bounded_stderr
         .as_deref()
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let safe_signal = signal.and_then(|s| {
+        let (bounded, _) = truncate_utf8_chars(s, 64);
+        if bounded.trim().is_empty() {
+            None
+        } else {
+            Some(bounded)
+        }
+    });
 
-    if exit_code == Some(64) && !final_answer_delivered {
+    if exit_code == Some(64) && !final_answer_delivered && !turn_accepted {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Launcher,
             FailureStage::PreStart,
@@ -939,10 +1651,9 @@ pub fn classify_process_exit(
         FailureStage::MidStream
     };
 
-    if signal == Some("SIGKILL")
+    if safe_signal.as_deref() == Some("SIGKILL")
         || exit_code == Some(137)
-        || stderr_lower.contains("out of memory")
-        || stderr_lower.contains("oom")
+        || has_oom_stderr_marker(&stderr_lower)
     {
         let mut env = FailureEnvelopeV1::new(
             FailureOrigin::Host,
@@ -953,7 +1664,7 @@ pub fn classify_process_exit(
             "process terminated due to out-of-memory (SIGKILL / exit 137)",
         );
         env.exit_code = exit_code;
-        env.signal = signal.map(ToString::to_string);
+        env.signal = safe_signal;
         env.bounded_stderr = bounded_stderr;
         return env;
     }
@@ -968,7 +1679,7 @@ pub fn classify_process_exit(
             "runtime sqlite store reported SQLITE_BUSY",
         );
         env.exit_code = exit_code;
-        env.signal = signal.map(ToString::to_string);
+        env.signal = safe_signal;
         env.bounded_stderr = bounded_stderr;
         return env;
     }
@@ -982,7 +1693,7 @@ pub fn classify_process_exit(
         format!("harness process ended unexpectedly (exit={exit_code:?}, signal={signal:?})"),
     );
     env.exit_code = exit_code;
-    env.signal = signal.map(ToString::to_string);
+    env.signal = safe_signal;
     env.bounded_stderr = bounded_stderr;
     env
 }
@@ -999,11 +1710,7 @@ pub fn classify_tool_exit(exit_code: i32, stderr: Option<&str>) -> FailureEnvelo
         format!("tool command exited with code {exit_code}"),
     );
     env.exit_code = Some(exit_code);
-    env.bounded_stderr = stderr.map(|s| {
-        let redacted = redact_secrets(s);
-        let (b, _) = truncate_utf8_bytes(&redacted, MAX_BOUNDED_STDERR_CHARS);
-        b
-    });
+    env.bounded_stderr = sanitise_stderr(stderr);
     env
 }
 

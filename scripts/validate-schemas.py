@@ -3277,6 +3277,26 @@ def validate_acp_normalised_event_stdlib(data: object) -> list[str]:
     elif telemetry is not None:
         if not isinstance(telemetry, dict):
             errors.append("telemetry must be null or an object")
+        else:
+            tkeys = set(telemetry.keys())
+            tmissing = VENDOR_TELEMETRY_REQUIRED - tkeys
+            textra = tkeys - VENDOR_TELEMETRY_REQUIRED
+            if tmissing:
+                errors.append(f"telemetry missing required fields: {sorted(tmissing)}")
+            if textra:
+                errors.append(f"telemetry has unexpected fields: {sorted(textra)}")
+            if not tmissing and not textra:
+                _check_non_empty_len(errors, "telemetry.vendorPrefix", telemetry["vendorPrefix"], 128)
+                _check_non_empty_len(errors, "telemetry.frameType", telemetry["frameType"], 128)
+                _check_non_empty_len(errors, "telemetry.reason", telemetry["reason"], 1024)
+                verr = telemetry["validationError"]
+                if verr is not None:
+                    _check_non_empty_len(errors, "telemetry.validationError", verr, 2048)
+                _check_non_empty_len(errors, "telemetry.harnessName", telemetry["harnessName"], 128)
+                _check_non_empty_len(errors, "telemetry.sessionId", telemetry["sessionId"], 256)
+                bsize = telemetry["byteSize"]
+                if not (is_strict_int(bsize) and 0 <= bsize <= 1_073_741_824):
+                    errors.append("telemetry.byteSize must be an integer in 0..=1073741824")
 
     return errors
 

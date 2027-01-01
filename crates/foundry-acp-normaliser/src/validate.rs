@@ -117,6 +117,15 @@ pub fn is_valid_rfc3339(value: &str) -> bool {
     }
 }
 
+/// Safely truncates `input` to at most `max_chars` Unicode scalar values.
+/// Returns `(truncated_string, was_truncated)`.
+pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> (String, bool) {
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (input[..byte_idx].to_string(), true),
+        None => (input.to_string(), false),
+    }
+}
+
 /// Safely truncates `input` to at most `max_bytes` UTF-8 bytes without splitting
 /// a multi-byte character. Returns `(truncated_string, was_truncated)`.
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
@@ -130,49 +139,397 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
     (input[..end].to_string(), true)
 }
 
-/// Redacts common credential patterns (bearer tokens, API keys, PEM blocks,
-/// basic auth, JWT-like tokens) from diagnostic/telemetry strings.
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
-    const PREFIXES: &[&str] = &[
-        "Bearer ",
-        "Basic ",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxs-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "eyJ",
-    ];
-    for prefix in PREFIXES {
-        while let Some(start) = out.find(prefix) {
-            let after_prefix = start + prefix.len();
-            let mut end = after_prefix;
-            for (offset, ch) in out[after_prefix..].char_indices() {
-                if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ']' | ')' | ';') {
-                    break;
-                }
-                end = after_prefix + offset + ch.len_utf8();
+fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+}
+
+fn is_token_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b',' | b'}' | b']' | b')' | b';' | b'&' | b'<' | b'>'
+        )
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn scan_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && !is_token_delimiter(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn try_match_url_creds(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Must start with an ASCII letter at a word boundary, e.g. `https://user:pass@host`.
+    if !is_word_boundary_before(bytes, i) || !bytes[i].is_ascii_alphabetic() {
+        return None;
+    }
+    // Scan scheme: [A-Za-z][A-Za-z0-9+.-]{0,23}://
+    let mut j = i + 1;
+    let scheme_limit = (i + 24).min(bytes.len());
+    while j < scheme_limit
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'+' | b'.' | b'-'))
+    {
+        j += 1;
+    }
+    if j + 3 > bytes.len() || &bytes[j..j + 3] != b"://" {
+        return None;
+    }
+    let after_scheme = j + 3;
+    // Scan bounded userinfo up to 256 bytes for `user:pass@`.
+    let scan_limit = (after_scheme + 256).min(bytes.len());
+    let mut k = after_scheme;
+    let mut saw_colon = false;
+    while k < scan_limit {
+        let b = bytes[k];
+        if b == b'@' {
+            if saw_colon && k > after_scheme {
+                return Some((after_scheme, k + 1));
             }
-            if end == after_prefix {
-                // Avoid infinite loop if nothing followed the prefix.
-                out.replace_range(start..after_prefix, "[REDACTED]");
-            } else {
-                out.replace_range(start..end, "[REDACTED]");
+            return None;
+        }
+        if b == b':' {
+            saw_colon = true;
+        } else if b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'') {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+const SECRET_FIELD_KEYS: &[&[u8]] = &[
+    b"refresh_token",
+    b"access_token",
+    b"client_secret",
+    b"private_key",
+    b"password",
+    b"passwd",
+    b"api_key",
+    b"api-key",
+    b"apikey",
+    b"secret",
+    b"token",
+];
+
+fn try_match_json_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Matches `"<key>"\s*:\s*"<value>"` starting at `i` where `bytes[i] == b'"'`.
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let key_start = i + 1;
+    let mut matched_key_len = None;
+    for key in SECRET_FIELD_KEYS {
+        if starts_with_ignore_ascii_case(&bytes[key_start..], key)
+            && bytes.get(key_start + key.len()) == Some(&b'"')
+        {
+            matched_key_len = Some(key.len());
+            break;
+        }
+    }
+    let key_len = matched_key_len?;
+    let mut j = key_start + key_len + 1; // right after closing quote of key
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let val_open_quote = j;
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            // Return (prefix_end including opening quote, end including closing quote)
+            return Some((val_open_quote + 1, j + 1));
+        }
+        j += 1;
+    }
+    // Unterminated JSON string value: redact to end of input.
+    Some((val_open_quote + 1, bytes.len()))
+}
+
+fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Matches `key=value` or `key: value` at a word boundary.
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let mut matched_key_len = None;
+    for key in SECRET_FIELD_KEYS {
+        if starts_with_ignore_ascii_case(&bytes[i..], key) {
+            let after = i + key.len();
+            if matches!(bytes.get(after), Some(b'=')) {
+                matched_key_len = Some((key.len(), true));
+                break;
             }
         }
     }
-    if let Some(begin) = out.find("-----BEGIN ") {
-        out.replace_range(begin.., "[REDACTED_PEM]");
+    let (key_len, _is_eq) = matched_key_len?;
+    let val_start = i + key_len + 1; // right after '='
+    if val_start >= bytes.len() {
+        return Some((val_start, val_start));
     }
+    let val_end = if matches!(bytes[val_start], b'"' | b'\'') {
+        let quote = bytes[val_start];
+        let mut j = val_start + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == quote {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        j
+    } else {
+        scan_token_end(bytes, val_start)
+    };
+    Some((val_start, val_end))
+}
+
+fn try_match_cookie_header(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let header_len = if starts_with_ignore_ascii_case(&bytes[i..], b"set-cookie:") {
+        "set-cookie:".len()
+    } else if starts_with_ignore_ascii_case(&bytes[i..], b"cookie:") {
+        "cookie:".len()
+    } else {
+        return None;
+    };
+    let mut val_start = i + header_len;
+    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+        val_start += 1;
+    }
+    let mut val_end = val_start;
+    while val_end < bytes.len() && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'' | b'}') {
+        val_end += 1;
+    }
+    Some((val_start, val_end))
+}
+
+fn try_match_auth_scheme(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let scheme_len = if starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
+        6
+    } else if starts_with_ignore_ascii_case(&bytes[i..], b"basic") {
+        5
+    } else {
+        return None;
+    };
+    let mut j = i + scheme_len;
+    if !matches!(bytes.get(j), Some(b' ' | b'\t')) {
+        return None;
+    }
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let token_end = scan_token_end(bytes, j);
+    Some(token_end)
+}
+
+const TOKEN_PREFIXES: &[&[u8]] = &[
+    b"sk_live_",
+    b"sk_test_",
+    b"sk-",
+    b"glpat-",
+    b"github_pat_",
+    b"ghp_",
+    b"gho_",
+    b"ghs_",
+    b"ghu_",
+    b"xoxb-",
+    b"xoxp-",
+    b"xoxs-",
+    b"AKIA",
+    b"ASIA",
+    b"AIza",
+    b"eyJ",
+];
+
+fn try_match_token_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_word_boundary_before(bytes, i) {
+        return None;
+    }
+    for prefix in TOKEN_PREFIXES {
+        if bytes[i..].starts_with(prefix) {
+            let after_prefix = i + prefix.len();
+            let end = scan_token_end(bytes, after_prefix);
+            return Some(end.max(after_prefix));
+        }
+    }
+    None
+}
+
+/// Redacts common credential patterns (bearer/basic tokens, API keys, PEM
+/// blocks, cookies, URL credentials, JSON/KV secret fields, JWTs) from
+/// diagnostic/telemetry strings in a single O(n) pass.
+pub fn redact_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // Fast-path non-trigger bytes (whitespace, punctuation, digits, etc.)
+        if b < 0x80 && !b.is_ascii_alphabetic() && b != b'-' && b != b'"' {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // 1. PEM blocks (`-----BEGIN ... PRIVATE KEY-----` or generic `-----BEGIN ...`)
+        if b == b'-' {
+            if bytes[i..].starts_with(b"-----BEGIN ") {
+                out.push_str("[REDACTED_PEM]");
+                if let Some(end_rel) = input[i..].find("-----END ") {
+                    let end_start = i + end_rel;
+                    if let Some(nl_rel) = input[end_start..].find('\n') {
+                        i = end_start + nl_rel + 1;
+                    } else {
+                        i = bytes.len();
+                    }
+                } else {
+                    i = bytes.len();
+                }
+                continue;
+            }
+            out.push('-');
+            i += 1;
+            continue;
+        }
+
+        // 2. JSON secret fields (`"password": "..."`, `"api_key": "..."`, etc.)
+        if b == b'"' {
+            if let Some((val_content_start, after_closing_quote)) =
+                try_match_json_secret_field(bytes, i)
+            {
+                out.push_str(&input[i..val_content_start]);
+                out.push_str("[REDACTED]");
+                if after_closing_quote <= bytes.len()
+                    && after_closing_quote > val_content_start
+                    && bytes[after_closing_quote - 1] == b'"'
+                {
+                    out.push('"');
+                }
+                i = after_closing_quote;
+                continue;
+            }
+            out.push('"');
+            i += 1;
+            continue;
+        }
+
+        // All remaining patterns require a word boundary before `i` and ASCII alpha start.
+        if b.is_ascii_alphabetic() && is_word_boundary_before(bytes, i) {
+            // 3. Token prefixes (`sk-`, `sk_live_`, `glpat-`, `ghp_`, `AIza`, `eyJ`, etc.)
+            if matches!(b, b's' | b'g' | b'x' | b'A' | b'e')
+                && let Some(end) = try_match_token_prefix(bytes, i)
+            {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+
+            // 4. Case-insensitive Bearer / Basic auth with 1+ horizontal whitespace
+            if matches!(b, b'b' | b'B')
+                && let Some(end) = try_match_auth_scheme(bytes, i)
+            {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+
+            // 5. HTTP Cookie / Set-Cookie headers
+            if matches!(b, b'c' | b'C' | b's' | b'S')
+                && let Some((val_start, val_end)) = try_match_cookie_header(bytes, i)
+            {
+                out.push_str(&input[i..val_start]);
+                out.push_str("[REDACTED]");
+                i = val_end;
+                continue;
+            }
+
+            // 6. Key=value secret fields (`refresh_token=...`, `access_token=...`, `password=...`, etc.)
+            if matches!(
+                b,
+                b'r' | b'R' | b'a' | b'A' | b'c' | b'C' | b'p' | b'P' | b's' | b'S' | b't' | b'T'
+            ) && let Some((val_start, val_end)) = try_match_kv_secret_field(bytes, i)
+            {
+                out.push_str(&input[i..val_start]);
+                out.push_str("[REDACTED]");
+                i = val_end;
+                continue;
+            }
+
+            // 7. URL credentials (`scheme://user:pass@host`)
+            if let Some((after_scheme, after_at)) = try_match_url_creds(bytes, i) {
+                out.push_str(&input[i..after_scheme]);
+                out.push_str("[REDACTED]@");
+                i = after_at;
+                continue;
+            }
+        }
+
+        // Default: copy next ASCII byte or UTF-8 character verbatim.
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
     out
+}
+
+/// Truncates `input` to `max_input_bytes` BEFORE running O(n) secret redaction,
+/// then truncates the redacted output to `max_output_chars` Unicode scalar values.
+pub fn redact_and_bound_chars(
+    input: &str,
+    max_input_bytes: usize,
+    max_output_chars: usize,
+) -> (String, bool) {
+    let (pre_capped, pre_trunc) = truncate_utf8_bytes(input, max_input_bytes);
+    let redacted = redact_secrets(&pre_capped);
+    let (bounded, post_trunc) = truncate_utf8_chars(&redacted, max_output_chars);
+    (bounded, pre_trunc || post_trunc)
+}
+
+/// Truncates `input` to `max_input_bytes` BEFORE running O(n) secret redaction,
+/// then truncates the redacted output to `max_output_bytes` UTF-8 bytes.
+pub fn redact_and_bound_bytes(
+    input: &str,
+    max_input_bytes: usize,
+    max_output_bytes: usize,
+) -> (String, bool) {
+    let (pre_capped, pre_trunc) = truncate_utf8_bytes(input, max_input_bytes);
+    let redacted = redact_secrets(&pre_capped);
+    let (bounded, post_trunc) = truncate_utf8_bytes(&redacted, max_output_bytes);
+    (bounded, pre_trunc || post_trunc)
 }
 
 /// Validates a [`FailureEnvelopeV1`] against all v1 schema and cross-field invariants.
@@ -286,6 +643,32 @@ pub fn validate_acp_normalised_event(event: &AcpNormalisedEventV1) -> Result<(),
         (_, None) => {}
     }
 
+    let validate_telemetry = |t: &crate::types::VendorTelemetryV1, v: &mut Vec<String>| {
+        if !is_non_empty(&t.vendor_prefix) || t.vendor_prefix.chars().count() > 128 {
+            v.push("telemetry.vendorPrefix must be non-empty <= 128 chars".to_string());
+        }
+        if !is_non_empty(&t.frame_type) || t.frame_type.chars().count() > 128 {
+            v.push("telemetry.frameType must be non-empty <= 128 chars".to_string());
+        }
+        if !is_non_empty(&t.reason) || t.reason.chars().count() > 1024 {
+            v.push("telemetry.reason must be non-empty <= 1024 chars".to_string());
+        }
+        if let Some(verr) = &t.validation_error
+            && (!is_non_empty(verr) || verr.chars().count() > 2048)
+        {
+            v.push("telemetry.validationError must be null or non-empty <= 2048 chars".to_string());
+        }
+        if !is_non_empty(&t.harness_name) || t.harness_name.chars().count() > 128 {
+            v.push("telemetry.harnessName must be non-empty <= 128 chars".to_string());
+        }
+        if !is_non_empty(&t.session_id) || t.session_id.chars().count() > 256 {
+            v.push("telemetry.sessionId must be non-empty <= 256 chars".to_string());
+        }
+        if t.byte_size > 1_073_741_824 {
+            v.push("telemetry.byteSize must be <= 1073741824".to_string());
+        }
+    };
+
     if matches!(
         event.event_kind,
         AcpEventKind::VendorExtensionUnrecognised | AcpEventKind::VendorExtensionMalformed
@@ -293,23 +676,7 @@ pub fn validate_acp_normalised_event(event: &AcpNormalisedEventV1) -> Result<(),
         match &event.telemetry {
             None => v.push("vendor extension event requires telemetry object".to_string()),
             Some(t) => {
-                if !is_non_empty(&t.vendor_prefix) || t.vendor_prefix.chars().count() > 128 {
-                    v.push("telemetry.vendorPrefix must be non-empty <= 128 chars".to_string());
-                }
-                if !is_non_empty(&t.frame_type) || t.frame_type.chars().count() > 128 {
-                    v.push("telemetry.frameType must be non-empty <= 128 chars".to_string());
-                }
-                if !is_non_empty(&t.reason) || t.reason.chars().count() > 1024 {
-                    v.push("telemetry.reason must be non-empty <= 1024 chars".to_string());
-                }
-                if let Some(verr) = &t.validation_error
-                    && (!is_non_empty(verr) || verr.chars().count() > 2048)
-                {
-                    v.push(
-                        "telemetry.validationError must be null or non-empty <= 2048 chars"
-                            .to_string(),
-                    );
-                }
+                validate_telemetry(t, &mut v);
                 if event.event_kind == AcpEventKind::VendorExtensionMalformed
                     && t.validation_error.is_none()
                 {
@@ -318,17 +685,10 @@ pub fn validate_acp_normalised_event(event: &AcpNormalisedEventV1) -> Result<(),
                             .to_string(),
                     );
                 }
-                if !is_non_empty(&t.harness_name) || t.harness_name.chars().count() > 128 {
-                    v.push("telemetry.harnessName must be non-empty <= 128 chars".to_string());
-                }
-                if !is_non_empty(&t.session_id) || t.session_id.chars().count() > 256 {
-                    v.push("telemetry.sessionId must be non-empty <= 256 chars".to_string());
-                }
-                if t.byte_size > 1_073_741_824 {
-                    v.push("telemetry.byteSize must be <= 1073741824".to_string());
-                }
             }
         }
+    } else if let Some(t) = &event.telemetry {
+        validate_telemetry(t, &mut v);
     }
 
     ValidationError::finish(v)
