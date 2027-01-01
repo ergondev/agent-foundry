@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -346,8 +347,11 @@ async fn route_rest(
     ("404 Not Found", json!({"status": "Failure"}).to_string())
 }
 
+static TOKEN_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn temp_token_file() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("foundry-e2e-{}", std::process::id()));
+    let seq = TOKEN_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("foundry-e2e-{}-{seq}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("token");
     std::fs::write(&path, "test-sa-token").expect("write token");
