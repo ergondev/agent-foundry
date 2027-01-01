@@ -47,6 +47,7 @@ pub struct PodStatusSnapshot {
     pub phase: String,
     pub container_exit_code: Option<i32>,
     pub reason: Option<String>,
+    pub session_id_annotation: Option<String>,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -182,6 +183,8 @@ impl LiveK8sTransport {
         };
 
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
 
@@ -641,45 +644,52 @@ impl K8sTransport for LiveK8sTransport {
             let _ = stderr.flush().await;
 
             // Poll Pod status briefly for final container exitCode.
+            // Never report exit_code 0 unless we observe container exitCode == 0 or phase == Succeeded.
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                if let Ok(snap) = self.get_pod(namespace, pod_name).await {
-                    if let Some(code) = snap.container_exit_code {
-                        return Ok(ExecOutcome {
-                            exit_code: code,
-                            failure_reason: if code == 0 {
-                                None
+                match self.get_pod(namespace, pod_name).await {
+                    Ok(snap) => {
+                        if let Some(code) = snap.container_exit_code {
+                            return Ok(ExecOutcome {
+                                exit_code: code,
+                                failure_reason: if code == 0 {
+                                    None
+                                } else {
+                                    snap.reason.or(error_reason)
+                                },
+                            });
+                        }
+                        if matches!(snap.phase.as_str(), "Succeeded" | "Failed") {
+                            let code = if snap.phase == "Succeeded" {
+                                0
                             } else {
-                                snap.reason.or(error_reason)
-                            },
+                                channel_exit_code.filter(|&c| c != 0).unwrap_or(1)
+                            };
+                            return Ok(ExecOutcome {
+                                exit_code: code,
+                                failure_reason: if code == 0 {
+                                    None
+                                } else {
+                                    snap.reason.or(error_reason)
+                                },
+                            });
+                        }
+                    }
+                    Err(SessionError::NotFound(_)) => {
+                        return Ok(ExecOutcome {
+                            exit_code: channel_exit_code.filter(|&c| c != 0).unwrap_or(1),
+                            failure_reason: Some(error_reason.unwrap_or_else(|| {
+                                "agent pod disappeared before exit status could be observed"
+                                    .to_string()
+                            })),
                         });
                     }
-                    if matches!(snap.phase.as_str(), "Succeeded" | "Failed") {
-                        let code = if snap.phase == "Succeeded" {
-                            0
-                        } else {
-                            channel_exit_code.unwrap_or(1)
-                        };
-                        return Ok(ExecOutcome {
-                            exit_code: code,
-                            failure_reason: if code == 0 {
-                                None
-                            } else {
-                                snap.reason.or(error_reason)
-                            },
-                        });
-                    }
+                    Err(_) => {}
                 }
                 if Instant::now() >= deadline {
-                    if let Some(code) = channel_exit_code {
-                        return Ok(ExecOutcome {
-                            exit_code: code,
-                            failure_reason: if code == 0 { None } else { error_reason },
-                        });
-                    }
-                    // Fail closed if we cannot observe container termination.
+                    // Fail closed: never return 0 if we could not observe terminal Pod status.
                     return Ok(ExecOutcome {
-                        exit_code: 1,
+                        exit_code: channel_exit_code.filter(|&c| c != 0).unwrap_or(1),
                         failure_reason: Some(error_reason.unwrap_or_else(|| {
                             "timed out waiting for container exit status after attach closed"
                                 .to_string()
@@ -693,12 +703,13 @@ impl K8sTransport for LiveK8sTransport {
 }
 
 /// Parses a Kubernetes `v1.Status` JSON payload received on `CHANNEL_ERROR`.
-/// Returns `Some((Some(exit_code), reason))` when a valid Status JSON is parsed.
+/// On `/attach`, `status: "Success"` only indicates the attach stream closed cleanly,
+/// NOT that the container exited 0, so it returns `Some((None, None))`.
 pub(crate) fn parse_k8s_status_error(raw: &str) -> Option<(Option<i32>, Option<String>)> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let status = val.get("status").and_then(Value::as_str)?;
     if status == "Success" {
-        return Some((Some(0), None));
+        return Some((None, None));
     }
     let mut exit_code = None;
     if let Some(causes) = val
@@ -756,11 +767,17 @@ pub(crate) fn parse_pod_snapshot(pod: &Value) -> PodStatusSnapshot {
         }
     }
 
+    let session_id_annotation =
+        pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
+            .as_str()
+            .map(ToString::to_string);
+
     PodStatusSnapshot {
         uid,
         phase,
         container_exit_code: exit_code,
         reason,
+        session_id_annotation,
     }
 }
 
@@ -915,6 +932,10 @@ impl K8sTransport for MockK8sTransport {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            let session_id_annotation =
+                pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
+                    .as_str()
+                    .map(ToString::to_string);
             let mut st = self
                 .state
                 .lock()
@@ -925,6 +946,7 @@ impl K8sTransport for MockK8sTransport {
                 phase: "Running".to_string(),
                 container_exit_code: None,
                 reason: None,
+                session_id_annotation,
             })
         })
     }
@@ -939,15 +961,20 @@ impl K8sTransport for MockK8sTransport {
                 .state
                 .lock()
                 .map_err(|_| SessionError::Backend("mock lock poisoned".to_string()))?;
-            if !st.pods.contains_key(pod_name) {
+            let Some(pod) = st.pods.get(pod_name) else {
                 return Err(SessionError::NotFound(pod_name.to_string()));
-            }
+            };
+            let session_id_annotation =
+                pod["metadata"]["annotations"]["agent-foundry.ergondev.io/session-id"]
+                    .as_str()
+                    .map(ToString::to_string);
             if st.deleted_pods.iter().any(|p| p == pod_name) {
                 return Ok(PodStatusSnapshot {
                     uid: Some(format!("uid-{pod_name}")),
                     phase: "Succeeded".to_string(),
                     container_exit_code: Some(st.attach_exit_code),
                     reason: Some("Terminated".to_string()),
+                    session_id_annotation,
                 });
             }
             Ok(PodStatusSnapshot {
@@ -955,6 +982,7 @@ impl K8sTransport for MockK8sTransport {
                 phase: "Running".to_string(),
                 container_exit_code: None,
                 reason: None,
+                session_id_annotation,
             })
         })
     }
@@ -1008,7 +1036,8 @@ mod tests {
     #[test]
     fn parses_k8s_status_error_channel() {
         let ok = r#"{"metadata":{},"status":"Success"}"#;
-        assert_eq!(parse_k8s_status_error(ok), Some((Some(0), None)));
+        // On /attach, channel 3 Success means stream closed, NOT container exit 0.
+        assert_eq!(parse_k8s_status_error(ok), Some((None, None)));
 
         let fail = r#"{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}"#;
         let (code, reason) = parse_k8s_status_error(fail).unwrap();

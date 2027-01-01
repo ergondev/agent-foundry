@@ -2,7 +2,7 @@
 //!
 //! Enforces strict sandbox invariants by construction:
 //! - Zero `hostPath` volumes.
-//! - `automountServiceAccountToken: false`.
+//! - `automountServiceAccountToken: false` and `enableServiceLinks: false`.
 //! - `hostNetwork: false`, `hostPID: false`, `hostIPC: false`.
 //! - Non-root UID/GID (`runAsNonRoot: true`), `seccompProfile: RuntimeDefault`,
 //!   `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
@@ -10,6 +10,8 @@
 //! - Escapes `$` -> `$$` in `command`, `args`, and plain `env` values so Kubelet
 //!   never expands `$(SECRET_VAR)` into process arguments.
 //! - High-confidence plaintext secrets rejected from `command`, `args`, and plain `env`.
+//! - Secret config files (`--mcp-config`, `--settings`) projected read-only (`0400`)
+//!   at `/run/foundry-secrets/` from the per-session Secret.
 //! - Spec annotations filtered strictly to `agent-foundry.ergondev.io/user-*`.
 
 use std::collections::BTreeMap;
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::K8sRuntimeConfig;
+use crate::scrub::SECRET_FILES_MOUNT_DIR;
 
 const AGENT_CONTAINER_NAME: &str = "agent";
 const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
@@ -38,6 +41,9 @@ pub struct ExecInvocation {
     pub plain_env: BTreeMap<String, String>,
     /// Secret environment variables placed into the per-session Kubernetes `Secret`.
     pub secret_env: BTreeMap<String, String>,
+    /// Read-only secret config files (filename -> content) projected into
+    /// `/run/foundry-secrets/<filename>` with mode `0400` from the per-session `Secret`.
+    pub secret_files: BTreeMap<String, String>,
     /// Whether the container requires interactive stdin (`stdin: true, stdinOnce: true`).
     pub interactive_stdin: bool,
 }
@@ -45,24 +51,37 @@ pub struct ExecInvocation {
 impl fmt::Debug for ExecInvocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let secret_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
+        let file_keys: Vec<&str> = self.secret_files.keys().map(String::as_str).collect();
         f.debug_struct("ExecInvocation")
             .field("command", &self.command)
             .field("args_len", &self.args.len())
             .field("plain_env_keys", &self.plain_env.keys().collect::<Vec<_>>())
             .field("secret_env_keys", &secret_keys)
+            .field("secret_file_names", &file_keys)
             .field("interactive_stdin", &self.interactive_stdin)
             .finish()
     }
 }
 
 /// Rendered Kubernetes manifests for a single Agent Foundry session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SessionManifests {
     pub namespace: String,
     pub pod_name: String,
     pub secret_name: Option<String>,
     pub pod: Value,
     pub secret: Option<Value>,
+}
+
+impl fmt::Debug for SessionManifests {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionManifests")
+            .field("namespace", &self.namespace)
+            .field("pod_name", &self.pod_name)
+            .field("secret_name", &self.secret_name)
+            .field("has_secret", &self.secret.is_some())
+            .finish()
+    }
 }
 
 /// Deterministically derives a DNS-1123 Pod name (`<= 63` chars) from `session_id`.
@@ -128,10 +147,11 @@ pub fn build_session_manifests(
     validate_no_plaintext_secrets(invocation)?;
 
     let pod_name = deterministic_pod_name(&spec.session_id);
-    let secret_name = if invocation.secret_env.is_empty() {
-        None
-    } else {
+    let has_secret_data = !invocation.secret_env.is_empty() || !invocation.secret_files.is_empty();
+    let secret_name = if has_secret_data {
         Some(deterministic_secret_name(&spec.session_id))
+    } else {
+        None
     };
 
     let cpu_limit_m = spec
@@ -162,15 +182,42 @@ pub fn build_session_manifests(
         .map(|b| (b / (1024 * 1024)).max(1))
         .unwrap_or(u64::from(cfg.default_disk_mib));
 
-    let working_dir = match spec.backend.workspace_rel_path.as_deref() {
-        Some(rel) if !rel.is_empty() => {
-            format!(
-                "{}/{}",
-                cfg.workspace_mount_path.trim_end_matches('/'),
-                rel.trim_start_matches('/')
-            )
-        }
-        _ => cfg.workspace_mount_path.clone(),
+    // Apply workspace subpath AT MOST ONCE:
+    // - When a workspace PVC is configured and either `cfg.workspace_subpath` or
+    //   `spec.backend.workspace_rel_path` is set, mount that subPath directly at
+    //   `cfg.workspace_mount_path` and keep `workingDir = cfg.workspace_mount_path`
+    //   so the Pod is isolated to that subpath and never doubles it (`org/a/org/a`).
+    // - When no PVC is configured (`emptyDir`), `subPath` does not apply and
+    //   `workingDir` stays at `cfg.workspace_mount_path` (or nested rel path if set).
+    let effective_pvc_subpath: Option<&str> = if cfg.workspace_pvc.is_some() {
+        cfg.workspace_subpath
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                spec.backend
+                    .workspace_rel_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        None
+    };
+
+    let working_dir = if effective_pvc_subpath.is_some() {
+        cfg.workspace_mount_path.clone()
+    } else if let Some(rel) = spec
+        .backend
+        .workspace_rel_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        format!(
+            "{}/{}",
+            cfg.workspace_mount_path.trim_end_matches('/'),
+            rel.trim_start_matches('/')
+        )
+    } else {
+        cfg.workspace_mount_path.clone()
     };
 
     // Assemble env list: plain_env + secretKeyRef entries + mandatory HOME/TMPDIR.
@@ -216,8 +263,8 @@ pub fn build_session_manifests(
         }
     }
 
-    // Volumes: strictly emptyDir, optional PVC, and optional read-only OCI image volumes.
-    // Zero hostPath volumes are ever emitted.
+    // Volumes: strictly emptyDir, optional PVC, per-session Secret files, and optional
+    // read-only OCI image volumes. Zero hostPath volumes are ever emitted.
     let mut volumes = vec![json!({
         "name": "tmp",
         "emptyDir": { "sizeLimit": format!("{}Mi", disk_limit_mi.min(2048)) }
@@ -256,12 +303,40 @@ pub fn build_session_manifests(
         "name": "workspace",
         "mountPath": cfg.workspace_mount_path
     });
-    if cfg.workspace_pvc.is_some()
-        && let Some(ref sub) = cfg.workspace_subpath
-    {
+    if let Some(sub) = effective_pvc_subpath {
         ws_mount["subPath"] = json!(sub);
     }
     volume_mounts.push(ws_mount);
+
+    // Mount projected read-only secret config files (mode 0400) if present.
+    if let Some(ref sec_name) = secret_name
+        && !invocation.secret_files.is_empty()
+    {
+        let items: Vec<Value> = invocation
+            .secret_files
+            .keys()
+            .map(|filename| {
+                json!({
+                    "key": filename,
+                    "path": filename,
+                    "mode": 256
+                })
+            })
+            .collect();
+        volumes.push(json!({
+            "name": "foundry-secret-files",
+            "secret": {
+                "secretName": sec_name,
+                "defaultMode": 256,
+                "items": items
+            }
+        }));
+        volume_mounts.push(json!({
+            "name": "foundry-secret-files",
+            "mountPath": SECRET_FILES_MOUNT_DIR,
+            "readOnly": true
+        }));
+    }
 
     // Mount read-only OCI image volumes from K8sRuntimeConfig.toolset_images.
     for mount in &cfg.toolset_images {
@@ -344,7 +419,8 @@ pub fn build_session_manifests(
         "resources": {
             "requests": {
                 "cpu": format!("{cpu_req_m}m"),
-                "memory": format!("{mem_req_mi}Mi")
+                "memory": format!("{mem_req_mi}Mi"),
+                "ephemeral-storage": format!("{}Mi", disk_limit_mi.min(512))
             },
             "limits": {
                 "cpu": format!("{cpu_limit_m}m"),
@@ -353,45 +429,51 @@ pub fn build_session_manifests(
             }
         },
         "securityContext": {
-            "allowPrivilegeEscalation": false,
-            "readOnlyRootFilesystem": true,
             "runAsNonRoot": true,
             "runAsUser": cfg.run_as_user,
             "runAsGroup": cfg.run_as_group,
+            "allowPrivilegeEscalation": false,
+            "readOnlyRootFilesystem": true,
             "capabilities": {
                 "drop": ["ALL"]
+            },
+            "seccompProfile": {
+                "type": "RuntimeDefault"
             }
         }
     });
 
     if !invocation.command.is_empty() {
-        let escaped_cmd: Vec<String> = invocation
-            .command
-            .iter()
-            .map(|s| escape_k8s_var_expansion(s))
-            .collect();
-        let escaped_args: Vec<String> = invocation
-            .args
-            .iter()
-            .map(|s| escape_k8s_var_expansion(s))
-            .collect();
-
         if invocation.interactive_stdin && cfg.attach_sync_handshake {
-            // Wait for a 1-byte newline handshake on stdin after WebSocket attach connects
-            // so fast commands never lose early stdout/stderr before attach completes.
-            let mut wrapped_args = Vec::with_capacity(escaped_cmd.len() + escaped_args.len());
-            wrapped_args.extend(escaped_cmd);
-            wrapped_args.extend(escaped_args);
-            container["command"] = json!([
-                "/bin/sh",
-                "-c",
-                "IFS= read -r _ || true; exec \"$$@\"",
-                "--"
-            ]);
+            // Wait for the 1-byte newline handshake sent by `attach_stdio` after
+            // the WebSocket attaches so early stdout/stderr is never lost.
+            // Note: `$$@` escapes `$@` against Kubelet variable expansion.
+            let mut wrapped_args: Vec<String> =
+                Vec::with_capacity(invocation.command.len() + invocation.args.len() + 3);
+            wrapped_args.push("-c".to_string());
+            wrapped_args.push("IFS= read -r _ || true; exec \"$$@\"".to_string());
+            wrapped_args.push("--".to_string());
+            for c in &invocation.command {
+                wrapped_args.push(escape_k8s_var_expansion(c));
+            }
+            for a in &invocation.args {
+                wrapped_args.push(escape_k8s_var_expansion(a));
+            }
+            container["command"] = json!(["/bin/sh"]);
             container["args"] = json!(wrapped_args);
         } else {
+            let escaped_cmd: Vec<String> = invocation
+                .command
+                .iter()
+                .map(|s| escape_k8s_var_expansion(s))
+                .collect();
             container["command"] = json!(escaped_cmd);
-            if !escaped_args.is_empty() {
+            if !invocation.args.is_empty() {
+                let escaped_args: Vec<String> = invocation
+                    .args
+                    .iter()
+                    .map(|s| escape_k8s_var_expansion(s))
+                    .collect();
                 container["args"] = json!(escaped_args);
             }
         }
@@ -450,6 +532,13 @@ pub fn build_session_manifests(
     });
 
     let secret = secret_name.as_ref().map(|sec_name| {
+        let mut string_data = BTreeMap::new();
+        for (k, v) in &invocation.secret_env {
+            string_data.insert(k.clone(), v.clone());
+        }
+        for (filename, content) in &invocation.secret_files {
+            string_data.insert(filename.clone(), content.clone());
+        }
         json!({
             "apiVersion": "v1",
             "kind": "Secret",
@@ -465,7 +554,7 @@ pub fn build_session_manifests(
                     "agent-foundry.ergondev.io/session-id": spec.session_id
                 }
             },
-            "stringData": invocation.secret_env
+            "stringData": string_data
         })
     });
 
@@ -630,14 +719,22 @@ mod tests {
     }
 
     #[test]
-    fn builds_hardened_zero_hostpath_pod_and_secret() {
+    fn builds_hardened_zero_hostpath_pod_and_projected_secret_files() {
         let spec = sample_spec();
         let cfg = K8sRuntimeConfig {
             namespace: "agent-sandbox".to_string(),
+            workspace_pvc: Some("ws-pvc".to_string()),
+            workspace_subpath: Some("org/a".to_string()),
             ..K8sRuntimeConfig::default()
         };
         let mut secret_env = BTreeMap::new();
         secret_env.insert("T3_MCP_AUTH_1".to_string(), "opaque-token".to_string());
+        let mut secret_files = BTreeMap::new();
+        secret_files.insert(
+            "mcp-config-0.json".to_string(),
+            r#"{"mcpServers":{"t3":{"headers":{"Authorization":"Bearer file-secret"}}}}"#
+                .to_string(),
+        );
         let invocation = ExecInvocation {
             command: vec!["codex".to_string()],
             args: vec![
@@ -648,6 +745,7 @@ mod tests {
             ],
             plain_env: BTreeMap::new(),
             secret_env,
+            secret_files,
             interactive_stdin: true,
         };
 
@@ -660,8 +758,31 @@ mod tests {
         let pod_str = manifests.pod.to_string();
         assert!(!pod_str.contains("hostPath"));
         assert!(!pod_str.contains("opaque-token"));
+        assert!(!pod_str.contains("file-secret"));
         // Kubelet $(VAR) expansion must be escaped as $$(VAR).
         assert!(pod_str.contains("echo $$(ANTHROPIC_API_KEY) $$$$"));
+        // Subpath applied ONCE: subPath=org/a, workingDir=/workspace (NOT /workspace/org/a).
+        assert_eq!(
+            manifests.pod["spec"]["containers"][0]["workingDir"],
+            json!("/workspace")
+        );
+        let ws_mount = manifests.pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "workspace")
+            .unwrap();
+        assert_eq!(ws_mount["subPath"], json!("org/a"));
+        // Secret files mounted read-only at /run/foundry-secrets.
+        let sec_mount = manifests.pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "foundry-secret-files")
+            .unwrap();
+        assert_eq!(sec_mount["mountPath"], json!("/run/foundry-secrets"));
+        assert_eq!(sec_mount["readOnly"], json!(true));
+
         assert_eq!(
             manifests.pod["spec"]["automountServiceAccountToken"],
             json!(false)
@@ -678,9 +799,11 @@ mod tests {
             json!(true)
         );
 
-        // Debug representation must redact secret values.
-        let dbg = format!("{invocation:?}");
-        assert!(!dbg.contains("opaque-token"));
+        // Debug representations must redact secret values.
+        assert!(!format!("{invocation:?}").contains("opaque-token"));
+        assert!(!format!("{invocation:?}").contains("file-secret"));
+        assert!(!format!("{manifests:?}").contains("opaque-token"));
+        assert!(!format!("{manifests:?}").contains("file-secret"));
     }
 
     #[test]
@@ -696,6 +819,7 @@ mod tests {
             ],
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
             interactive_stdin: true,
         };
         assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
@@ -712,6 +836,7 @@ mod tests {
             args: vec![],
             plain_env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());

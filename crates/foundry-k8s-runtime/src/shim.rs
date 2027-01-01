@@ -21,7 +21,7 @@ use crate::backend::KubernetesPodBackend;
 use crate::config::K8sRuntimeConfig;
 use crate::k8s_client::K8sTransport;
 use crate::pod_spec::ExecInvocation;
-use crate::scrub::{classify_provider_env, scrub_mcp_config_args};
+use crate::scrub::{classify_provider_env, extract_secret_config_args};
 
 /// Supported provider binaries that can be fronted by `foundry-t3-shim`.
 pub const SUPPORTED_PROVIDERS: &[&str] = &[
@@ -41,6 +41,8 @@ pub enum ShimError {
     UnsupportedProvider { provider: String, supported: String },
     #[error("argument scrubbing rejected invocation: {0}")]
     ScrubRejected(String),
+    #[error("working directory `{cwd}` is outside FOUNDRY_WORKSPACE_HOST_ROOT `{root}`")]
+    WorkspaceOutsideRoot { cwd: String, root: String },
     #[error("session error: {0}")]
     Session(#[from] foundry_session::SessionError),
 }
@@ -152,15 +154,52 @@ fn maybe_probe_response(
 
 /// Derives a safe relative workspace path from `FOUNDRY_WORKSPACE_SUBPATH` or by
 /// stripping `cfg.workspace_host_root` from the current working directory.
-fn derive_workspace_rel_path(cfg: &K8sRuntimeConfig, cwd: Option<&Path>) -> Option<String> {
+///
+/// Fails closed if `FOUNDRY_WORKSPACE_HOST_ROOT` is configured and `cwd` is missing,
+/// escapes `host_root`, or points at `host_root` itself.
+fn derive_workspace_rel_path(
+    cfg: &K8sRuntimeConfig,
+    cwd: Option<&Path>,
+) -> Result<Option<String>, ShimError> {
     if let Some(ref sub) = cfg.workspace_subpath {
-        return validate_rel_subpath(sub);
+        let Some(clean) = validate_rel_subpath(sub) else {
+            return Err(ShimError::WorkspaceOutsideRoot {
+                cwd: sub.clone(),
+                root: cfg
+                    .workspace_host_root
+                    .clone()
+                    .unwrap_or_else(|| "<workspace_subpath>".to_string()),
+            });
+        };
+        return Ok(Some(clean));
     }
-    let host_root = cfg.workspace_host_root.as_deref()?;
-    let cwd_path = cwd?;
-    let rel = cwd_path.strip_prefix(Path::new(host_root)).ok()?;
+
+    let Some(host_root) = cfg.workspace_host_root.as_deref() else {
+        return Ok(None);
+    };
+
+    let Some(cwd_path) = cwd else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: "<unknown>".to_string(),
+            root: host_root.to_string(),
+        });
+    };
+
+    let Ok(rel) = cwd_path.strip_prefix(Path::new(host_root)) else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: cwd_path.display().to_string(),
+            root: host_root.to_string(),
+        });
+    };
+
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    validate_rel_subpath(&rel_str)
+    let Some(clean) = validate_rel_subpath(&rel_str) else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: cwd_path.display().to_string(),
+            root: host_root.to_string(),
+        });
+    };
+    Ok(Some(clean))
 }
 
 fn validate_rel_subpath(raw: &str) -> Option<String> {
@@ -201,22 +240,20 @@ pub fn plan_shim_invocation_with_cwd(
         return Ok(probe);
     }
 
-    let (scrubbed_args, mcp_secrets) =
-        scrub_mcp_config_args(args).map_err(ShimError::ScrubRejected)?;
-    let (plain_env, mut secret_env) =
-        classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
-    for (k, v) in mcp_secrets {
-        secret_env.insert(k, v);
-    }
+    let (scrubbed_args, secret_files) =
+        extract_secret_config_args(args).map_err(ShimError::ScrubRejected)?;
+    let (plain_env, secret_env) = classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
 
-    // Derive deterministic or unique session identifiers from T3 env vars.
+    // Derive deterministic or unique session identifiers from T3 Code env vars (`T3CODE_*` first).
     let thread_id = env
-        .get("T3_THREAD_ID")
+        .get("T3CODE_THREAD_ID")
+        .or_else(|| env.get("T3_THREAD_ID"))
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| format!("thread-{provider}"));
     let run_id = env
-        .get("T3_RUN_ID")
+        .get("T3CODE_RUN_ID")
+        .or_else(|| env.get("T3_RUN_ID"))
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| {
@@ -260,7 +297,8 @@ pub fn plan_shim_invocation_with_cwd(
         })?;
 
     let model = env
-        .get("FOUNDRY_MODEL")
+        .get("T3CODE_MODEL")
+        .or_else(|| env.get("FOUNDRY_MODEL"))
         .or_else(|| env.get("T3_MODEL"))
         .filter(|s| !s.trim().is_empty())
         .cloned()
@@ -294,7 +332,7 @@ pub fn plan_shim_invocation_with_cwd(
         .cloned()
         .unwrap_or_else(|| "worker".to_string());
 
-    let workspace_rel_path = derive_workspace_rel_path(cfg, cwd);
+    let workspace_rel_path = derive_workspace_rel_path(cfg, cwd)?;
 
     let spec = SessionLaunchSpecV1 {
         schema_version: SCHEMA_VERSION.to_string(),
@@ -348,6 +386,7 @@ pub fn plan_shim_invocation_with_cwd(
         args: scrubbed_args,
         plain_env,
         secret_env,
+        secret_files,
         interactive_stdin: true,
     };
 
@@ -462,10 +501,11 @@ mod tests {
     }
 
     #[test]
-    fn derives_workspace_rel_path_from_host_root() {
+    fn derives_workspace_rel_path_and_fails_closed_outside_host_root() {
         let mut cfg = test_cfg();
         cfg.workspace_host_root = Some("/srv/workspaces".to_string());
         let env = BTreeMap::new();
+
         let action = plan_shim_invocation_with_cwd(
             "/usr/local/bin/t3-providers/codex",
             &["app-server".to_string()],
@@ -483,13 +523,27 @@ mod tests {
             }
             other => panic!("expected LaunchPod, got {other:?}"),
         }
+
+        // Outside host_root MUST fail closed instead of mounting the entire PVC root.
+        let err = plan_shim_invocation_with_cwd(
+            "/usr/local/bin/t3-providers/codex",
+            &["app-server".to_string()],
+            &env,
+            &cfg,
+            Some(Path::new("/etc")),
+        )
+        .expect_err("cwd outside host root must fail closed");
+        assert!(err.to_string().contains("FOUNDRY_WORKSPACE_HOST_ROOT"));
     }
 
     #[tokio::test]
-    async fn shim_scrubs_mcp_headers_isolates_provider_creds_and_runs_hardened_pod() {
+    async fn shim_projects_mcp_config_into_secret_and_reads_t3code_env() {
         let mut env = BTreeMap::new();
-        env.insert("T3_THREAD_ID".to_string(), "thread-abc".to_string());
-        env.insert("T3_RUN_ID".to_string(), "run-123".to_string());
+        env.insert(
+            "T3CODE_THREAD_ID".to_string(),
+            "thread-t3code-1".to_string(),
+        );
+        env.insert("T3CODE_RUN_ID".to_string(), "run-t3code-9".to_string());
         env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string());
         env.insert("OPENAI_API_KEY".to_string(), "sk-openai-other".to_string());
         env.insert(
@@ -520,19 +574,30 @@ mod tests {
         let pods = mock.deleted_pods();
         assert_eq!(pods.len(), 1);
         let pod = mock.created_pod(&pods[0]).expect("pod created");
+        assert_eq!(
+            pod["metadata"]["annotations"]["agent-foundry.ergondev.io/thread-id"],
+            serde_json::json!("thread-t3code-1")
+        );
+        assert_eq!(
+            pod["metadata"]["annotations"]["agent-foundry.ergondev.io/run-id"],
+            serde_json::json!("run-t3code-9")
+        );
+
         let pod_text = serde_json::to_string(&pod).unwrap();
         assert!(!pod_text.contains("t3-live-secret"));
         assert!(!pod_text.contains("sk-ant-secret"));
         assert!(!pod_text.contains("sk-openai-other"));
         assert!(!pod_text.contains("NODE_OPTIONS"));
         assert!(!pod_text.contains("hostPath"));
+        assert!(pod_text.contains("/run/foundry-secrets/mcp-config-0.json"));
 
-        // Verify cross-provider secret isolation: Claude Pod Secret gets ANTHROPIC_API_KEY, NOT OPENAI_API_KEY.
+        // Verify cross-provider secret isolation and projected MCP config file in Secret.
         let secrets = mock.deleted_secrets();
         assert_eq!(secrets.len(), 1);
         let sec = mock.created_secret(&secrets[0]).expect("secret created");
         let sec_data = sec["stringData"].as_object().unwrap();
         assert!(sec_data.contains_key("ANTHROPIC_API_KEY"));
+        assert!(sec_data.contains_key("mcp-config-0.json"));
         assert!(!sec_data.contains_key("OPENAI_API_KEY"));
     }
 }
