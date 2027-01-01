@@ -632,6 +632,7 @@ impl<T: K8sTransport + 'static> RuntimeBackend for KubernetesPodBackend<T> {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: false,
         };
         block_on_future(self.launch_async(spec, &invocation))
@@ -786,6 +787,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
 
@@ -827,6 +829,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
 

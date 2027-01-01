@@ -20,6 +20,27 @@ pub const SECRET_FILES_MOUNT_DIR: &str = "/run/foundry-secrets";
 /// Secret key name for a projected Antigravity (`agy`) Google login mode OAuth token file.
 pub const AGY_OAUTH_TOKEN_SECRET_KEY: &str = "antigravity-oauth-token";
 
+/// Secret key name for a projected OpenCode configuration file (`opencode.json`).
+pub const OPENCODE_CONFIG_SECRET_KEY: &str = "opencode.json";
+
+/// In-pod managed config directory for OpenCode (loaded last; cannot be overridden by repo config).
+pub const OPENCODE_CONFIG_MOUNT_DIR: &str = "/etc/opencode";
+
+/// In-pod mount path for the projected read-only OpenCode configuration file.
+pub const OPENCODE_CONFIG_MOUNT_PATH: &str = "/etc/opencode/opencode.json";
+
+/// Secret key name for a projected git workspace token used only by `foundry-workspace-init`.
+pub const WORKSPACE_GIT_TOKEN_SECRET_KEY: &str = "workspace-git-token";
+
+/// Secret key name for the `GIT_ASKPASS` helper script used only by `foundry-workspace-init`.
+pub const WORKSPACE_GIT_ASKPASS_SECRET_KEY: &str = "workspace-git-askpass.sh";
+
+/// Mount directory inside `foundry-workspace-init` for git workspace init Secret files.
+pub const WORKSPACE_GIT_SECRET_MOUNT_DIR: &str = "/run/foundry-git-secrets";
+
+/// Mount directory inside `foundry-workspace-init` for an optional read-only git reference PVC.
+pub const WORKSPACE_GIT_REFERENCE_MOUNT_DIR: &str = "/run/foundry-git-reference";
+
 /// Default in-pod container HOME directory for agent Pods.
 pub const DEFAULT_AGENT_HOME: &str = "/home/agent";
 
@@ -75,6 +96,7 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "FOUNDRY_WORKSPACE_GIT_TOKEN",
 ];
 
 /// Environment variable prefixes that must NEVER be forwarded into an agent Pod.
@@ -135,6 +157,9 @@ fn provider_secret_allowlist(provider: &str) -> &'static [&'static str] {
             "XAI_API_KEY",
         ],
         "cursor" | "cursor-agent" => &["CURSOR_API_KEY"],
+        "kimi" => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        "grok" => &["XAI_API_KEY", "GROK_API_KEY"],
+        "zcode" => &["ZHIPU_API_KEY", "GLM_API_KEY", "ZCODE_API_KEY"],
         _ => &[],
     }
 }
@@ -319,6 +344,39 @@ pub fn classify_provider_env(
     }
 
     (plain, secret)
+}
+
+/// Resolves an optional `opencode` JSON configuration payload from
+/// `FOUNDRY_OPENCODE_CONFIG_JSON` or `OPENCODE_CONFIG_CONTENT`.
+///
+/// - When `provider` is not `opencode`, returns `Ok(None)`.
+/// - When both variables are absent, empty, or whitespace-only, returns `Ok(None)`.
+/// - If `FOUNDRY_OPENCODE_CONFIG_JSON` is non-blank, it takes precedence; if it is
+///   empty or whitespace-only, falls through to `OPENCODE_CONFIG_CONTENT`.
+/// - When a non-blank value is found, validates that it is a valid JSON object
+///   (fail-closed on malformed JSON, arrays, primitives, or host paths).
+pub fn resolve_opencode_config_projection(
+    provider: &str,
+    caller_env: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    if !provider.eq_ignore_ascii_case("opencode") {
+        return Ok(None);
+    }
+
+    let raw = ["FOUNDRY_OPENCODE_CONFIG_JSON", "OPENCODE_CONFIG_CONTENT"]
+        .iter()
+        .find_map(|key| {
+            caller_env
+                .get(*key)
+                .map(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+
+    let normalized = validate_inline_json_object("OPENCODE_CONFIG_CONTENT", text)?;
+    Ok(Some(normalized))
 }
 
 /// Builds the JSON payload expected by `agy` in Google login mode
@@ -630,7 +688,21 @@ mod tests {
             "https://gateway.example.com/v1".to_string(),
         );
 
-        let (plain, secret) = classify_provider_env("claude", &caller, &["DEPLOY_KEY".to_string()]);
+        caller.insert(
+            "FOUNDRY_WORKSPACE_GIT_TOKEN".to_string(),
+            "ghp_workspace_init_only".to_string(),
+        );
+
+        let (plain, secret) = classify_provider_env(
+            "claude",
+            &caller,
+            &[
+                "DEPLOY_KEY".to_string(),
+                "FOUNDRY_WORKSPACE_GIT_TOKEN".to_string(),
+            ],
+        );
+        assert!(!plain.contains_key("FOUNDRY_WORKSPACE_GIT_TOKEN"));
+        assert!(!secret.contains_key("FOUNDRY_WORKSPACE_GIT_TOKEN"));
         assert!(!plain.contains_key("NODE_OPTIONS"));
         assert!(!plain.contains_key("LD_PRELOAD"));
         assert!(!plain.contains_key("LD_AUDIT"));
@@ -794,5 +866,104 @@ mod tests {
         let mut bad_app_dir = args.clone();
         bad_app_dir.push("--app-data-dir=../escape".to_string());
         assert!(resolve_agy_oauth_token_projection("agy", &bad_app_dir, &caller, &secret).is_err());
+    }
+
+    #[test]
+    fn isolates_kimi_grok_and_zcode_provider_secrets() {
+        let mut caller = BTreeMap::new();
+        caller.insert("KIMI_API_KEY".to_string(), "kimi-secret".to_string());
+        caller.insert(
+            "MOONSHOT_API_KEY".to_string(),
+            "moonshot-secret".to_string(),
+        );
+        caller.insert("XAI_API_KEY".to_string(), "xai-secret".to_string());
+        caller.insert("GROK_API_KEY".to_string(), "grok-secret".to_string());
+        caller.insert("ZHIPU_API_KEY".to_string(), "zhipu-secret".to_string());
+        caller.insert("GLM_API_KEY".to_string(), "glm-secret".to_string());
+        caller.insert("ZCODE_API_KEY".to_string(), "zcode-secret".to_string());
+        caller.insert("OPENAI_API_KEY".to_string(), "openai-secret".to_string());
+        caller.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "anthropic-secret".to_string(),
+        );
+        caller.insert("AGENT_GATEWAY_TOKEN".to_string(), "gw-secret".to_string());
+
+        let (_, kimi_sec) = classify_provider_env("kimi", &caller, &[]);
+        assert!(kimi_sec.contains_key("KIMI_API_KEY"));
+        assert!(kimi_sec.contains_key("MOONSHOT_API_KEY"));
+        assert!(kimi_sec.contains_key("AGENT_GATEWAY_TOKEN"));
+        assert!(!kimi_sec.contains_key("OPENAI_API_KEY"));
+        assert!(!kimi_sec.contains_key("XAI_API_KEY"));
+        assert!(!kimi_sec.contains_key("ZCODE_API_KEY"));
+        assert!(!kimi_sec.contains_key("ANTHROPIC_API_KEY"));
+
+        let (_, grok_sec) = classify_provider_env("grok", &caller, &[]);
+        assert!(grok_sec.contains_key("XAI_API_KEY"));
+        assert!(grok_sec.contains_key("GROK_API_KEY"));
+        assert!(grok_sec.contains_key("AGENT_GATEWAY_TOKEN"));
+        assert!(!grok_sec.contains_key("OPENAI_API_KEY"));
+        assert!(!grok_sec.contains_key("KIMI_API_KEY"));
+        assert!(!grok_sec.contains_key("ZHIPU_API_KEY"));
+        assert!(!grok_sec.contains_key("ANTHROPIC_API_KEY"));
+
+        let (_, zcode_sec) = classify_provider_env("zcode", &caller, &[]);
+        assert!(zcode_sec.contains_key("ZHIPU_API_KEY"));
+        assert!(zcode_sec.contains_key("GLM_API_KEY"));
+        assert!(zcode_sec.contains_key("ZCODE_API_KEY"));
+        assert!(zcode_sec.contains_key("AGENT_GATEWAY_TOKEN"));
+        assert!(!zcode_sec.contains_key("OPENAI_API_KEY"));
+        assert!(!zcode_sec.contains_key("KIMI_API_KEY"));
+        assert!(!zcode_sec.contains_key("XAI_API_KEY"));
+        assert!(!zcode_sec.contains_key("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn resolves_opencode_config_projection_and_rejects_malformed_json() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"provider":{"gw":{"options":{"apiKey":"secret-opencode-tok"}}}}"#.to_string(),
+        );
+        let projected = resolve_opencode_config_projection("opencode", &env)
+            .expect("valid")
+            .expect("should project");
+        assert!(projected.contains("secret-opencode-tok"));
+
+        // Non-opencode providers ignore OPENCODE_CONFIG_CONTENT
+        assert!(
+            resolve_opencode_config_projection("claude", &env)
+                .expect("ok")
+                .is_none()
+        );
+
+        // Blank FOUNDRY_OPENCODE_CONFIG_JSON falls through to valid OPENCODE_CONFIG_CONTENT
+        env.insert(
+            "FOUNDRY_OPENCODE_CONFIG_JSON".to_string(),
+            "   \t\n ".to_string(),
+        );
+        let fallback_json = resolve_opencode_config_projection("opencode", &env)
+            .expect("valid fallback")
+            .expect("should fall through to OPENCODE_CONFIG_CONTENT");
+        assert!(fallback_json.contains("secret-opencode-tok"));
+
+        // Non-blank FOUNDRY_OPENCODE_CONFIG_JSON takes precedence
+        env.insert(
+            "FOUNDRY_OPENCODE_CONFIG_JSON".to_string(),
+            r#"{"model":"override"}"#.to_string(),
+        );
+        let override_json = resolve_opencode_config_projection("opencode", &env)
+            .expect("valid")
+            .expect("should project");
+        assert_eq!(override_json, r#"{"model":"override"}"#);
+
+        // Malformed JSON and non-objects fail closed
+        for bad in ["{not-json", "[1,2,3]", "\"string\"", "/etc/opencode.json"] {
+            let mut bad_env = BTreeMap::new();
+            bad_env.insert("OPENCODE_CONFIG_CONTENT".to_string(), bad.to_string());
+            assert!(
+                resolve_opencode_config_projection("opencode", &bad_env).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

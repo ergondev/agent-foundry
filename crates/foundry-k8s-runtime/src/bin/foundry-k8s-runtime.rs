@@ -60,6 +60,7 @@ async fn main() -> ExitCode {
                 secret_files: BTreeMap::new(),
                 secret_file_mounts: Vec::new(),
                 blocked_hostnames: Vec::new(),
+                workspace_git_token: resolve_workspace_git_token(&cfg),
                 interactive_stdin: false,
             };
             match build_session_manifests(&spec, &cfg, &inv) {
@@ -122,6 +123,7 @@ async fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
+            let workspace_git_token = resolve_workspace_git_token(&cfg);
             let Some(backend) = live_backend(cfg) else {
                 return ExitCode::from(3);
             };
@@ -133,6 +135,7 @@ async fn main() -> ExitCode {
                 secret_files: BTreeMap::new(),
                 secret_file_mounts: Vec::new(),
                 blocked_hostnames: Vec::new(),
+                workspace_git_token,
                 interactive_stdin: false,
             };
             match backend.launch_async(&spec, &inv).await {
@@ -190,6 +193,14 @@ async fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn resolve_workspace_git_token(cfg: &K8sRuntimeConfig) -> Option<String> {
+    cfg.workspace_git_url.as_ref()?;
+    std::env::var("FOUNDRY_WORKSPACE_GIT_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn read_spec(path: &str) -> Result<SessionLaunchSpecV1, String> {

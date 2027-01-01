@@ -48,7 +48,7 @@ COPY --from=builder /out/foundry-t3-shim /usr/local/bin/foundry-t3-shim
 # either copy both /usr/local/bin/foundry-t3-shim and /usr/local/bin/t3-providers,
 # or dereference links with `cp -L`.
 RUN mkdir -p /usr/local/bin/t3-providers && \
-    for p in claude codex gemini agy antigravity opencode cursor cursor-agent; do \
+    for p in claude codex gemini agy antigravity opencode cursor cursor-agent kimi grok zcode; do \
       ln -s /usr/local/bin/foundry-t3-shim "/usr/local/bin/t3-providers/${p}"; \
     done
 

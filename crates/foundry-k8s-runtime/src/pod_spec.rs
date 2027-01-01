@@ -29,7 +29,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::K8sRuntimeConfig;
-use crate::scrub::{DEFAULT_AGENT_HOME, SECRET_FILES_MOUNT_DIR, value_has_embedded_credentials};
+use crate::scrub::{
+    DEFAULT_AGENT_HOME, OPENCODE_CONFIG_MOUNT_DIR, OPENCODE_CONFIG_SECRET_KEY,
+    SECRET_FILES_MOUNT_DIR, WORKSPACE_GIT_ASKPASS_SECRET_KEY, WORKSPACE_GIT_REFERENCE_MOUNT_DIR,
+    WORKSPACE_GIT_SECRET_MOUNT_DIR, WORKSPACE_GIT_TOKEN_SECRET_KEY, value_has_embedded_credentials,
+};
 
 const AGENT_CONTAINER_NAME: &str = "agent";
 const ALLOWED_USER_ANNOTATION_PREFIX: &str = "agent-foundry.ergondev.io/user-";
@@ -83,6 +87,10 @@ pub struct ExecInvocation {
     /// (for example blocking direct Google API/userinfo/telemetry egress when a gateway
     /// bearer token is projected into `agy`'s Google login file).
     pub blocked_hostnames: Vec<String>,
+    /// Optional git token used strictly by the `foundry-workspace-init` `initContainer`
+    /// via a `0400` Secret file and `GIT_ASKPASS` helper (never mounted in the main
+    /// `agent` container and never placed in Pod `args` or plaintext `env`).
+    pub workspace_git_token: Option<String>,
     /// Whether the container requires interactive stdin (`stdin: true, stdinOnce: true`).
     pub interactive_stdin: bool,
 }
@@ -104,6 +112,10 @@ impl fmt::Debug for ExecInvocation {
             .field("secret_file_names", &file_keys)
             .field("secret_file_mounts", &mount_targets)
             .field("blocked_hostnames", &self.blocked_hostnames)
+            .field(
+                "has_workspace_git_token",
+                &self.workspace_git_token.is_some(),
+            )
             .field("interactive_stdin", &self.interactive_stdin)
             .finish()
     }
@@ -244,9 +256,21 @@ pub fn build_session_manifests(
         }
     }
 
+    let workspace_git_token = if cfg.workspace_git_url.is_some() {
+        invocation
+            .workspace_git_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
     let has_secret_data = !effective_secret_env.is_empty()
         || !invocation.secret_files.is_empty()
-        || !invocation.secret_file_mounts.is_empty();
+        || !invocation.secret_file_mounts.is_empty()
+        || workspace_git_token.is_some();
     let secret_name = if has_secret_data {
         Some(deterministic_secret_name(&spec.session_id))
     } else {
@@ -258,6 +282,26 @@ pub fn build_session_manifests(
         &effective_secret_env,
         &invocation.secret_files,
     )?;
+    if workspace_git_token.is_some() {
+        for reserved in [
+            WORKSPACE_GIT_TOKEN_SECRET_KEY,
+            WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+        ] {
+            if effective_secret_env.contains_key(reserved)
+                || invocation.secret_files.contains_key(reserved)
+                || invocation
+                    .secret_file_mounts
+                    .iter()
+                    .any(|m| m.secret_key == reserved)
+            {
+                return Err(SessionError::Invalid(ValidationError {
+                    violations: vec![format!(
+                        "secret key `{reserved}` is reserved for foundry-workspace-init"
+                    )],
+                }));
+            }
+        }
+    }
     validate_blocked_hostnames(&invocation.blocked_hostnames)?;
 
     let cpu_limit_m = spec
@@ -349,6 +393,14 @@ pub fn build_session_manifests(
     if let Some(endpoint) = gateway_endpoint_plain {
         merged_plain.insert("FOUNDRY_GATEWAY_ENDPOINT".to_string(), endpoint);
     }
+    if cfg.workspace_git_url.is_some() {
+        merged_plain.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+        merged_plain.insert("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string());
+        merged_plain.insert(
+            "GIT_CONFIG_VALUE_0".to_string(),
+            cfg.workspace_mount_path.clone(),
+        );
+    }
 
     for (k, v) in &merged_plain {
         env_entries.push(json!({ "name": k, "value": escape_k8s_var_expansion(v) }));
@@ -412,7 +464,31 @@ pub fn build_session_manifests(
     if let Some(sub) = effective_pvc_subpath {
         ws_mount["subPath"] = json!(sub);
     }
-    volume_mounts.push(ws_mount);
+    volume_mounts.push(ws_mount.clone());
+
+    // Mount optional read-only git reference PVC in BOTH `foundry-workspace-init` and
+    // the main `agent` container so `.git/objects/info/alternates` created by
+    // `git clone --reference-if-able` remains valid at runtime without duplicating objects.
+    let git_ref_mount: Option<Value> = if cfg.workspace_git_url.is_some()
+        && let Some(ref ref_pvc) = cfg.workspace_git_reference_pvc
+    {
+        volumes.push(json!({
+            "name": "foundry-git-reference",
+            "persistentVolumeClaim": { "claimName": ref_pvc, "readOnly": true }
+        }));
+        let mut ref_mount = json!({
+            "name": "foundry-git-reference",
+            "mountPath": WORKSPACE_GIT_REFERENCE_MOUNT_DIR,
+            "readOnly": true
+        });
+        if let Some(ref sub) = cfg.workspace_git_reference_subpath {
+            ref_mount["subPath"] = json!(sub);
+        }
+        volume_mounts.push(ref_mount.clone());
+        Some(ref_mount)
+    } else {
+        None
+    };
 
     // Mount projected read-only secret config files (mode 0400) if present.
     if let Some(ref sec_name) = secret_name
@@ -442,6 +518,32 @@ pub fn build_session_manifests(
             "mountPath": SECRET_FILES_MOUNT_DIR,
             "readOnly": true
         }));
+
+        // Also mount OpenCode config at the managed `/etc/opencode/opencode.json` path
+        // (readOnly: true, mode 0400) so OpenCode loads it last and a repo's `opencode.json`
+        // cannot override the gateway URL, model, or permissions.
+        if invocation
+            .secret_files
+            .contains_key(OPENCODE_CONFIG_SECRET_KEY)
+        {
+            volumes.push(json!({
+                "name": "foundry-opencode-config",
+                "secret": {
+                    "secretName": sec_name,
+                    "defaultMode": 256,
+                    "items": [{
+                        "key": OPENCODE_CONFIG_SECRET_KEY,
+                        "path": OPENCODE_CONFIG_SECRET_KEY,
+                        "mode": 256
+                    }]
+                }
+            }));
+            volume_mounts.push(json!({
+                "name": "foundry-opencode-config",
+                "mountPath": OPENCODE_CONFIG_MOUNT_DIR,
+                "readOnly": true
+            }));
+        }
     }
 
     // Mount projected read-only single-file secret mounts via subPath (mode 0400) if present.
@@ -691,6 +793,7 @@ pub fn build_session_manifests(
         "volumes": volumes
     });
 
+    let mut init_containers: Vec<Value> = Vec::new();
     if !init_prepare_dirs.is_empty() {
         let mut init_args = vec![
             "-c".to_string(),
@@ -700,7 +803,7 @@ pub fn build_session_manifests(
         for dir in &init_prepare_dirs {
             init_args.push(escape_k8s_var_expansion(dir));
         }
-        pod_spec["initContainers"] = json!([{
+        init_containers.push(json!({
             "name": "foundry-prepare-dirs",
             "image": image,
             "imagePullPolicy": cfg.image_pull_policy,
@@ -732,8 +835,332 @@ pub fn build_session_manifests(
                     "type": "RuntimeDefault"
                 }
             }
-        }]);
+        }));
     }
+
+    // Validate workspace_git_url host BEFORE building manifests when a git token is provided so
+    // the GIT_ASKPASS host guard can never be silently dropped on an unsupported host shape
+    // (for example a bracketed IPv6 literal or missing host).
+    let git_askpass_host_guard = if workspace_git_token.is_some() {
+        let Some(ref git_url) = cfg.workspace_git_url else {
+            return Err(SessionError::Invalid(ValidationError {
+                violations: vec![
+                    "workspace_git_token requires workspace_git_url to be set".to_string(),
+                ],
+            }));
+        };
+        let parsed = url::Url::parse(git_url).map_err(|err| {
+            SessionError::Invalid(ValidationError {
+                violations: vec![format!(
+                    "workspace_git_url is not a valid URL for GIT_ASKPASS host guard: {err}"
+                )],
+            })
+        })?;
+        let host = parsed.host_str().ok_or_else(|| {
+            SessionError::Invalid(ValidationError {
+                violations: vec![
+                    "workspace_git_url must include a host when workspace_git_token is set"
+                        .to_string(),
+                ],
+            })
+        })?;
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower.is_empty()
+            || !host_lower
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        {
+            return Err(SessionError::Invalid(ValidationError {
+                violations: vec![
+                    "workspace_git_url host contains unsupported characters for GIT_ASKPASS host guard"
+                        .to_string(),
+                ],
+            }));
+        }
+        // Double-quoted shell `case` patterns match `[` and `]` literally (including IPv6 literals).
+        Some(format!(
+            "PROMPT_LC=\"$(printf '%s' \"$1\" | tr 'A-Z' 'a-z')\"\ncase \"$PROMPT_LC\" in\n  *\"//{host_lower}'\"*|*\"//{host_lower}:\"*|*\"//{host_lower}/\"*|*\"@{host_lower}'\"*|*\"@{host_lower}:\"*|*\"@{host_lower}/\"*) ;;\n  *) exit 1 ;;\nesac\n"
+        ))
+    } else {
+        None
+    };
+
+    // Optional hardened non-root git workspace materialization initContainer.
+    // Runs idempotently and safely on reused PVCs:
+    // - Serialises concurrent inits via an atomic lock directory (`.foundry-workspace-init.lock`).
+    // - Skips when `.git/.foundry-workspace-ready` exists (logging a notice if `FOUNDRY_WS_GIT_REF`
+    //   is set, since existing workspaces are preserved untouched).
+    // - Never wipes pre-existing/unmarked `.git` checkouts or linked worktrees (`.git` file);
+    //   only Foundry's own staging directory (`.foundry-workspace-staging`) is cleaned on retry.
+    // - Clones into `.foundry-workspace-staging` first, resolves/checks out the ref, and moves
+    //   entries into `$FOUNDRY_WS_MOUNT` so PVC roots containing `lost+found` initialise cleanly.
+    // - Isolates git from `agent-home` (`HOME=/tmp`, `GIT_CONFIG_GLOBAL=/dev/null`,
+    //   `GIT_CONFIG_NOSYSTEM=1`), disables hooks/redirects/credential helpers, supports an
+    //   optional read-only reference PVC via `--reference-if-able`, and keeps any git token
+    //   strictly in a `0400` Secret file with a `0550` `GIT_ASKPASS` helper mounted ONLY here.
+    if let Some(ref git_url) = cfg.workspace_git_url {
+        let mut git_init_mounts = vec![
+            json!({ "name": "tmp", "mountPath": "/tmp" }),
+            ws_mount.clone(),
+        ];
+
+        let lock_timeout_secs = cfg.pod_start_timeout_secs.saturating_sub(15).clamp(5, 45);
+        let mut git_init_env = vec![
+            json!({ "name": "HOME", "value": "/tmp" }),
+            json!({ "name": "TMPDIR", "value": "/tmp" }),
+            json!({ "name": "GIT_TERMINAL_PROMPT", "value": "0" }),
+            json!({ "name": "GIT_CONFIG_GLOBAL", "value": "/dev/null" }),
+            json!({ "name": "GIT_CONFIG_NOSYSTEM", "value": "1" }),
+            json!({ "name": "GIT_CONFIG_COUNT", "value": "5" }),
+            json!({ "name": "GIT_CONFIG_KEY_0", "value": "safe.directory" }),
+            json!({ "name": "GIT_CONFIG_VALUE_0", "value": escape_k8s_var_expansion(&cfg.workspace_mount_path) }),
+            json!({ "name": "GIT_CONFIG_KEY_1", "value": "credential.helper" }),
+            json!({ "name": "GIT_CONFIG_VALUE_1", "value": "" }),
+            json!({ "name": "GIT_CONFIG_KEY_2", "value": "core.hooksPath" }),
+            json!({ "name": "GIT_CONFIG_VALUE_2", "value": "/dev/null" }),
+            json!({ "name": "GIT_CONFIG_KEY_3", "value": "http.followRedirects" }),
+            json!({ "name": "GIT_CONFIG_VALUE_3", "value": "false" }),
+            json!({ "name": "GIT_CONFIG_KEY_4", "value": "safe.directory" }),
+            json!({ "name": "GIT_CONFIG_VALUE_4", "value": escape_k8s_var_expansion(&format!("{}/.foundry-workspace-staging", cfg.workspace_mount_path.trim_end_matches('/'))) }),
+            json!({ "name": "FOUNDRY_WS_MOUNT", "value": escape_k8s_var_expansion(&cfg.workspace_mount_path) }),
+            json!({ "name": "FOUNDRY_WS_GIT_URL", "value": escape_k8s_var_expansion(git_url) }),
+            json!({ "name": "FOUNDRY_WS_LOCK_TIMEOUT_SECS", "value": lock_timeout_secs.to_string() }),
+        ];
+
+        if let Some(ref git_ref) = cfg.workspace_git_ref {
+            git_init_env.push(json!({
+                "name": "FOUNDRY_WS_GIT_REF",
+                "value": escape_k8s_var_expansion(git_ref)
+            }));
+        }
+
+        if let Some(ref ref_mount) = git_ref_mount {
+            git_init_mounts.push(ref_mount.clone());
+            git_init_env.push(json!({
+                "name": "FOUNDRY_WS_GIT_REFERENCE",
+                "value": WORKSPACE_GIT_REFERENCE_MOUNT_DIR
+            }));
+        }
+
+        if workspace_git_token.is_some()
+            && let Some(ref sec_name) = secret_name
+        {
+            volumes.push(json!({
+                "name": "foundry-git-secrets",
+                "secret": {
+                    "secretName": sec_name,
+                    "defaultMode": 256,
+                    "items": [
+                        {
+                            "key": WORKSPACE_GIT_TOKEN_SECRET_KEY,
+                            "path": WORKSPACE_GIT_TOKEN_SECRET_KEY,
+                            "mode": 256
+                        },
+                        {
+                            "key": WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+                            "path": WORKSPACE_GIT_ASKPASS_SECRET_KEY,
+                            "mode": 360
+                        }
+                    ]
+                }
+            }));
+            git_init_mounts.push(json!({
+                "name": "foundry-git-secrets",
+                "mountPath": WORKSPACE_GIT_SECRET_MOUNT_DIR,
+                "readOnly": true
+            }));
+            git_init_env.push(json!({
+                "name": "GIT_ASKPASS",
+                "value": format!("{WORKSPACE_GIT_SECRET_MOUNT_DIR}/{WORKSPACE_GIT_ASKPASS_SECRET_KEY}")
+            }));
+        }
+
+        let clone_script = r#"set -eu
+mkdir -p -- "$FOUNDRY_WS_MOUNT"
+MARKER="$FOUNDRY_WS_MOUNT/.git/.foundry-workspace-ready"
+LOCKFILE="$FOUNDRY_WS_MOUNT/.foundry-workspace-init.lock"
+STAGING="$FOUNDRY_WS_MOUNT/.foundry-workspace-staging"
+MOVING="$FOUNDRY_WS_MOUNT/.foundry-workspace-moving"
+
+check_no_control_symlinks() {
+  for P in "$LOCKFILE" "$STAGING" "$MOVING" "$MARKER"; do
+    if [ -L "$P" ]; then
+      echo "foundry-workspace-init: refusing symlink at Foundry control path $P" >&2
+      exit 1
+    fi
+  done
+}
+check_no_control_symlinks
+
+# Fast-path checks before taking the lock so already-initialised workspaces and
+# pre-existing non-Foundry checkouts never block on lock contention.
+if [ -f "$MARKER" ]; then
+  if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+    echo "foundry-workspace-init: workspace already initialised; keeping existing checkout (requested ref '${FOUNDRY_WS_GIT_REF}' not applied)" >&2
+  fi
+  exit 0
+fi
+
+if [ -e "$FOUNDRY_WS_MOUNT/.git" ] && [ ! -f "$MOVING" ]; then
+  echo "foundry-workspace-init: existing .git checkout or worktree found without Foundry marker; preserving untouched" >&2
+  exit 0
+fi
+
+CHILD_PID=""
+on_signal() {
+  CODE="$1"
+  if [ -n "$CHILD_PID" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  exit "$CODE"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+# Kernel-released advisory file lock (automatically released on SIGKILL, OOM, or exit).
+exec 9>"$LOCKFILE"
+if ! flock -w "${FOUNDRY_WS_LOCK_TIMEOUT_SECS:-45}" 9; then
+  echo "foundry-workspace-init: timed out waiting for lock $LOCKFILE" >&2
+  exit 1
+fi
+
+# Re-check under the lock in case a concurrent init completed while we waited.
+check_no_control_symlinks
+if [ -f "$MARKER" ]; then
+  if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+    echo "foundry-workspace-init: workspace already initialised; keeping existing checkout (requested ref '${FOUNDRY_WS_GIT_REF}' not applied)" >&2
+  fi
+  exit 0
+fi
+
+if [ -e "$FOUNDRY_WS_MOUNT/.git" ] && [ ! -f "$MOVING" ]; then
+  echo "foundry-workspace-init: existing .git checkout or worktree found without Foundry marker; preserving untouched" >&2
+  exit 0
+fi
+
+if [ ! -f "$MOVING" ]; then
+  # Refuse to clone into a non-empty workspace containing user files without `.git`.
+  for ENTRY in "$FOUNDRY_WS_MOUNT"/* "$FOUNDRY_WS_MOUNT"/.[!.]* "$FOUNDRY_WS_MOUNT"/..?*; do
+    [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+    BASE="$(basename -- "$ENTRY")"
+    case "$BASE" in
+      lost+found|.foundry-workspace-init.lock|.foundry-workspace-staging|.foundry-workspace-moving) ;;
+      *)
+        echo "foundry-workspace-init: refusing to clone into non-empty workspace containing '$BASE' without .git" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [ -e "$STAGING" ]; then
+    rm -rf -- "$STAGING"
+  fi
+
+  set -- clone --no-checkout
+  if [ -n "${FOUNDRY_WS_GIT_REFERENCE:-}" ] && [ -d "$FOUNDRY_WS_GIT_REFERENCE" ]; then
+    set -- "$@" --reference-if-able "$FOUNDRY_WS_GIT_REFERENCE"
+  fi
+  set -- "$@" -- "$FOUNDRY_WS_GIT_URL" "$STAGING"
+  git "$@" 9>&- &
+  CHILD_PID="$!"
+  wait "$CHILD_PID"
+  CHILD_PID=""
+
+  if [ -n "${FOUNDRY_WS_GIT_REF:-}" ]; then
+    SHORT_REF="${FOUNDRY_WS_GIT_REF#refs/heads/}"
+    TARGET_SHA="$(git -C "$STAGING" rev-parse --verify --end-of-options "refs/remotes/origin/${SHORT_REF}^{commit}" 9>&- 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "refs/tags/${FOUNDRY_WS_GIT_REF}^{commit}" 9>&- 2>/dev/null || git -C "$STAGING" rev-parse --verify --end-of-options "${FOUNDRY_WS_GIT_REF}^{commit}" 9>&-)"
+    git -C "$STAGING" checkout --detach "$TARGET_SHA" 9>&- &
+    CHILD_PID="$!"
+    wait "$CHILD_PID"
+    CHILD_PID=""
+  else
+    git -C "$STAGING" checkout -- 9>&- &
+    CHILD_PID="$!"
+    wait "$CHILD_PID"
+    CHILD_PID=""
+  fi
+
+  : > "$MOVING"
+fi
+
+# Move all staged working-tree entries first (stopping on any failure and never
+# overwriting existing files), then move `.git` last, and write the ready marker
+# only after every move succeeds.
+check_no_control_symlinks
+if [ -d "$STAGING" ] && [ ! -L "$STAGING" ]; then
+  for ENTRY in "$STAGING"/* "$STAGING"/.[!.]* "$STAGING"/..?*; do
+    [ -e "$ENTRY" ] || [ -L "$ENTRY" ] || continue
+    BASE="$(basename -- "$ENTRY")"
+    if [ "$BASE" = ".git" ]; then
+      continue
+    fi
+    mv -n -- "$ENTRY" "$FOUNDRY_WS_MOUNT/"
+    if [ -e "$ENTRY" ] || [ -L "$ENTRY" ]; then
+      echo "foundry-workspace-init: failed to move '$BASE' into workspace without overwriting" >&2
+      exit 1
+    fi
+  done
+  if [ -e "$STAGING/.git" ]; then
+    mv -n -- "$STAGING/.git" "$FOUNDRY_WS_MOUNT/"
+    if [ -e "$STAGING/.git" ]; then
+      echo "foundry-workspace-init: failed to move '.git' into workspace" >&2
+      exit 1
+    fi
+  fi
+  rmdir -- "$STAGING"
+fi
+
+if [ -d "$FOUNDRY_WS_MOUNT/.git/info" ]; then
+  EXCLUDE="$FOUNDRY_WS_MOUNT/.git/info/exclude"
+  grep -qxF '/.foundry-workspace-init.lock' "$EXCLUDE" 2>/dev/null || printf '\n/.foundry-workspace-init.lock\n' >> "$EXCLUDE"
+fi
+
+: > "$MARKER"
+rm -f -- "$MOVING"
+"#;
+
+        init_containers.push(json!({
+            "name": "foundry-workspace-init",
+            "image": image,
+            "imagePullPolicy": cfg.image_pull_policy,
+            "command": ["/bin/sh"],
+            "args": ["-c", escape_k8s_var_expansion(clone_script)],
+            "env": git_init_env,
+            "volumeMounts": git_init_mounts,
+            "resources": {
+                "requests": {
+                    "cpu": "100m",
+                    "memory": "128Mi",
+                    "ephemeral-storage": "64Mi"
+                },
+                "limits": {
+                    "cpu": "1000m",
+                    "memory": "512Mi",
+                    "ephemeral-storage": "512Mi"
+                }
+            },
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": cfg.run_as_user,
+                "runAsGroup": cfg.run_as_group,
+                "allowPrivilegeEscalation": false,
+                "readOnlyRootFilesystem": true,
+                "capabilities": {
+                    "drop": ["ALL"]
+                },
+                "seccompProfile": {
+                    "type": "RuntimeDefault"
+                }
+            }
+        }));
+    }
+
+    if !init_containers.is_empty() {
+        pod_spec["initContainers"] = json!(init_containers);
+    }
+    pod_spec["volumes"] = json!(volumes);
     if !invocation.blocked_hostnames.is_empty() {
         let unique_hosts: BTreeSet<&str> = invocation
             .blocked_hostnames
@@ -779,6 +1206,14 @@ pub fn build_session_manifests(
         for mount in &invocation.secret_file_mounts {
             string_data.insert(mount.secret_key.clone(), mount.content.clone());
         }
+        if let Some(ref git_token) = workspace_git_token {
+            string_data.insert(WORKSPACE_GIT_TOKEN_SECRET_KEY.to_string(), git_token.clone());
+            let host_guard = git_askpass_host_guard.as_deref().unwrap_or_default();
+            let askpass_script = format!(
+                "#!/bin/sh\n{host_guard}case \"$1\" in\n  *Username*) printf '%s\\n' 'x-access-token' ;;\n  *) cat '{WORKSPACE_GIT_SECRET_MOUNT_DIR}/{WORKSPACE_GIT_TOKEN_SECRET_KEY}' ;;\nesac\n"
+            );
+            string_data.insert(WORKSPACE_GIT_ASKPASS_SECRET_KEY.to_string(), askpass_script);
+        }
         json!({
             "apiVersion": "v1",
             "kind": "Secret",
@@ -818,6 +1253,14 @@ fn validate_projected_secret_mounts(
     let mut seen_keys = BTreeSet::new();
     let mut seen_paths = BTreeSet::new();
     let home_prefix = format!("{DEFAULT_AGENT_HOME}/");
+
+    for file_key in secret_files.keys() {
+        if secret_env.contains_key(file_key) {
+            violations.push(format!(
+                "secret_files key `{file_key}` collides with secret_env entry"
+            ));
+        }
+    }
 
     for (idx, mount) in mounts.iter().enumerate() {
         let key = mount.secret_key.as_str();
@@ -1081,6 +1524,7 @@ mod tests {
             secret_files,
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
 
@@ -1157,6 +1601,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: true,
         };
         assert!(build_session_manifests(&spec, &cfg, &invocation).is_err());
@@ -1176,6 +1621,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: false,
         };
         assert!(build_session_manifests(&spec, &cfg, &ok_inv).is_err());
@@ -1195,6 +1641,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: Vec::new(),
             blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
             interactive_stdin: false,
         };
 
@@ -1239,6 +1686,7 @@ mod tests {
             secret_files: BTreeMap::new(),
             secret_file_mounts: vec![good_mount],
             blocked_hostnames: vec!["www.googleapis.com".to_string()],
+            workspace_git_token: None,
             interactive_stdin: true,
         };
         let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid projected mount");
@@ -1316,8 +1764,1041 @@ mod tests {
         colliding_env.insert("antigravity-oauth-token".to_string(), "dup".to_string());
         let dup_inv = ExecInvocation {
             secret_env: colliding_env,
-            ..inv
+            ..inv.clone()
         };
         assert!(build_session_manifests(&spec, &cfg, &dup_inv).is_err());
+
+        // Rejects Secret key collision between secret_files and secret_env
+        let mut file_colliding_env = BTreeMap::new();
+        file_colliding_env.insert("mcp-config-0.json".to_string(), "dup".to_string());
+        let mut colliding_files = BTreeMap::new();
+        colliding_files.insert("mcp-config-0.json".to_string(), "{}".to_string());
+        let dup_file_inv = ExecInvocation {
+            secret_env: file_colliding_env,
+            secret_files: colliding_files,
+            secret_file_mounts: Vec::new(),
+            ..inv
+        };
+        assert!(build_session_manifests(&spec, &cfg, &dup_file_inv).is_err());
+    }
+
+    #[test]
+    fn builds_hardened_workspace_init_container_with_reference_pvc_and_isolated_git_token() {
+        let spec = sample_spec();
+        let cfg = K8sRuntimeConfig {
+            namespace: "agent-dev".to_string(),
+            workspace_pvc: Some("ws-pvc".to_string()),
+            workspace_git_url: Some("https://github.com/org/repo.git".to_string()),
+            workspace_git_ref: Some("v1.2.3".to_string()),
+            workspace_git_reference_pvc: Some("git-ref-pvc".to_string()),
+            workspace_git_reference_subpath: Some("org/repo.git".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let inv = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
+            workspace_git_token: Some("git-init-super-secret-token".to_string()),
+            interactive_stdin: true,
+        };
+        assert!(!format!("{inv:?}").contains("git-init-super-secret-token"));
+
+        let manifests = build_session_manifests(&spec, &cfg, &inv).expect("valid manifests");
+        let pod_str = manifests.pod.to_string();
+        assert!(!pod_str.contains("hostPath"));
+        assert!(!pod_str.contains("git-init-super-secret-token"));
+
+        let init_c = manifests.pod["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "foundry-workspace-init")
+            .expect("foundry-workspace-init present");
+        assert_eq!(init_c["securityContext"]["runAsNonRoot"], json!(true));
+        assert_eq!(
+            init_c["securityContext"]["readOnlyRootFilesystem"],
+            json!(true)
+        );
+        assert_eq!(
+            init_c["securityContext"]["allowPrivilegeEscalation"],
+            json!(false)
+        );
+        assert_eq!(
+            init_c["securityContext"]["capabilities"]["drop"],
+            json!(["ALL"])
+        );
+        assert_eq!(
+            init_c["securityContext"]["seccompProfile"]["type"],
+            json!("RuntimeDefault")
+        );
+        let init_mounts = init_c["volumeMounts"].as_array().unwrap();
+        // B5: agent-home must NOT be mounted in foundry-workspace-init.
+        assert!(!init_mounts.iter().any(|m| m["name"] == "agent-home"));
+        let ref_mount = init_mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-git-reference")
+            .expect("reference mount present on initContainer");
+        assert_eq!(
+            ref_mount["mountPath"],
+            json!(WORKSPACE_GIT_REFERENCE_MOUNT_DIR)
+        );
+        assert_eq!(ref_mount["subPath"], json!("org/repo.git"));
+        assert_eq!(ref_mount["readOnly"], json!(true));
+        let git_sec_mount = init_mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-git-secrets")
+            .expect("git secret mount present on initContainer");
+        assert_eq!(
+            git_sec_mount["mountPath"],
+            json!(WORKSPACE_GIT_SECRET_MOUNT_DIR)
+        );
+        assert_eq!(git_sec_mount["readOnly"], json!(true));
+
+        // B2: GIT_ASKPASS helper must use mode 0550 (360) so it stays executable under fsGroup.
+        let git_sec_vol = manifests.pod["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "foundry-git-secrets")
+            .expect("foundry-git-secrets volume");
+        let askpass_item = git_sec_vol["secret"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == WORKSPACE_GIT_ASKPASS_SECRET_KEY)
+            .expect("askpass item");
+        assert_eq!(askpass_item["mode"], json!(360));
+
+        // B3 + B5 + S2: isolated HOME=/tmp and hardened GIT_CONFIG_* env vars.
+        let init_env = init_c["env"].as_array().unwrap();
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "HOME" && e["value"] == "/tmp")
+        );
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_GLOBAL" && e["value"] == "/dev/null")
+        );
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_NOSYSTEM" && e["value"] == "1")
+        );
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_KEY_0" && e["value"] == "safe.directory")
+        );
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_KEY_2" && e["value"] == "core.hooksPath")
+        );
+        assert!(
+            init_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_KEY_3" && e["value"] == "http.followRedirects")
+        );
+
+        let init_script = init_c["args"][1].as_str().unwrap();
+        assert!(init_script.contains("--reference-if-able"));
+        assert!(init_script.contains("clone --no-checkout"));
+        assert!(init_script.contains(".foundry-workspace-ready"));
+        assert!(init_script.contains("rev-parse --verify --end-of-options"));
+
+        // Main agent container must NOT receive the git token, MUST receive read-only
+        // reference PVC mount (B4) and safe.directory config (B3).
+        let agent_mounts = manifests.pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !agent_mounts
+                .iter()
+                .any(|m| m["name"] == "foundry-git-secrets")
+        );
+        let agent_ref_mount = agent_mounts
+            .iter()
+            .find(|m| m["name"] == "foundry-git-reference")
+            .expect("reference mount present on main agent container for alternates");
+        assert_eq!(
+            agent_ref_mount["mountPath"],
+            json!(WORKSPACE_GIT_REFERENCE_MOUNT_DIR)
+        );
+        assert_eq!(agent_ref_mount["subPath"], json!("org/repo.git"));
+        assert_eq!(agent_ref_mount["readOnly"], json!(true));
+        let agent_env = manifests.pod["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(
+            agent_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_KEY_0" && e["value"] == "safe.directory")
+        );
+        assert!(
+            agent_env
+                .iter()
+                .any(|e| e["name"] == "GIT_CONFIG_VALUE_0" && e["value"] == "/workspace")
+        );
+
+        let sec = manifests.secret.expect("secret created for git token");
+        assert_eq!(
+            sec["stringData"][WORKSPACE_GIT_TOKEN_SECRET_KEY],
+            json!("git-init-super-secret-token")
+        );
+        let askpass = sec["stringData"][WORKSPACE_GIT_ASKPASS_SECRET_KEY]
+            .as_str()
+            .unwrap();
+        assert!(askpass.contains(WORKSPACE_GIT_TOKEN_SECRET_KEY));
+        assert!(askpass.contains("github.com"));
+        assert!(askpass.contains("tr 'A-Z' 'a-z'"));
+    }
+
+    #[test]
+    fn git_askpass_host_guard_handles_uppercase_ipv6_and_rejects_hostless_url() {
+        let spec = sample_spec();
+        let make_inv = || ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
+            workspace_git_token: Some("ghs_test_token".to_string()),
+            interactive_stdin: false,
+        };
+
+        // Upper-case host is normalized and matched case-insensitively in askpass.
+        let cfg_upper = K8sRuntimeConfig {
+            namespace: "agent-test".to_string(),
+            workspace_git_url: Some("https://GitHub.com/ergondev/ergon.git".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let m_upper = build_session_manifests(&spec, &cfg_upper, &make_inv()).unwrap();
+        let askpass_upper = m_upper.secret.unwrap()["stringData"][WORKSPACE_GIT_ASKPASS_SECRET_KEY]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(askpass_upper.contains("github.com"));
+        assert!(askpass_upper.contains("tr 'A-Z' 'a-z'"));
+
+        // Bracketed IPv6 literal is accepted and matched literally inside the quoted case pattern.
+        let cfg_ipv6 = K8sRuntimeConfig {
+            namespace: "agent-test".to_string(),
+            workspace_git_url: Some("https://[::1]:8443/ergondev/ergon.git".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let m_ipv6 = build_session_manifests(&spec, &cfg_ipv6, &make_inv()).unwrap();
+        let askpass_ipv6 = m_ipv6.secret.unwrap()["stringData"][WORKSPACE_GIT_ASKPASS_SECRET_KEY]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(askpass_ipv6.contains("//[::1]:"));
+
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            // Execute the generated askpass scripts with /bin/sh for Username prompts
+            // (which don't need the secret file on disk) to verify matching & rejection.
+            let run_askpass = |script: &str, prompt: &str| {
+                Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .arg("askpass")
+                    .arg(prompt)
+                    .output()
+                    .expect("run askpass")
+            };
+            let ok_upper = run_askpass(&askpass_upper, "Username for 'https://GitHub.com':");
+            assert!(ok_upper.status.success());
+            let deny_upper = run_askpass(&askpass_upper, "Username for 'https://evil.example':");
+            assert!(!deny_upper.status.success());
+
+            let ok_ipv6 = run_askpass(&askpass_ipv6, "Username for 'https://[::1]:8443':");
+            assert!(ok_ipv6.status.success());
+            let deny_ipv6 = run_askpass(&askpass_ipv6, "Username for 'https://[::2]:8443':");
+            assert!(!deny_ipv6.status.success());
+        }
+
+        // Hostless file:// URL fails closed when workspace_git_token is set.
+        let cfg_file = K8sRuntimeConfig {
+            namespace: "agent-test".to_string(),
+            workspace_git_url: Some("file:///srv/repos/ergon.git".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let err = build_session_manifests(&spec, &cfg_file, &make_inv()).unwrap_err();
+        assert!(
+            err.to_string().contains("must include a host"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_git_workspace_init_executes_refs_retry_reference_hostile_home_and_different_owner() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                fn make_writable(dir: &Path) {
+                    if let Ok(meta) = fs::metadata(dir) {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(0o700);
+                        let _ = fs::set_permissions(dir, perms);
+                    }
+                    if let Ok(entries) = fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                make_writable(&p);
+                            } else if let Ok(meta) = fs::metadata(&p) {
+                                let mut perms = meta.permissions();
+                                perms.set_mode(0o600);
+                                let _ = fs::set_permissions(&p, perms);
+                            }
+                        }
+                    }
+                }
+                make_writable(&self.0);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "foundry-ws-init-test-{}-{}",
+            std::process::id(),
+            generate_launch_id()
+        ));
+        fs::create_dir_all(&base).expect("create test temp dir");
+        let _guard = TempDirGuard(base.clone());
+
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Foundry Test")
+                .env("GIT_AUTHOR_EMAIL", "test@ergondev.invalid")
+                .env("GIT_COMMITTER_NAME", "Foundry Test")
+                .env("GIT_COMMITTER_EMAIL", "test@ergondev.invalid")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Create a real local upstream repository with a default branch, feature branch, and tag.
+        let upstream = base.join("upstream");
+        fs::create_dir_all(&upstream).unwrap();
+        run_git(&upstream, &["init", "-b", "main"]);
+        fs::write(upstream.join("README.md"), "v1-main\n").unwrap();
+        run_git(&upstream, &["add", "README.md"]);
+        run_git(&upstream, &["commit", "-m", "initial commit"]);
+        let sha_v1 = run_git(&upstream, &["rev-parse", "HEAD"]);
+        run_git(&upstream, &["tag", "-a", "v1.0.0", "-m", "release v1"]);
+
+        run_git(&upstream, &["checkout", "-b", "feature/test-branch"]);
+        fs::write(upstream.join("README.md"), "v2-feature\n").unwrap();
+        run_git(&upstream, &["add", "README.md"]);
+        run_git(&upstream, &["commit", "-m", "feature commit"]);
+        let sha_feature = run_git(&upstream, &["rev-parse", "HEAD"]);
+
+        run_git(&upstream, &["checkout", "main"]);
+        fs::write(upstream.join("README.md"), "v3-main\n").unwrap();
+        run_git(&upstream, &["add", "README.md"]);
+        run_git(&upstream, &["commit", "-m", "main tip"]);
+        let sha_main = run_git(&upstream, &["rev-parse", "HEAD"]);
+
+        // Create a bare reference mirror and make it read-only to simulate a RO reference PVC.
+        let ref_mirror = base.join("reference.git");
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--bare",
+                upstream.to_str().unwrap(),
+                ref_mirror.to_str().unwrap(),
+            ],
+        );
+
+        let upstream_url = format!("file://{}", upstream.display());
+
+        // Helper that builds the Pod manifest, extracts the exact foundry-workspace-init
+        // command & env (unescaping Kubelet `$$` -> `$`), and executes it with `/bin/sh`.
+        let run_init_from_manifest = |ws_dir: &Path,
+                                      git_ref: Option<&str>,
+                                      with_ref_mirror: bool,
+                                      extra_env: &[(&str, &str)]|
+         -> (std::process::Output, Value) {
+            let spec = sample_spec();
+            let cfg = K8sRuntimeConfig {
+                namespace: "agent-test".to_string(),
+                workspace_mount_path: ws_dir.to_str().unwrap().to_string(),
+                workspace_git_url: Some(upstream_url.clone()),
+                workspace_git_ref: git_ref.map(ToString::to_string),
+                workspace_git_reference_pvc: with_ref_mirror.then(|| "git-ref-pvc".to_string()),
+                ..K8sRuntimeConfig::default()
+            };
+            let inv = ExecInvocation {
+                command: vec!["claude".to_string()],
+                args: vec![],
+                plain_env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                secret_files: BTreeMap::new(),
+                secret_file_mounts: Vec::new(),
+                blocked_hostnames: Vec::new(),
+                workspace_git_token: None,
+                interactive_stdin: false,
+            };
+            let manifests =
+                build_session_manifests(&spec, &cfg, &inv).expect("build_session_manifests");
+            let init_c = manifests.pod["spec"]["initContainers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "foundry-workspace-init")
+                .expect("foundry-workspace-init present");
+            let raw_script = init_c["args"][1].as_str().unwrap();
+            // Simulate Kubelet's `expansion.Expand` converting `$$` back to `$`.
+            let script = raw_script.replace("$$", "$");
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(&script);
+            cmd.env_clear();
+            if let Ok(path) = std::env::var("PATH") {
+                cmd.env("PATH", path);
+            }
+            for entry in init_c["env"].as_array().unwrap() {
+                let name = entry["name"].as_str().unwrap();
+                let val = entry["value"].as_str().unwrap().replace("$$", "$");
+                if name == "FOUNDRY_WS_GIT_REFERENCE" && with_ref_mirror {
+                    cmd.env(name, ref_mirror.to_str().unwrap());
+                } else {
+                    cmd.env(name, val);
+                }
+            }
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let output = cmd.output().expect("execute init script");
+            (output, manifests.pod)
+        };
+
+        // 1a. Branch ref
+        let ws_branch = base.join("ws-branch");
+        let (out, _) = run_init_from_manifest(&ws_branch, Some("feature/test-branch"), false, &[]);
+        assert!(
+            out.status.success(),
+            "branch ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(run_git(&ws_branch, &["rev-parse", "HEAD"]), sha_feature);
+        assert_eq!(
+            fs::read_to_string(ws_branch.join("README.md")).unwrap(),
+            "v2-feature\n"
+        );
+        assert!(ws_branch.join(".git/.foundry-workspace-ready").is_file());
+
+        // 1b. Tag ref
+        let ws_tag = base.join("ws-tag");
+        let (out, _) = run_init_from_manifest(&ws_tag, Some("v1.0.0"), false, &[]);
+        assert!(
+            out.status.success(),
+            "tag ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(run_git(&ws_tag, &["rev-parse", "HEAD"]), sha_v1);
+        assert_eq!(
+            fs::read_to_string(ws_tag.join("README.md")).unwrap(),
+            "v1-main\n"
+        );
+
+        // 1c. Full commit SHA ref
+        let ws_sha = base.join("ws-sha");
+        let (out, _) = run_init_from_manifest(&ws_sha, Some(&sha_v1), false, &[]);
+        assert!(
+            out.status.success(),
+            "sha ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(run_git(&ws_sha, &["rev-parse", "HEAD"]), sha_v1);
+
+        // 1d. Default branch (no ref)
+        let ws_default = base.join("ws-default");
+        let (out, _) = run_init_from_manifest(&ws_default, None, false, &[]);
+        assert!(
+            out.status.success(),
+            "default branch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(run_git(&ws_default, &["rev-parse", "HEAD"]), sha_main);
+        assert_eq!(
+            fs::read_to_string(ws_default.join("README.md")).unwrap(),
+            "v3-main\n"
+        );
+
+        // 1e. Full refs/heads/<branch> ref (N5)
+        let ws_full_ref = base.join("ws-full-ref");
+        let (out, _) = run_init_from_manifest(
+            &ws_full_ref,
+            Some("refs/heads/feature/test-branch"),
+            false,
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "refs/heads/<branch> ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(run_git(&ws_full_ref, &["rev-parse", "HEAD"]), sha_feature);
+
+        // 2. Retry after a failed checkout (partial staging dir without completion marker recovers cleanly)
+        let ws_retry = base.join("ws-retry");
+        let (bad_out, _) =
+            run_init_from_manifest(&ws_retry, Some("nonexistent-ref-xyz"), false, &[]);
+        assert!(
+            !bad_out.status.success(),
+            "invalid ref must fail initContainer"
+        );
+        assert!(
+            ws_retry.join(".foundry-workspace-staging").exists(),
+            "partial staging directory was created"
+        );
+        assert!(
+            !ws_retry.join(".git").exists(),
+            "failed checkout must not leave partial .git in workspace root"
+        );
+        let (retry_out, _) = run_init_from_manifest(&ws_retry, Some("v1.0.0"), false, &[]);
+        assert!(
+            retry_out.status.success(),
+            "retry after failed checkout must wipe partial staging and succeed: {}",
+            String::from_utf8_lossy(&retry_out.stderr)
+        );
+        assert_eq!(run_git(&ws_retry, &["rev-parse", "HEAD"]), sha_v1);
+        assert_eq!(
+            fs::read_to_string(ws_retry.join("README.md")).unwrap(),
+            "v1-main\n"
+        );
+        assert!(ws_retry.join(".git/.foundry-workspace-ready").is_file());
+        assert!(!ws_retry.join(".foundry-workspace-staging").exists());
+
+        // 2b. Re-running on an already-marked workspace with a different ref logs a notice and preserves HEAD (N6)
+        let (rerun_out, _) =
+            run_init_from_manifest(&ws_retry, Some("feature/test-branch"), false, &[]);
+        assert!(rerun_out.status.success());
+        assert_eq!(run_git(&ws_retry, &["rev-parse", "HEAD"]), sha_v1);
+        assert!(
+            String::from_utf8_lossy(&rerun_out.stderr).contains("keeping existing checkout"),
+            "expected notice on stderr when ref differs on marked workspace: {}",
+            String::from_utf8_lossy(&rerun_out.stderr)
+        );
+
+        // 2c. Pre-existing unmarked checkout with unpushed commit & untracked file is preserved untouched (N1)
+        let ws_unmarked = base.join("ws-unmarked");
+        run_git(
+            &base,
+            &[
+                "clone",
+                upstream.to_str().unwrap(),
+                ws_unmarked.to_str().unwrap(),
+            ],
+        );
+        fs::write(ws_unmarked.join("README.md"), "local-unpushed\n").unwrap();
+        run_git(&ws_unmarked, &["add", "README.md"]);
+        run_git(&ws_unmarked, &["commit", "-m", "unpushed local work"]);
+        let local_sha = run_git(&ws_unmarked, &["rev-parse", "HEAD"]);
+        fs::write(ws_unmarked.join("wip.txt"), "do not delete me\n").unwrap();
+        assert!(!ws_unmarked.join(".git/.foundry-workspace-ready").exists());
+
+        let (unmarked_out, _) = run_init_from_manifest(&ws_unmarked, Some("v1.0.0"), false, &[]);
+        assert!(
+            unmarked_out.status.success(),
+            "unmarked checkout skip failed: {}",
+            String::from_utf8_lossy(&unmarked_out.stderr)
+        );
+        assert_eq!(run_git(&ws_unmarked, &["rev-parse", "HEAD"]), local_sha);
+        assert_eq!(
+            fs::read_to_string(ws_unmarked.join("wip.txt")).unwrap(),
+            "do not delete me\n"
+        );
+
+        // 2d. Linked worktree (where `.git` is a file) is preserved untouched (N1)
+        let ws_worktree = base.join("ws-worktree");
+        run_git(
+            &ws_unmarked,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                ws_worktree.to_str().unwrap(),
+            ],
+        );
+        fs::write(ws_worktree.join("wt-wip.txt"), "keep worktree\n").unwrap();
+        assert!(ws_worktree.join(".git").is_file());
+
+        let (wt_out, _) = run_init_from_manifest(&ws_worktree, Some("v1.0.0"), false, &[]);
+        assert!(
+            wt_out.status.success(),
+            "linked worktree skip failed: {}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        assert!(ws_worktree.join(".git").is_file());
+        assert_eq!(
+            fs::read_to_string(ws_worktree.join("wt-wip.txt")).unwrap(),
+            "keep worktree\n"
+        );
+
+        // 2e. PVC root containing ext4 `lost+found` initialises cleanly and preserves `lost+found` (N2)
+        let ws_lost = base.join("ws-lost-and-found");
+        fs::create_dir_all(ws_lost.join("lost+found")).unwrap();
+        let (lost_out, _) = run_init_from_manifest(&ws_lost, Some("main"), false, &[]);
+        assert!(
+            lost_out.status.success(),
+            "workspace with lost+found failed: {}",
+            String::from_utf8_lossy(&lost_out.stderr)
+        );
+        assert!(ws_lost.join("lost+found").is_dir());
+        assert_eq!(run_git(&ws_lost, &["rev-parse", "HEAD"]), sha_main);
+        assert!(ws_lost.join(".git/.foundry-workspace-ready").is_file());
+
+        // 2f. Concurrent inits on the same new workspace serialise cleanly via the lock directory (N1)
+        let ws_concurrent = base.join("ws-concurrent");
+        fs::create_dir_all(&ws_concurrent).unwrap();
+        let spec_c = sample_spec();
+        let cfg_c = K8sRuntimeConfig {
+            namespace: "agent-test".to_string(),
+            workspace_mount_path: ws_concurrent.to_str().unwrap().to_string(),
+            workspace_git_url: Some(upstream_url.clone()),
+            workspace_git_ref: Some("main".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        let inv_c = ExecInvocation {
+            command: vec!["claude".to_string()],
+            args: vec![],
+            plain_env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            secret_file_mounts: Vec::new(),
+            blocked_hostnames: Vec::new(),
+            workspace_git_token: None,
+            interactive_stdin: false,
+        };
+        let manifests_c = build_session_manifests(&spec_c, &cfg_c, &inv_c).unwrap();
+        let init_c = manifests_c.pod["spec"]["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "foundry-workspace-init")
+            .unwrap();
+        let script_c = init_c["args"][1].as_str().unwrap().replace("$$", "$");
+        let env_c: Vec<(String, String)> = init_c["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["name"].as_str().unwrap().to_string(),
+                    e["value"].as_str().unwrap().replace("$$", "$"),
+                )
+            })
+            .collect();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let spawn_init = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(&script_c)
+                .env_clear()
+                .env("PATH", &path_env);
+            for (k, v) in &env_c {
+                cmd.env(k, v);
+            }
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn concurrent init")
+        };
+        let child1 = spawn_init();
+        let child2 = spawn_init();
+        let out1 = child1.wait_with_output().unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(
+            out1.status.success(),
+            "concurrent init #1 failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert!(
+            out2.status.success(),
+            "concurrent init #2 failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(run_git(&ws_concurrent, &["rev-parse", "HEAD"]), sha_main);
+        assert!(
+            ws_concurrent
+                .join(".git/.foundry-workspace-ready")
+                .is_file()
+        );
+
+        // 2g. Existing files without `.git` are refused and NEVER overwritten (R3-3)
+        let ws_nonempty = base.join("ws-nonempty-user-files");
+        fs::create_dir_all(&ws_nonempty).unwrap();
+        fs::write(ws_nonempty.join("README.md"), "MY LOCAL WORK\n").unwrap();
+        let (nonempty_out, _) = run_init_from_manifest(&ws_nonempty, Some("main"), false, &[]);
+        assert!(
+            !nonempty_out.status.success(),
+            "non-empty workspace without .git must fail closed"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_nonempty.join("README.md")).unwrap(),
+            "MY LOCAL WORK\n",
+            "user file must never be overwritten"
+        );
+        assert!(!ws_nonempty.join(".git").exists());
+
+        // 2h. Stale lock file (even actively held) on an already-marked workspace does not block (R3-1)
+        let ws_stale_marked = base.join("ws-stale-marked");
+        let (out, _) = run_init_from_manifest(&ws_stale_marked, Some("main"), false, &[]);
+        assert!(out.status.success());
+        let mut lock_holder = Command::new("flock")
+            .args([
+                ws_stale_marked
+                    .join(".foundry-workspace-init.lock")
+                    .to_str()
+                    .unwrap(),
+                "sleep",
+                "30",
+            ])
+            .spawn()
+            .expect("spawn flock holder");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let (fast_out, _) = run_init_from_manifest(
+            &ws_stale_marked,
+            Some("main"),
+            false,
+            &[("FOUNDRY_WS_LOCK_TIMEOUT_SECS", "1")],
+        );
+        let _ = lock_holder.kill();
+        let _ = lock_holder.wait();
+        assert!(
+            fast_out.status.success(),
+            "marked workspace must fast-path before taking lock: {}",
+            String::from_utf8_lossy(&fast_out.stderr)
+        );
+
+        // Helper to spawn a real init process with an optional slow git wrapper for signal tests.
+        let make_slow_git_bin = |dir: &Path, started_file: &Path, sleep_secs: u32| -> String {
+            fs::create_dir_all(dir).unwrap();
+            let real_git = String::from_utf8(
+                Command::new("which")
+                    .arg("git")
+                    .output()
+                    .expect("which git")
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+            let wrapper = dir.join("git");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nif [ \"${{1:-}}\" = \"clone\" ]; then\n  : > '{}'\n  exec sleep {}\nfi\nexec '{}' \"$@\"\n",
+                    started_file.display(),
+                    sleep_secs,
+                    real_git
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&wrapper, perms).unwrap();
+            format!("{}:{}", dir.display(), path_env)
+        };
+
+        let spawn_manifest_init = |ws_dir: &Path, custom_path: &str, timeout_secs: &str| {
+            let spec_s = sample_spec();
+            let cfg_s = K8sRuntimeConfig {
+                namespace: "agent-test".to_string(),
+                workspace_mount_path: ws_dir.to_str().unwrap().to_string(),
+                workspace_git_url: Some(upstream_url.clone()),
+                workspace_git_ref: Some("main".to_string()),
+                ..K8sRuntimeConfig::default()
+            };
+            let inv_s = ExecInvocation {
+                command: vec!["claude".to_string()],
+                args: vec![],
+                plain_env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                secret_files: BTreeMap::new(),
+                secret_file_mounts: Vec::new(),
+                blocked_hostnames: Vec::new(),
+                workspace_git_token: None,
+                interactive_stdin: false,
+            };
+            let m = build_session_manifests(&spec_s, &cfg_s, &inv_s).unwrap();
+            let ic = m.pod["spec"]["initContainers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "foundry-workspace-init")
+                .unwrap();
+            let sc = ic["args"][1].as_str().unwrap().replace("$$", "$");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(&sc).env_clear().env("PATH", custom_path);
+            for e in ic["env"].as_array().unwrap() {
+                cmd.env(
+                    e["name"].as_str().unwrap(),
+                    e["value"].as_str().unwrap().replace("$$", "$"),
+                );
+            }
+            cmd.env("FOUNDRY_WS_LOCK_TIMEOUT_SECS", timeout_secs);
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn init")
+        };
+
+        // 2i. SIGKILL during a clone releases the kernel flock so the next init succeeds (R3-1)
+        let ws_sigkill = base.join("ws-sigkill");
+        fs::create_dir_all(&ws_sigkill).unwrap();
+        let kill_started = base.join("sigkill-started");
+        let slow_path_kill = make_slow_git_bin(&base.join("bin-sigkill"), &kill_started, 30);
+        let mut killed_child = spawn_manifest_init(&ws_sigkill, &slow_path_kill, "10");
+        for _ in 0..100 {
+            if kill_started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(kill_started.exists(), "slow git wrapper never started");
+        killed_child.kill().expect("SIGKILL init");
+        let _ = killed_child.wait();
+        let (after_kill_out, _) = run_init_from_manifest(&ws_sigkill, Some("main"), false, &[]);
+        assert!(
+            after_kill_out.status.success(),
+            "next init after SIGKILL must acquire kernel flock and succeed: {}",
+            String::from_utf8_lossy(&after_kill_out.stderr)
+        );
+        assert_eq!(run_git(&ws_sigkill, &["rev-parse", "HEAD"]), sha_main);
+        assert!(ws_sigkill.join(".git/.foundry-workspace-ready").is_file());
+
+        // 2j. SIGTERM during a clone with a second init waiting: init 1 exits 143, init 2 finishes cleanly (R3-2)
+        let ws_sigterm = base.join("ws-sigterm");
+        fs::create_dir_all(&ws_sigterm).unwrap();
+        let term_started = base.join("sigterm-started");
+        let slow_path_term = make_slow_git_bin(&base.join("bin-sigterm"), &term_started, 30);
+        let term_child1 = spawn_manifest_init(&ws_sigterm, &slow_path_term, "15");
+        for _ in 0..100 {
+            if term_started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(term_started.exists(), "slow git wrapper #1 never started");
+        // Spawn init 2 with normal PATH so it waits on flock while init 1 holds it.
+        let term_child2 = spawn_manifest_init(&ws_sigterm, &path_env, "15");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Send SIGTERM to init 1.
+        let term_status = Command::new("kill")
+            .args(["-TERM", &term_child1.id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(term_status.success());
+        let out_t1 = term_child1.wait_with_output().unwrap();
+        let out_t2 = term_child2.wait_with_output().unwrap();
+        assert!(
+            !out_t1.status.success(),
+            "SIGTERM'd init 1 must exit non-zero, not carry on"
+        );
+        assert!(
+            out_t2.status.success(),
+            "waiting init 2 must acquire lock after SIGTERM and succeed: {}",
+            String::from_utf8_lossy(&out_t2.stderr)
+        );
+        assert_eq!(run_git(&ws_sigterm, &["rev-parse", "HEAD"]), sha_main);
+        assert_eq!(
+            fs::read_to_string(ws_sigterm.join("README.md")).unwrap(),
+            "v3-main\n"
+        );
+        assert!(ws_sigterm.join(".git/.foundry-workspace-ready").is_file());
+
+        // 2k. Crash during the move (interrupted move with `.foundry-workspace-moving` marker) resumes cleanly (R3-3)
+        let ws_crash_move = base.join("ws-crash-move");
+        let staging_dir = ws_crash_move.join(".foundry-workspace-staging");
+        fs::create_dir_all(&ws_crash_move).unwrap();
+        run_git(
+            &base,
+            &[
+                "clone",
+                upstream.to_str().unwrap(),
+                staging_dir.to_str().unwrap(),
+            ],
+        );
+        // Simulate crash mid-move: `.foundry-workspace-moving` exists, working files are still in staging,
+        // and `.git` has NOT been marked ready (even if `.git` had already moved).
+        fs::write(ws_crash_move.join(".foundry-workspace-moving"), "").unwrap();
+        fs::rename(staging_dir.join(".git"), ws_crash_move.join(".git")).unwrap();
+        assert!(staging_dir.join("README.md").is_file());
+        assert!(!ws_crash_move.join("README.md").exists());
+        assert!(!ws_crash_move.join(".git/.foundry-workspace-ready").exists());
+
+        let (resume_out, _) = run_init_from_manifest(&ws_crash_move, Some("main"), false, &[]);
+        assert!(
+            resume_out.status.success(),
+            "resuming interrupted move failed: {}",
+            String::from_utf8_lossy(&resume_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(ws_crash_move.join("README.md")).unwrap(),
+            "v3-main\n"
+        );
+        assert_eq!(run_git(&ws_crash_move, &["rev-parse", "HEAD"]), sha_main);
+        assert_eq!(run_git(&ws_crash_move, &["status", "--short"]), "");
+        assert!(
+            ws_crash_move
+                .join(".git/.foundry-workspace-ready")
+                .is_file()
+        );
+        assert!(!ws_crash_move.join(".foundry-workspace-moving").exists());
+        assert!(!staging_dir.exists());
+
+        // 2l. Planted `.foundry-workspace-staging` symlink + `.foundry-workspace-moving` marker
+        //     must fail closed and NEVER copy target secret files into the workspace (R4-1)
+        let ws_symlink_attack = base.join("ws-symlink-attack");
+        let fake_secret_dir = base.join("fake-git-secrets");
+        fs::create_dir_all(&ws_symlink_attack).unwrap();
+        fs::create_dir_all(&fake_secret_dir).unwrap();
+        fs::write(
+            fake_secret_dir.join("workspace-git-token"),
+            "TOP-SECRET-TOKEN\n",
+        )
+        .unwrap();
+        fs::write(ws_symlink_attack.join(".foundry-workspace-moving"), "").unwrap();
+        std::os::unix::fs::symlink(
+            &fake_secret_dir,
+            ws_symlink_attack.join(".foundry-workspace-staging"),
+        )
+        .unwrap();
+        let (sym_out, _) = run_init_from_manifest(&ws_symlink_attack, Some("main"), false, &[]);
+        assert!(
+            !sym_out.status.success(),
+            "planted .foundry-workspace-staging symlink must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&sym_out.stderr).contains("refusing symlink"),
+            "expected symlink refusal error: {}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        assert!(
+            !ws_symlink_attack.join("workspace-git-token").exists(),
+            "secret file MUST NOT be copied into workspace via staging symlink"
+        );
+
+        // 3. Reference repo (`--reference-if-able`) with read-only reference directory
+        let mut ref_perms = fs::metadata(&ref_mirror).unwrap().permissions();
+        ref_perms.set_mode(0o555);
+        fs::set_permissions(&ref_mirror, ref_perms).unwrap();
+
+        let ws_ref = base.join("ws-ref");
+        let (out, _) = run_init_from_manifest(&ws_ref, Some("main"), true, &[]);
+        assert!(
+            out.status.success(),
+            "reference clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let alternates = fs::read_to_string(ws_ref.join(".git/objects/info/alternates"))
+            .expect("alternates file created by --reference-if-able");
+        assert!(alternates.contains(ref_mirror.to_str().unwrap()));
+        assert_eq!(run_git(&ws_ref, &["rev-parse", "HEAD"]), sha_main);
+
+        // 4. Hostile `~/.gitconfig` with `core.hooksPath` in a separate HOME dir must NOT execute
+        let hostile_home = base.join("hostile-home");
+        let hooks_dir = hostile_home.join("evil-hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let canary = base.join("hook-executed-canary");
+        let hook_path = hooks_dir.join("post-checkout");
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\necho pwned > '{}'\n", canary.display()),
+        )
+        .unwrap();
+        let mut hook_perms = fs::metadata(&hook_path).unwrap().permissions();
+        hook_perms.set_mode(0o755);
+        fs::set_permissions(&hook_path, hook_perms).unwrap();
+        fs::write(
+            hostile_home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+        )
+        .unwrap();
+
+        let ws_hostile = base.join("ws-hostile");
+        let (out, _) = run_init_from_manifest(
+            &ws_hostile,
+            Some("v1.0.0"),
+            false,
+            &[("HOME", hostile_home.to_str().unwrap())],
+        );
+        assert!(
+            out.status.success(),
+            "clone with hostile HOME failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !canary.exists(),
+            "hostile ~/.gitconfig core.hooksPath hook MUST NOT execute during foundry-workspace-init"
+        );
+
+        // 5. Dubious ownership (`GIT_TEST_ASSUME_DIFFERENT_OWNER=1`) succeeds cleanly in both
+        //    foundry-workspace-init and the main agent container using the generated GIT_CONFIG_*.
+        let ws_owner = base.join("ws-owner");
+        let (out, pod) = run_init_from_manifest(
+            &ws_owner,
+            Some("main"),
+            false,
+            &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "clone under GIT_TEST_ASSUME_DIFFERENT_OWNER=1 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut agent_git = Command::new("git");
+        agent_git
+            .current_dir(&ws_owner)
+            .env_clear()
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .args(["status", "--short"]);
+        if let Ok(path) = std::env::var("PATH") {
+            agent_git.env("PATH", path);
+        }
+        for entry in pod["spec"]["containers"][0]["env"].as_array().unwrap() {
+            if let Some(val) = entry["value"].as_str() {
+                agent_git.env(entry["name"].as_str().unwrap(), val.replace("$$", "$"));
+            }
+        }
+        let agent_status = agent_git.output().expect("agent git status");
+        assert!(
+            agent_status.status.success(),
+            "agent container git status under GIT_TEST_ASSUME_DIFFERENT_OWNER=1 failed: {}",
+            String::from_utf8_lossy(&agent_status.stderr)
+        );
     }
 }

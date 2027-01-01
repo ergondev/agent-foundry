@@ -38,6 +38,19 @@ pub struct K8sRuntimeConfig {
     /// Optional host-side workspace root used by `foundry-t3-shim` to map caller `cwd`
     /// into `spec.backend.workspace_rel_path` (fail-closed if caller `cwd` escapes it).
     pub workspace_host_root: Option<String>,
+    /// Optional git repository URL materialized into the workspace via a hardened
+    /// non-root `foundry-workspace-init` `initContainer` (zero `hostPath`).
+    pub workspace_git_url: Option<String>,
+    /// Optional git ref (branch, tag, or commit SHA) checked out by `foundry-workspace-init`.
+    pub workspace_git_ref: Option<String>,
+    /// Optional PVC claim name holding a read-only git object reference repository
+    /// mounted at `/run/foundry-git-reference` and passed via `--reference-if-able`.
+    pub workspace_git_reference_pvc: Option<String>,
+    /// Optional relative `subPath` inside `workspace_git_reference_pvc`.
+    pub workspace_git_reference_subpath: Option<String>,
+    /// Allow `http://` URLs for `workspace_git_url` (defaults to `false`; only `https://`
+    /// and in-pod `file:///...` are allowed unless explicitly enabled).
+    pub allow_insecure_http: bool,
     /// Optional PVC claim name for `/home/agent` so provider state and `--resume` persist.
     pub home_pvc: Option<String>,
     /// Read-only OCI image volumes mounted at `/opt/foundry-toolsets/<name>`.
@@ -79,6 +92,11 @@ impl Default for K8sRuntimeConfig {
             workspace_subpath: None,
             workspace_mount_path: "/workspace".to_string(),
             workspace_host_root: None,
+            workspace_git_url: None,
+            workspace_git_ref: None,
+            workspace_git_reference_pvc: None,
+            workspace_git_reference_subpath: None,
+            allow_insecure_http: false,
             home_pvc: None,
             toolset_images: Vec::new(),
             run_as_user: 1000,
@@ -156,6 +174,37 @@ impl K8sRuntimeConfig {
             && !root.trim().is_empty()
         {
             cfg.workspace_host_root = Some(root.trim().to_string());
+        }
+
+        if let Ok(url) = env::var("FOUNDRY_WORKSPACE_GIT_URL")
+            && !url.trim().is_empty()
+        {
+            cfg.workspace_git_url = Some(url.trim().to_string());
+        }
+
+        if let Ok(git_ref) = env::var("FOUNDRY_WORKSPACE_GIT_REF")
+            && !git_ref.trim().is_empty()
+        {
+            cfg.workspace_git_ref = Some(git_ref.trim().to_string());
+        }
+
+        if let Ok(pvc) = env::var("FOUNDRY_WORKSPACE_GIT_REFERENCE_PVC")
+            && !pvc.trim().is_empty()
+        {
+            cfg.workspace_git_reference_pvc = Some(pvc.trim().to_string());
+        }
+
+        if let Ok(sub) = env::var("FOUNDRY_WORKSPACE_GIT_REFERENCE_SUBPATH")
+            && !sub.trim().is_empty()
+        {
+            cfg.workspace_git_reference_subpath = Some(sub.trim().to_string());
+        }
+
+        if let Ok(flag) = env::var("FOUNDRY_K8S_ALLOW_INSECURE_HTTP") {
+            cfg.allow_insecure_http = matches!(
+                flag.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            );
         }
 
         if let Ok(pvc) = env::var("FOUNDRY_HOME_PVC")
@@ -273,6 +322,33 @@ impl K8sRuntimeConfig {
         {
             violations.push("homePvc must be a valid DNS-1123 subdomain".to_string());
         }
+        if let Some(ref git_url) = self.workspace_git_url
+            && let Err(msg) = validate_workspace_git_url(git_url, self.allow_insecure_http)
+        {
+            violations.push(msg);
+        }
+        if let Some(ref git_ref) = self.workspace_git_ref
+            && let Err(msg) = validate_workspace_git_ref(git_ref)
+        {
+            violations.push(msg);
+        }
+        if let Some(ref pvc) = self.workspace_git_reference_pvc
+            && !is_dns1123_subdomain(pvc)
+        {
+            violations
+                .push("workspaceGitReferencePvc must be a valid DNS-1123 subdomain".to_string());
+        }
+        if let Some(ref sub) = self.workspace_git_reference_subpath {
+            if self.workspace_git_reference_pvc.is_none() {
+                violations.push(
+                    "workspaceGitReferenceSubpath requires workspaceGitReferencePvc".to_string(),
+                );
+            }
+            if sub.starts_with('/') || sub.contains("..") || sub.contains('\0') {
+                violations
+                    .push("workspaceGitReferenceSubpath must be a clean relative path".to_string());
+            }
+        }
         for mount in &self.toolset_images {
             if !is_dns1123_label(&mount.name) {
                 violations.push(format!(
@@ -322,6 +398,131 @@ pub(crate) fn is_dns1123_subdomain(s: &str) -> bool {
         return false;
     }
     s.split('.').all(is_dns1123_label)
+}
+
+/// Validates a `FOUNDRY_WORKSPACE_GIT_URL` value (fail-closed):
+/// - Must not start with `-` (prevents git option injection).
+/// - Must not contain whitespace, NUL, or shell metacharacters.
+/// - Must use `https://`, `http://` (only when `allow_insecure_http` is `true`),
+///   or `file:///...` (for an in-pod mounted path).
+/// - Must not embed plaintext credentials (userinfo `user:pass@host` or secret query parameters) in the URL.
+pub fn validate_workspace_git_url(raw: &str, allow_insecure_http: bool) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("workspaceGitUrl must not be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("workspaceGitUrl must not start with '-'".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c == '\0'
+            || matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '`'
+                    | '$'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\\'
+                    | '\n'
+                    | '\r'
+            )
+    }) {
+        return Err("workspaceGitUrl contains forbidden shell or control characters".to_string());
+    }
+    if crate::scrub::value_has_embedded_credentials(trimmed) {
+        return Err(
+            "workspaceGitUrl must not embed plaintext credentials or secret query parameters; use FOUNDRY_WORKSPACE_GIT_TOKEN"
+                .to_string(),
+        );
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("workspaceGitUrl must be a valid URL: {e}"))?;
+    match parsed.scheme() {
+        "https" => {
+            if parsed.host_str().is_none() {
+                return Err("workspaceGitUrl https:// URL must include a host".to_string());
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(
+                    "workspaceGitUrl must not embed plaintext credentials; use FOUNDRY_WORKSPACE_GIT_TOKEN"
+                        .to_string(),
+                );
+            }
+        }
+        "http" => {
+            if !allow_insecure_http {
+                return Err(
+                    "workspaceGitUrl http:// requires FOUNDRY_K8S_ALLOW_INSECURE_HTTP=true"
+                        .to_string(),
+                );
+            }
+            if parsed.host_str().is_none() {
+                return Err("workspaceGitUrl http:// URL must include a host".to_string());
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(
+                    "workspaceGitUrl must not embed plaintext credentials; use FOUNDRY_WORKSPACE_GIT_TOKEN"
+                        .to_string(),
+                );
+            }
+        }
+        "file" => {
+            let path = parsed.path();
+            if !path.starts_with('/') || trimmed.contains("..") || path.contains("..") {
+                return Err(
+                    "workspaceGitUrl file:// URL must be a clean absolute in-pod path".to_string(),
+                );
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("workspaceGitUrl file:// URL must not contain credentials".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "workspaceGitUrl scheme '{other}' is not allowed (use https://, file:///..., or http:// with FOUNDRY_K8S_ALLOW_INSECURE_HTTP=true)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `FOUNDRY_WORKSPACE_GIT_REF` value (branch, tag, or commit SHA):
+/// - Must be non-empty, <= 255 chars, no leading `-` or `/`.
+/// - Must not contain `..`, `@{`, trailing `.` or `/`, or `.lock`.
+/// - Allowed characters: ASCII alphanumeric, `-`, `_`, `.`, `/`.
+pub fn validate_workspace_git_ref(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("workspaceGitRef must be 1..=255 characters".to_string());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.ends_with(".lock")
+    {
+        return Err("workspaceGitRef contains forbidden git ref syntax".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(
+            "workspaceGitRef must contain only ASCII alphanumeric, '-', '_', '.', or '/' characters"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn invalid_cfg(msg: &str) -> SessionError {
@@ -379,5 +580,74 @@ mod tests {
             ..K8sRuntimeConfig::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_workspace_git_url_and_ref_strictly() {
+        assert!(validate_workspace_git_url("https://github.com/org/repo.git", false).is_ok());
+        assert!(validate_workspace_git_url("file:///run/foundry-git-reference", false).is_ok());
+        assert!(validate_workspace_git_url("http://git.example.com/repo.git", false).is_err());
+        assert!(validate_workspace_git_url("http://git.example.com/repo.git", true).is_ok());
+
+        for bad in [
+            "-u/bin/sh",
+            "https://user:pass@github.com/org/repo.git",
+            "https://gitlab.example.com/org/repo.git?private_token=glpat-secret",
+            "https://github.com/org/repo.git?access_token=ghp_1234567890",
+            "http://git.example.com/repo.git?api_key=secret",
+            "https://github.com/org/repo.git;id",
+            "ssh://git@github.com/org/repo.git",
+            "file:///run/../etc/passwd",
+            "",
+        ] {
+            assert!(
+                validate_workspace_git_url(bad, true).is_err(),
+                "expected url rejection for {bad}"
+            );
+        }
+
+        assert!(validate_workspace_git_ref("main").is_ok());
+        assert!(validate_workspace_git_ref("refs/tags/v1.2.3").is_ok());
+        assert!(validate_workspace_git_ref("0123456789abcdef").is_ok());
+        for bad in [
+            "-c",
+            "main..dev",
+            "HEAD@{1}",
+            "/leading",
+            "trailing/",
+            "bad.lock",
+            "bad ref",
+            "",
+        ] {
+            assert!(
+                validate_workspace_git_ref(bad).is_err(),
+                "expected ref rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_git_reference_subpath_without_pvc_and_traversal() {
+        let missing_pvc = K8sRuntimeConfig {
+            workspace_git_reference_subpath: Some("org/repo".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        assert!(missing_pvc.validate().is_err());
+
+        let bad_sub = K8sRuntimeConfig {
+            workspace_git_reference_pvc: Some("git-ref-pvc".to_string()),
+            workspace_git_reference_subpath: Some("../escape".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        assert!(bad_sub.validate().is_err());
+
+        let ok = K8sRuntimeConfig {
+            workspace_git_url: Some("https://github.com/org/repo.git".to_string()),
+            workspace_git_ref: Some("main".to_string()),
+            workspace_git_reference_pvc: Some("git-ref-pvc".to_string()),
+            workspace_git_reference_subpath: Some("org/repo".to_string()),
+            ..K8sRuntimeConfig::default()
+        };
+        assert!(ok.validate().is_ok());
     }
 }
