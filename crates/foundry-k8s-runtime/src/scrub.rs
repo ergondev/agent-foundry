@@ -122,8 +122,10 @@ const DEFAULT_PLAIN_ALLOWLIST: &[&str] = &[
     "AGY_LLM_GATEWAY_URL",
     "GOOGLE_GEMINI_BASE_URL",
     "ZCODE_GATEWAY_URL",
+    "XAI_BASE_URL",
     "GROK_XAI_API_BASE_URL",
     "GROK_CLI_CHAT_PROXY_BASE_URL",
+    "KIMI_BASE_URL",
     "AGY_ACP_FORCE_FILE_STORAGE",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
 ];
@@ -377,6 +379,127 @@ pub fn resolve_opencode_config_projection(
 
     let normalized = validate_inline_json_object("OPENCODE_CONFIG_CONTENT", text)?;
     Ok(Some(normalized))
+}
+
+/// Environment variables that configure `grok`'s API / proxy base URLs.
+pub const GROK_BASE_URL_ENV_VARS: &[&str] = &[
+    "XAI_BASE_URL",
+    "GROK_XAI_API_BASE_URL",
+    "GROK_CLI_CHAT_PROXY_BASE_URL",
+];
+
+/// Credential environment variables indicating a `grok` session will send an auth token.
+const GROK_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "XAI_API_KEY",
+    "GROK_API_KEY",
+    "AIS_GATEWAY_TOKEN",
+    "AGENT_GATEWAY_TOKEN",
+    "FOUNDRY_GATEWAY_TOKEN",
+];
+
+/// Credential environment variables indicating a `kimi` session will send an auth token.
+const KIMI_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "KIMI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "AIS_GATEWAY_TOKEN",
+    "AGENT_GATEWAY_TOKEN",
+    "FOUNDRY_GATEWAY_TOKEN",
+];
+
+/// Validates a provider base URL fail-closed:
+/// - Non-empty valid `http://` or `https://` URL with a non-empty host.
+/// - No embedded credentials (userinfo or sensitive query parameters).
+/// - Host must not match any domain (exact or subdomain) in `forbidden_domains`.
+pub fn validate_provider_base_url(
+    var_name: &str,
+    raw: &str,
+    forbidden_domains: &[&str],
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{var_name} must not be empty"));
+    }
+    if value_has_embedded_credentials(trimmed) {
+        return Err(format!(
+            "{var_name} must not contain embedded credentials or sensitive query parameters"
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("{var_name} is not a valid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "{var_name} must use http:// or https:// scheme (got '{}')",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("{var_name} must include a host"));
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(format!("{var_name} must include a non-empty host"));
+    }
+    for domain in forbidden_domains {
+        let domain_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        let suffix = format!(".{domain_lower}");
+        if host_lower == domain_lower || host_lower.ends_with(&suffix) {
+            return Err(format!(
+                "{var_name} must not point to forbidden upstream host '{host_lower}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates provider gateway base URL environment variables fail-closed so tokens
+/// are never sent to direct upstream endpoints (`api.x.ai`, etc.) or malformed URLs.
+///
+/// Checks both `plain_env` and `secret_env` (because URLs containing embedded
+/// credentials are promoted to `secret_env` by [`classify_provider_env`]).
+pub fn validate_provider_gateway_envs(
+    provider: &str,
+    plain_env: &BTreeMap<String, String>,
+    secret_env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let provider_lower = provider.to_ascii_lowercase();
+    match provider_lower.as_str() {
+        "grok" => {
+            let mut any_valid_base = false;
+            for &var in GROK_BASE_URL_ENV_VARS {
+                if let Some(val) = plain_env.get(var).or_else(|| secret_env.get(var)) {
+                    validate_provider_base_url(var, val, &["x.ai"])?;
+                    any_valid_base = true;
+                }
+            }
+            let has_token = GROK_CREDENTIAL_ENV_VARS
+                .iter()
+                .any(|k| secret_env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+            if has_token && !any_valid_base {
+                return Err(
+                    "grok credentials require at least one valid gateway base URL (XAI_BASE_URL, GROK_XAI_API_BASE_URL, or GROK_CLI_CHAT_PROXY_BASE_URL)"
+                        .to_string(),
+                );
+            }
+        }
+        "kimi" => {
+            let has_valid_base = if let Some(val) = plain_env
+                .get("KIMI_BASE_URL")
+                .or_else(|| secret_env.get("KIMI_BASE_URL"))
+            {
+                validate_provider_base_url("KIMI_BASE_URL", val, &[])?;
+                true
+            } else {
+                false
+            };
+            let has_token = KIMI_CREDENTIAL_ENV_VARS
+                .iter()
+                .any(|k| secret_env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+            if has_token && !has_valid_base {
+                return Err("kimi credentials require a valid KIMI_BASE_URL".to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Builds the JSON payload expected by `agy` in Google login mode
@@ -963,6 +1086,99 @@ mod tests {
             assert!(
                 resolve_opencode_config_projection("opencode", &bad_env).is_err(),
                 "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlists_and_validates_grok_and_kimi_base_urls_fail_closed() {
+        // Grok: all three base URLs are allowlisted and accepted when pointing at a gateway.
+        let mut grok_caller = BTreeMap::new();
+        grok_caller.insert("XAI_API_KEY".to_string(), "gw-grok-tok".to_string());
+        grok_caller.insert(
+            "XAI_BASE_URL".to_string(),
+            "https://gateway.example.com/v1".to_string(),
+        );
+        grok_caller.insert(
+            "GROK_XAI_API_BASE_URL".to_string(),
+            "https://gateway.example.com/grok/v1".to_string(),
+        );
+        grok_caller.insert(
+            "GROK_CLI_CHAT_PROXY_BASE_URL".to_string(),
+            "https://gateway.example.com/grok/proxy".to_string(),
+        );
+        let (grok_plain, grok_secret) = classify_provider_env("grok", &grok_caller, &[]);
+        for var in GROK_BASE_URL_ENV_VARS {
+            assert!(grok_plain.contains_key(*var), "missing {var} in plain_env");
+        }
+        assert!(validate_provider_gateway_envs("grok", &grok_plain, &grok_secret).is_ok());
+
+        // Grok: token without any base URL fails closed.
+        let mut grok_no_base = BTreeMap::new();
+        grok_no_base.insert("AIS_GATEWAY_TOKEN".to_string(), "gw-tok".to_string());
+        let (p, s) = classify_provider_env("grok", &grok_no_base, &[]);
+        assert!(validate_provider_gateway_envs("grok", &p, &s).is_err());
+
+        // Grok: reject direct x.ai hosts, non-http(s) schemes, and embedded credentials.
+        for bad_url in [
+            "https://api.x.ai/v1",
+            "https://API.X.AI./v1",
+            "https://x.ai/v1",
+            "https://sub.x.ai/v1",
+            "ftp://ais-gateway.internal/v1",
+            "https://user:pass@ais-gateway.internal/v1",
+            "https://gateway.example.com/v1?api_key=leak",
+            "not-a-url",
+        ] {
+            for &var in GROK_BASE_URL_ENV_VARS {
+                let mut env = BTreeMap::new();
+                env.insert("XAI_API_KEY".to_string(), "gw-grok-tok".to_string());
+                env.insert(
+                    "XAI_BASE_URL".to_string(),
+                    "https://gateway.example.com/v1".to_string(),
+                );
+                env.insert(var.to_string(), bad_url.to_string());
+                let (p, s) = classify_provider_env("grok", &env, &[]);
+                assert!(
+                    validate_provider_gateway_envs("grok", &p, &s).is_err(),
+                    "expected grok rejection for {var}={bad_url}"
+                );
+            }
+        }
+
+        // Kimi: KIMI_BASE_URL is allowlisted and validated.
+        let mut kimi_caller = BTreeMap::new();
+        kimi_caller.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
+        kimi_caller.insert(
+            "KIMI_BASE_URL".to_string(),
+            "https://gateway.example.com/kimi/v1".to_string(),
+        );
+        let (kimi_plain, kimi_secret) = classify_provider_env("kimi", &kimi_caller, &[]);
+        assert_eq!(
+            kimi_plain.get("KIMI_BASE_URL").map(String::as_str),
+            Some("https://gateway.example.com/kimi/v1")
+        );
+        assert!(validate_provider_gateway_envs("kimi", &kimi_plain, &kimi_secret).is_ok());
+
+        // Kimi: token without KIMI_BASE_URL fails closed.
+        let mut kimi_no_base = BTreeMap::new();
+        kimi_no_base.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
+        let (p, s) = classify_provider_env("kimi", &kimi_no_base, &[]);
+        assert!(validate_provider_gateway_envs("kimi", &p, &s).is_err());
+
+        // Kimi: invalid KIMI_BASE_URL fails closed.
+        for bad_url in [
+            "ftp://ais-gateway.internal/kimi",
+            "https://user:pass@ais-gateway.internal/kimi",
+            "not-a-url",
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("KIMI_API_KEY".to_string(), "gw-kimi-tok".to_string());
+            env.insert("KIMI_BASE_URL".to_string(), bad_url.to_string());
+            let (p, s) = classify_provider_env("kimi", &env, &[]);
+            assert!(
+                validate_provider_gateway_envs("kimi", &p, &s).is_err(),
+                "expected kimi rejection for KIMI_BASE_URL={bad_url}"
             );
         }
     }

@@ -633,7 +633,8 @@ impl K8sTransport for LiveK8sTransport {
             let (tx, mut rx) = mpsc::channel::<Message>(64);
 
             // Send the 1-byte newline handshake first so containers wrapped with
-            // `IFS= read -r _ || true; exec "$@"` start only after attach is ready.
+            // `IFS= read -r _ || exit 0; exec "$@"` start only after attach is ready
+            // and exit cleanly if stdin hits EOF before the handshake arrives.
             if send_sync_handshake {
                 let _ = tx
                     .send(Message::Binary(vec![CHANNEL_STDIN, b'\n'].into()))
