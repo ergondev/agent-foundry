@@ -3,9 +3,10 @@ use std::time::Instant;
 use foundry_acp_normaliser::{
     AcpEventKind, AcpNormalisedEventV1, AcpNormaliser, AgentLogEntry, AgentLogReader,
     AgentQuirkProfile, EscalationAction, FailureCategory, FailureEnvelopeV1, FailureOrigin,
-    FailureStage, InvalidArgumentAction, MAX_BOUNDED_PAYLOAD_BYTES, NoopLogReader,
-    NormaliserConfig, QuirkProfileRegistry, RawAcpFrame, RecoveryLifecycleState, ResumeOutcome,
-    StdioFrame, StdioFrameReader, VendorExtensionDisplayMode, ZeroOutputClassification,
+    FailureStage, InvalidArgumentAction, JournalConfig, JournalError, JournalRecord,
+    MAX_BOUNDED_PAYLOAD_BYTES, NoopLogReader, NormaliserConfig, QuirkProfileRegistry, RawAcpFrame,
+    RecoverableStdioJournal, RecoveryLifecycleState, ResumeOutcome, StdioFrame, StdioFrameReader,
+    VendorExtensionDisplayMode, ZeroOutputClassification,
     normaliser::{
         classify_http_failure, classify_process_exit, classify_process_exit_with_acceptance,
         classify_tool_exit,
@@ -293,13 +294,24 @@ fn case_06_session_resume_fencing_pending_timeout_and_direct_reply_timeout() {
         ResumeOutcome::DroppedLateReply { attempt_id }
     );
 
-    // Direct timeout enforcement inside handle_resume_reply even without polling check_resume_timeout
+    // Direct timeout enforcement inside handle_resume_reply even without polling check_resume_timeout:
+    // must emit TimedOut(failure) exactly once (not silently drop as DroppedLateReply).
     let attempt_2 = match norm.begin_session_resume("sess-real-02", 100_000) {
         ResumeOutcome::Accepted { attempt_id } => attempt_id,
         other => panic!("expected Accepted, got {other:?}"),
     };
+    match norm.handle_resume_reply(attempt_2, 145_000) {
+        ResumeOutcome::TimedOut(fail) => {
+            assert_eq!(fail.stage, FailureStage::SessionResume);
+            assert!(fail.reason.contains("45s"));
+            validate_failure_envelope(&fail).unwrap();
+        }
+        other => panic!("expected TimedOut on late reply before timeout poll, got {other:?}"),
+    }
+    // Subsequent poll or duplicate late reply must NOT emit a second timeout failure.
+    assert!(norm.check_resume_timeout(146_000).is_none());
     assert_eq!(
-        norm.handle_resume_reply(attempt_2, 145_000),
+        norm.handle_resume_reply(attempt_2, 147_000),
         ResumeOutcome::DroppedLateReply {
             attempt_id: attempt_2
         }
@@ -697,11 +709,21 @@ fn case_14_vendor_extension_display_modes_and_quirk_profile_registry() {
 
 #[test]
 fn case_15_secret_redaction_completeness_no_over_redaction_and_linear_time() {
-    // Word-boundary guard: "task-runner" must NOT be mangled!
+    // Word-boundary guard: "task-runner" and "basic usage error" must NOT be mangled!
     assert_eq!(redact_secrets("task-runner started"), "task-runner started");
     assert_eq!(redact_secrets("disk-cache ok"), "disk-cache ok");
+    assert_eq!(
+        redact_secrets("basic usage error: missing flag"),
+        "basic usage error: missing flag"
+    );
 
-    // All required secret patterns
+    // Authorization: Basic <cred> and base64-like Basic <cred> ARE redacted
+    let auth_basic = redact_secrets("Authorization: Basic dXNlcjpwYXNz");
+    assert!(!auth_basic.contains("dXNlcjpwYXNz"));
+    let standalone_basic = redact_secrets("header Basic dXNlcjpwYXNzd29yZA==");
+    assert!(!standalone_basic.contains("dXNlcjpwYXNzd29yZA=="));
+
+    // All required secret patterns (text scanner)
     let sample = concat!(
         r#"{"password": "p1", "api_key": "k1", "apiKey": "k2", "token": "t1", "secret": "s1"} "#,
         "Cookie: sid=abc123; theme=dark\n",
@@ -711,6 +733,8 @@ fn case_15_secret_redaction_completeness_no_over_redaction_and_linear_time() {
         "sk_live_1111 sk_test_2222 glpat-3333 ",
         "refresh_token=rt4444 access_token=at5555 ",
         "ghp_6666 gho_7777 AIzaSy8888 ",
+        "password: colon_pw1 api_key: colon_ak2 X-Api-Key: colon_xak3 ",
+        "password = eq_space_pw4 AWS_SECRET_ACCESS_KEY=aws_sec_5555 ",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
     );
     let redacted = redact_secrets(sample);
@@ -732,6 +756,11 @@ fn case_15_secret_redaction_completeness_no_over_redaction_and_linear_time() {
         "ghp_6666",
         "gho_7777",
         "AIzaSy8888",
+        "colon_pw1",
+        "colon_ak2",
+        "colon_xak3",
+        "eq_space_pw4",
+        "aws_sec_5555",
         "MIIEowIBAAKCAQEA",
     ] {
         assert!(
@@ -740,6 +769,55 @@ fn case_15_secret_redaction_completeness_no_over_redaction_and_linear_time() {
         );
     }
     assert!(redacted.contains("https://[REDACTED]@db.example.com/app"));
+
+    // JSON-aware redaction: sensitive keys (normalised), escaped sequences in string values,
+    // and nested JSON strings
+    let json_probes = [
+        (
+            r#"{"stdout":"env:\nsk-ant-api03-SECRETVAL"}"#,
+            "sk-ant-api03-SECRETVAL",
+        ),
+        (r#"{"log":"prefix\nghp_GHSECRET999"}"#, "ghp_GHSECRET999"),
+        (r#"{"log":"prefix\tAIzaSyNESTED888"}"#, "AIzaSyNESTED888"),
+        (r#"{"log":"hdr\nBearer BEARER_ESC_777"}"#, "BEARER_ESC_777"),
+        (r#"{"log":"env\npassword=PW_ESC_666"}"#, "PW_ESC_666"),
+        (
+            r#"{"log":"hdr\r\nCookie: sid=COOKIE_ESC_555"}"#,
+            "COOKIE_ESC_555",
+        ),
+        (
+            r#"{"inner":"{\"password\":\"NESTED_JSON_PW_444\",\"db_password\":\"NESTED_DB_333\"}"}"#,
+            "NESTED_JSON_PW_444",
+        ),
+        (
+            r#"{"X-Api-Key":"XAK_JSON_222","aws_secret_access_key":"AWS_JSON_111","custom_service_token":"CST_000"}"#,
+            "XAK_JSON_222",
+        ),
+    ];
+    for (probe, secret) in json_probes {
+        let out = redact_secrets(probe);
+        assert!(
+            !out.contains(secret),
+            "JSON probe leaked '{secret}' in: {out}"
+        );
+    }
+    // Truncated / non-JSON raw text with escaped delimiters (`\n`, `\t`, `\"`)
+    let raw_truncated_json = r#"{"stdout":"env:\nsk-ant-api03-TRUNC1\nghp_TRUNC2\tAIzaTRUNC3\nBearer TRUNC4\npassword=TRUNC5\r\nCookie: sid=TRUNC6","nested":"{\"password\":\"TRUNC7\"}"#;
+    let raw_out = redact_secrets(raw_truncated_json);
+    for secret in [
+        "sk-ant-api03-TRUNC1",
+        "ghp_TRUNC2",
+        "AIzaTRUNC3",
+        "TRUNC4",
+        "TRUNC5",
+        "sid=TRUNC6",
+        "TRUNC7",
+    ] {
+        assert!(
+            !raw_out.contains(secret),
+            "truncated raw JSON probe leaked '{secret}' in: {raw_out}"
+        );
+    }
 
     // O(n) DoS regression: 256 KiB of repeated "sk-a " must finish in < 50 ms even in debug builds
     let dos_input = "sk-a ".repeat(52_428); // ~262 KiB
@@ -917,4 +995,430 @@ fn case_18_strict_deserialization_parity_missing_nullable_fields() {
         serde_json::from_value::<AcpNormalisedEventV1>(junk_telemetry).is_err(),
         "junk telemetry object on non-vendor event must be rejected"
     );
+}
+
+#[test]
+fn case_19_b2_empty_or_stale_zcode_turn_summary_never_causes_silent_success() {
+    let logs_429 = StubLogReader {
+        entries: vec![AgentLogEntry {
+            http_status: Some(429),
+            message: "429 too many requests".to_string(),
+            reset_at: Some("2027-01-01T10:10:00Z".to_string()),
+            is_quota_exhausted: false,
+        }],
+    };
+
+    // 1. Empty object `{}`
+    // 2. JSON `null`
+    // 3. `{"summary":""}` (or whitespace-only)
+    for (idx, payload) in ["{}", "null", r#"{"summary":""}"#, r#"{"summary":"   "}"#]
+        .iter()
+        .enumerate()
+    {
+        let mut norm = make_normaliser("claude");
+        let tid = format!("turn-b2-{idx}");
+        norm.start_turn(&tid, format!("prompt-b2-{idx}"), 1_000);
+        let zevt = norm.ingest_vendor_frame(
+            &RawAcpFrame {
+                method: "_zcode_turn_summary".to_string(),
+                raw_payload: (*payload).to_string(),
+                turn_id: Some(tid.clone()),
+                tool_call_id: None,
+                occurred_at: "2027-01-01T10:00:01Z".to_string(),
+            },
+            1_500,
+        );
+        assert_eq!(zevt.event_kind, AcpEventKind::TurnSummary);
+        // Must NOT mark turn as delivered, so held 429 in AgentLogReader is promoted!
+        let end = norm.handle_end_turn(&tid, None, "2027-01-01T10:00:02Z", &logs_429, 2_000);
+        assert_eq!(
+            end.event_kind,
+            AcpEventKind::TurnFailure,
+            "payload '{payload}' must not suppress 429 promotion"
+        );
+        assert_eq!(
+            end.failure.as_ref().unwrap().category,
+            FailureCategory::RateLimit
+        );
+    }
+
+    // 4. Stale `_zcode_turn_summary` for turn-1 must NEVER mark empty turn-2 as delivered
+    let mut norm = make_normaliser("claude");
+    norm.start_turn("turn-1", "prompt-1", 1_000);
+    norm.handle_end_turn(
+        "turn-1",
+        Some("Answer 1"),
+        "2027-01-01T10:00:01Z",
+        &NoopLogReader,
+        1_500,
+    );
+    norm.start_turn("turn-2", "prompt-2", 2_000);
+    // Late summary arrives with turn_id = turn-1 while active turn is turn-2
+    norm.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_zcode_turn_summary".to_string(),
+            raw_payload: r#"{"summary":"Late summary from turn 1"}"#.to_string(),
+            turn_id: Some("turn-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:02Z".to_string(),
+        },
+        2_500,
+    );
+    let end2 = norm.handle_end_turn("turn-2", None, "2027-01-01T10:00:03Z", &logs_429, 3_000);
+    assert_eq!(end2.event_kind, AcpEventKind::TurnFailure);
+    assert_eq!(
+        end2.failure.as_ref().unwrap().category,
+        FailureCategory::RateLimit
+    );
+}
+
+#[test]
+fn case_20_b3_cancelled_or_steered_empty_turn_emits_zero_turn_failure() {
+    let mut norm = make_normaliser("claude");
+    norm.start_turn("turn-cancel", "prompt-cancel", 1_000);
+    norm.mark_cancelled_or_steered();
+
+    let logs = StubLogReader {
+        entries: vec![AgentLogEntry {
+            http_status: Some(429),
+            message: "429 during cancel".to_string(),
+            reset_at: None,
+            is_quota_exhausted: false,
+        }],
+    };
+    let end = norm.handle_end_turn("turn-cancel", None, "2027-01-01T10:00:05Z", &logs, 5_000);
+    assert_ne!(
+        end.event_kind,
+        AcpEventKind::TurnFailure,
+        "ADR 4.2.3a: cancelled/steered empty turn must never emit turn.failure"
+    );
+    assert_eq!(end.event_kind, AcpEventKind::TurnDiagnostic);
+    assert!(end.failure.is_none());
+    validate_acp_normalised_event(&end).unwrap();
+}
+
+#[test]
+fn case_21_b4_prompts_closed_on_steering_and_jsonrpc_error() {
+    // 1. Steering: t1 steered -> keepalives stop -> t2 starts -> exit only reports t2 (not t1)
+    let mut norm = make_normaliser("codex");
+    norm.start_turn("t1", "p1", 1_000);
+    norm.mark_cancelled_or_steered();
+    assert!(
+        norm.poll_keepalive(40_000, "2027-01-01T10:00:40Z")
+            .is_none(),
+        "keepalives must stop immediately after steering"
+    );
+    norm.start_turn("t2", "p2", 41_000);
+    let outcomes = norm.on_process_end(Some(1), None, Some("crash during t2"));
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].prompt_id, "p2");
+
+    // 2. JSON-RPC error -> prompt closed -> keepalives stop -> exit emits zero outcomes
+    let mut norm2 = make_normaliser("codex");
+    norm2.start_turn("t-err", "p-err", 1_000);
+    let err_evt = norm2.promote_jsonrpc_error(
+        -32603,
+        "Internal error",
+        Some(&json!({"detail": "boom"})),
+        Some("t-err".to_string()),
+        "2027-01-01T10:00:02Z",
+    );
+    assert_eq!(err_evt.event_kind, AcpEventKind::TurnFailure);
+    assert!(
+        norm2
+            .poll_keepalive(60_000, "2027-01-01T10:01:00Z")
+            .is_none(),
+        "keepalives must stop immediately after promote_jsonrpc_error"
+    );
+    let exit_outcomes = norm2.on_process_end(Some(1), None, Some("exited after error"));
+    assert!(
+        exit_outcomes.is_empty(),
+        "already-closed prompt must not emit a second failure on process exit"
+    );
+}
+
+#[test]
+fn case_22_b6_provider_error_classification_probes() {
+    // 1. Mid-stream 400: "streamGenerateContent" and "upstream" must NOT be suppressed as transient!
+    let mut norm = make_normaliser("antigravity");
+    norm.start_turn("turn-b6", "prompt-b6", 1_000);
+    norm.mark_tool_call_finished("tool-1", 2_000);
+    for terminal_400 in [
+        "POST streamGenerateContent returned 400: input token count exceeds the maximum",
+        "upstream 400 error: prompt is too long for model",
+        "streamGenerateContent: API key not valid",
+        "upstream error: permission denied for resource",
+    ] {
+        assert!(
+            matches!(
+                norm.handle_invalid_argument_400(terminal_400),
+                InvalidArgumentAction::SurfaceFailure(_)
+            ),
+            "terminal 400 '{terminal_400}' must NOT be suppressed"
+        );
+    }
+    // Specific transient mid-stream 400 poison pattern IS suppressed once
+    assert_eq!(
+        norm.handle_invalid_argument_400(
+            "INVALID_ARGUMENT: malformed tool result in incomplete stream chunk"
+        ),
+        InvalidArgumentAction::SuppressPoisonAndContinue
+    );
+
+    // 2. Strict word-boundary for tpm/rpm: "httpmethod" and "httpmanager" must NOT match rate_limit
+    for false_tpm in [
+        "invalid httpmethod in request",
+        "httpmanager connection reset",
+    ] {
+        let env = classify_http_failure(500, false, None, false_tpm, FailureStage::MidStream, true);
+        assert_ne!(
+            env.category,
+            FailureCategory::RateLimit,
+            "'{false_tpm}' must not match tpm rate_limit"
+        );
+    }
+    // Genuine standalone TPM/RPM does match rate_limit (when status is not 400/401)
+    let genuine_tpm = classify_http_failure(
+        503,
+        false,
+        None,
+        "exceeded 100000 tpm limit",
+        FailureStage::MidStream,
+        true,
+    );
+    assert_eq!(genuine_tpm.category, FailureCategory::RateLimit);
+
+    // 3. Explicit quota flag takes precedence over "Rate limit reached" text
+    let explicit_quota = classify_http_failure(
+        429,
+        true,
+        Some("2027-01-08T00:00:00Z".to_string()),
+        "Rate limit reached: weekly usage exhausted",
+        FailureStage::MidStream,
+        true,
+    );
+    assert_eq!(explicit_quota.category, FailureCategory::QuotaExhausted);
+    assert!(!explicit_quota.retryable);
+
+    // 4. HTTP 400 or 401 must NEVER be classified as rate_limit from text alone
+    for status in [400u16, 401u16] {
+        let env = classify_http_failure(
+            status,
+            false,
+            None,
+            "rate limit parameter invalid in request",
+            FailureStage::PromptDispatch,
+            false,
+        );
+        assert_eq!(
+            env.category,
+            FailureCategory::ProtocolError,
+            "HTTP {status} must never become rate_limit from text"
+        );
+        assert!(!env.retryable);
+    }
+
+    // 5. Common quota wording classified as quota_exhausted
+    for quota_msg in [
+        "You exceeded your current quota, please check your plan and billing details.",
+        "Rate limit reached: weekly usage exhausted",
+        "insufficient_quota",
+        "quota exhausted for this billing period",
+    ] {
+        let env = classify_http_failure(429, false, None, quota_msg, FailureStage::MidStream, true);
+        assert_eq!(
+            env.category,
+            FailureCategory::QuotaExhausted,
+            "'{quota_msg}' must classify as quota_exhausted"
+        );
+        assert!(!env.retryable);
+    }
+}
+
+#[test]
+fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
+    // ADR 4.2.6: Grok `_x.ai/session/prompt_complete` mapped as known vendor frame
+    let mut grok = make_normaliser("grok");
+    grok.start_turn("turn-grok-1", "prompt-grok-1", 1_000);
+    let limit_evt = grok.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            raw_payload: r#"{"limit":{"remaining":0,"resetAt":"2027-01-01T12:00:00Z"},"usage":{"inputTokens":1200,"outputTokens":300}}"#.to_string(),
+            turn_id: Some("turn-grok-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:05Z".to_string(),
+        },
+        5_000,
+    );
+    assert_eq!(limit_evt.event_kind, AcpEventKind::TurnLimit);
+    assert!(limit_evt.telemetry.is_none());
+    validate_acp_normalised_event(&limit_evt).unwrap();
+
+    let usage_evt = grok.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            raw_payload: r#"{"usage":{"inputTokens":400,"outputTokens":100}}"#.to_string(),
+            turn_id: Some("turn-grok-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:06Z".to_string(),
+        },
+        6_000,
+    );
+    assert_eq!(usage_evt.event_kind, AcpEventKind::ModelUsage);
+    validate_acp_normalised_event(&usage_evt).unwrap();
+
+    // ADR 4.2.9: RecoverableStdioJournal 6 guarantees
+    let mut journal = RecoverableStdioJournal::new(
+        "boot-001",
+        JournalConfig {
+            max_records: 3,
+            max_bytes: 64,
+        },
+    );
+
+    // 1. Monotonic sequence numbers + append
+    let r1 = journal.append("frame-1").unwrap();
+    let r2 = journal.append("frame-2").unwrap();
+    assert_eq!(r1.seq, 1);
+    assert_eq!(r2.seq, 2);
+    assert!(r1.verify_checksum());
+
+    // 2. boot_id fencing
+    let stale = JournalRecord::new("boot-old", 3, "stale-frame");
+    assert_eq!(
+        journal.ingest_record(stale),
+        Err(JournalError::StaleBootId {
+            expected: "boot-001".to_string(),
+            found: "boot-old".to_string(),
+        })
+    );
+
+    // 3. Per-record integrity checksum corruption rejection
+    let mut corrupted = JournalRecord::new("boot-001", 3, "frame-3");
+    corrupted.checksum ^= 0x1;
+    assert!(matches!(
+        journal.ingest_record(corrupted),
+        Err(JournalError::ChecksumMismatch { seq: 3, .. })
+    ));
+
+    // 4. Sequence-gap detection (ingest & replay)
+    let gapped = JournalRecord::new("boot-001", 5, "frame-5");
+    assert_eq!(
+        journal.ingest_record(gapped),
+        Err(JournalError::SequenceGap {
+            expected: 3,
+            found: 5,
+        })
+    );
+
+    // 5. Bounded retention (max_records = 3 evicts seq 1 when seq 3 & 4 arrive)
+    journal
+        .ingest_record(JournalRecord::new("boot-001", 3, "frame-3"))
+        .unwrap();
+    journal
+        .ingest_record(JournalRecord::new("boot-001", 4, "frame-4"))
+        .unwrap();
+    assert_eq!(journal.retained_len(), 3);
+    assert_eq!(
+        journal.replay_since(0),
+        Err(JournalError::SequenceGap {
+            expected: 1,
+            found: 2,
+        })
+    );
+    let replayed = journal.replay_since(2).unwrap();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0].seq, 3);
+    assert_eq!(replayed[1].seq, 4);
+
+    // 6. Acknowledged input cursor tracking (`ack_seq`)
+    assert_eq!(journal.acknowledge_input(2).unwrap(), 2);
+    assert_eq!(journal.ack_seq(), 2);
+    assert_eq!(
+        journal.acknowledge_input(1),
+        Err(JournalError::AckRegression {
+            current: 2,
+            attempted: 1,
+        })
+    );
+    assert_eq!(
+        journal.acknowledge_input(99),
+        Err(JournalError::AckOutOfRange {
+            latest: 4,
+            attempted: 99,
+        })
+    );
+
+    // 7. Explicit `no_prompt_replay` guard
+    journal.guard_no_prompt_replay("prompt-abc").unwrap();
+    assert!(journal.is_prompt_committed("prompt-abc"));
+    assert_eq!(
+        journal.guard_no_prompt_replay("prompt-abc"),
+        Err(JournalError::PromptReplayForbidden {
+            prompt_id: "prompt-abc".to_string(),
+        })
+    );
+}
+
+#[test]
+fn case_24_non_blocking_stderr_tail_tool_fence_respawn_signal_and_summary_redaction() {
+    // NB #5: Stderr tail buffer preserves LAST 64 bytes (e.g. final SQLITE_BUSY after noisy output)
+    let mut reader = StdioFrameReader::new(256, 64);
+    let noise = "verbose debug line\n".repeat(20);
+    reader.push_stderr(noise.as_bytes());
+    reader.push_stderr(b"fatal: SQLITE_BUSY database is locked\n");
+    let drain = reader.finish_eof();
+    assert!(drain.stderr_truncated);
+    let tail = drain.bounded_stderr.expect("tail stderr present");
+    assert!(
+        tail.contains("SQLITE_BUSY"),
+        "stderr tail must retain final SQLITE_BUSY marker, got: {tail}"
+    );
+    let classified =
+        classify_process_exit_with_acceptance(Some(1), None, Some(&tail), false, false);
+    assert_eq!(classified.category, FailureCategory::SqliteBusy);
+    // NB #3: turn_accepted propagated accurately (false here)
+    assert!(!classified.turn_accepted);
+
+    // NB #4: Huge 20,000-char raw signal with secret still produces validator-valid envelope
+    let huge_signal = format!("SIG_sk-ant-api03-LEAK_{}", "X".repeat(20_000));
+    let sig_env =
+        classify_process_exit_with_acceptance(Some(1), Some(&huge_signal), None, false, false);
+    assert!(!sig_env.reason.contains("sk-ant-api03-LEAK"));
+    assert!(!sig_env.turn_accepted);
+    validate_failure_envelope(&sig_env).expect("huge signal failure must validate");
+
+    // NB #6: Tool fence cleared on reset_for_respawn so reused call_1 works after respawn
+    let mut norm = make_normaliser("codex");
+    norm.start_turn("t1", "p1", 1_000);
+    norm.mark_tool_call_finished("call_1", 2_000);
+    assert!(
+        norm.ingest_tool_update("call_1", "late", "2027-01-01T10:00:02Z", 2_500)
+            .is_none()
+    );
+    norm.reset_for_respawn();
+    norm.start_turn("t2", "p2", 3_000);
+    let after_respawn = norm
+        .ingest_tool_update("call_1", "fresh output", "2027-01-01T10:00:03Z", 3_500)
+        .expect("reused call_1 must be accepted after reset_for_respawn");
+    assert_eq!(after_respawn.event_kind, AcpEventKind::ToolTrace);
+
+    // NB #7: End-turn summaries redact secrets consistently
+    let summary = norm.handle_end_turn(
+        "t2",
+        Some("Done. Used token sk-ant-api03-SUMMARYSECRET"),
+        "2027-01-01T10:00:04Z",
+        &NoopLogReader,
+        4_000,
+    );
+    assert_eq!(summary.event_kind, AcpEventKind::TurnSummary);
+    assert!(
+        !summary
+            .payload
+            .as_deref()
+            .unwrap()
+            .contains("sk-ant-api03-SUMMARYSECRET"),
+        "end_turn summary must redact secrets"
+    );
+    validate_acp_normalised_event(&summary).unwrap();
 }

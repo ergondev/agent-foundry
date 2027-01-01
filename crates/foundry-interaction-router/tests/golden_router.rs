@@ -424,3 +424,84 @@ fn case_07_schema_validator_parity_handled_before_accepted_and_strict_fields() {
         "missing nullable ownerThread must be rejected"
     );
 }
+
+#[test]
+fn case_08_router_isolation_and_fail_closed_expiry() {
+    let config = InteractionRouterConfig {
+        default_sink: "local-ui".to_string(),
+        fail_closed: true,
+        routes: vec![],
+    };
+    let mut router = InteractionRouter::new(config);
+    router.register_sink(Box::new(StubSink::new("local-ui", true)));
+
+    // NB #1: Reject re-registering an open request ID from a different thread_id
+    let req_thread_1 = InteractionRequestV1 {
+        request_id: "req-shared-id".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Thread 1 question".to_string(),
+        options: vec![],
+        delivery: base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker),
+    };
+    router
+        .route_request(&req_thread_1, "2027-01-01T10:00:00Z")
+        .expect("initial registration on thread-worker-1 succeeds");
+
+    let mut delivery_thread_2 =
+        base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker);
+    delivery_thread_2.asker_thread = "thread-worker-2".to_string();
+    let req_thread_2 = InteractionRequestV1 {
+        request_id: "req-shared-id".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Hijack attempt from thread 2".to_string(),
+        options: vec![],
+        delivery: delivery_thread_2,
+    };
+    assert_eq!(
+        router.route_request(&req_thread_2, "2027-01-01T10:01:00Z"),
+        Err(RouterError::ConflictingRequestThread {
+            request_id: "req-shared-id".to_string(),
+            existing_thread: "thread-worker-1".to_string(),
+            attempted_thread: "thread-worker-2".to_string(),
+        })
+    );
+
+    // NB #2: Unparseable expires_at or now fails closed (treated as expired/invalid)
+    let mut bad_expiry_delivery =
+        base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker);
+    bad_expiry_delivery.expiry = Some("not-a-timestamp".to_string());
+    let bad_expiry_req = InteractionRequestV1 {
+        request_id: "req-bad-expiry".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Bad expiry".to_string(),
+        options: vec![],
+        delivery: bad_expiry_delivery,
+    };
+    assert_eq!(
+        router.route_request(&bad_expiry_req, "2027-01-01T10:00:00Z"),
+        Err(RouterError::RequestExpired {
+            request_id: "req-bad-expiry".to_string(),
+        })
+    );
+
+    // Valid expiry with unparseable `now` also fails closed
+    let valid_expiry_req = InteractionRequestV1 {
+        request_id: "req-bad-now".to_string(),
+        kind: InteractionKind::Question,
+        prompt: "Bad now".to_string(),
+        options: vec![],
+        delivery: base_delivery(TargetThreadState::Active, SettledAskerPolicy::ResumeAsker),
+    };
+    assert_eq!(
+        router.route_request(&valid_expiry_req, "garbage-now"),
+        Err(RouterError::RequestExpired {
+            request_id: "req-bad-now".to_string(),
+        })
+    );
+    assert!(
+        !router
+            .orphan_tracker
+            .accept_answer("req-shared-id", "garbage-now"),
+        "accept_answer with unparseable now must fail closed"
+    );
+}

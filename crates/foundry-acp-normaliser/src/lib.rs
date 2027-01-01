@@ -2,10 +2,15 @@
 //! Canonical ACP normalisation layer, failure envelopes, versioned agent quirk
 //! profiles, and vendor extension display policies for Agent Foundry.
 
+pub mod journal;
 pub mod normaliser;
 pub mod profiles;
 pub mod types;
 pub mod validate;
+
+pub use journal::{
+    JournalConfig, JournalError, JournalRecord, RecoverableStdioJournal, compute_record_checksum,
+};
 
 pub use normaliser::{
     AcpNormaliser, AgentLogEntry, AgentLogReader, BusyBackoffState, DEFAULT_MAX_STDIO_LINE_BYTES,

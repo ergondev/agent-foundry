@@ -29,6 +29,14 @@ pub enum RouterError {
     MissingOwnerForReassign { asker: String },
     #[error("request '{request_id}' was previously cancelled and cannot be re-registered")]
     CancelledRequestId { request_id: String },
+    #[error(
+        "request '{request_id}' is already open on thread '{existing_thread}' and cannot be registered for '{attempted_thread}'"
+    )]
+    ConflictingRequestThread {
+        request_id: String,
+        existing_thread: String,
+        attempted_thread: String,
+    },
     #[error("request '{request_id}' has already expired")]
     RequestExpired { request_id: String },
 }
@@ -126,8 +134,29 @@ pub struct OrphanedAskTracker {
 }
 
 impl OrphanedAskTracker {
+    /// Checks whether `request_id` can be registered for `thread_id` without
+    /// violating cancelled-ID or cross-thread isolation guards.
+    pub fn check_can_register(&self, thread_id: &str, request_id: &str) -> Result<(), RouterError> {
+        if self.cancelled_asks.contains(request_id) {
+            return Err(RouterError::CancelledRequestId {
+                request_id: request_id.to_string(),
+            });
+        }
+        if let Some(existing) = self.open_asks.get(request_id)
+            && existing.thread_id != thread_id
+        {
+            return Err(RouterError::ConflictingRequestThread {
+                request_id: request_id.to_string(),
+                existing_thread: existing.thread_id.clone(),
+                attempted_thread: thread_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Registers an open ask for `thread_id` with an optional RFC 3339 `expiry`.
-    /// Rejects re-registering an already-cancelled `request_id`.
+    /// Rejects re-registering an already-cancelled `request_id` or an open
+    /// `request_id` owned by a different `thread_id`.
     pub fn register_ask(
         &mut self,
         thread_id: impl Into<String>,
@@ -135,16 +164,10 @@ impl OrphanedAskTracker {
         expiry: Option<String>,
     ) -> Result<(), RouterError> {
         let id = request_id.into();
-        if self.cancelled_asks.contains(&id) {
-            return Err(RouterError::CancelledRequestId { request_id: id });
-        }
-        self.open_asks.insert(
-            id,
-            OpenAskRecord {
-                thread_id: thread_id.into(),
-                expiry,
-            },
-        );
+        let thread_id = thread_id.into();
+        self.check_can_register(&thread_id, &id)?;
+        self.open_asks
+            .insert(id, OpenAskRecord { thread_id, expiry });
         Ok(())
     }
 
@@ -200,7 +223,8 @@ fn is_expired(expiry_rfc3339: &str, now_rfc3339: &str) -> bool {
         parse_rfc3339_utc(now_rfc3339),
     ) {
         (Some(t_exp), Some(t_now)) => t_now >= t_exp,
-        _ => false,
+        // Fail closed: unparseable expiry or current timestamp is treated as expired/invalid.
+        _ => true,
     }
 }
 
@@ -269,6 +293,9 @@ impl InteractionRouter {
                 });
             }
         };
+
+        self.orphan_tracker
+            .check_can_register(&effective_target_thread, &request.request_id)?;
 
         let (primary_sink_name, fail_closed) = self.config.resolve_route(request.kind);
         let primary_sink_name = primary_sink_name.to_string();

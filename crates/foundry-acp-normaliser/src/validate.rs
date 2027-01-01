@@ -140,7 +140,34 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
 }
 
 fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
-    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    if !prev.is_ascii_alphanumeric() {
+        return true;
+    }
+    // Treat escaped sequences (`\n`, `\r`, `\t`) in raw/JSON-encoded text as word boundaries.
+    if matches!(prev, b'n' | b'r' | b't') && idx >= 2 {
+        let mut backslashes = 0usize;
+        let mut k = idx - 1;
+        while k > 0 && bytes[k - 1] == b'\\' {
+            backslashes += 1;
+            k -= 1;
+        }
+        if backslashes % 2 == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_escaped_delimiter_at(bytes: &[u8], idx: usize) -> bool {
+    bytes.get(idx) == Some(&b'\\')
+        && matches!(
+            bytes.get(idx + 1),
+            Some(b'n' | b'r' | b't' | b'"' | b'\'' | b'\\')
+        )
 }
 
 fn is_token_delimiter(b: u8) -> bool {
@@ -157,10 +184,54 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn scan_token_end(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
-    while end < bytes.len() && !is_token_delimiter(bytes[end]) {
+    while end < bytes.len()
+        && !is_token_delimiter(bytes[end])
+        && !is_escaped_delimiter_at(bytes, end)
+    {
         end += 1;
     }
     end
+}
+
+fn is_sensitive_key(raw_key: &[u8]) -> bool {
+    let mut norm = [0u8; 64];
+    let mut len = 0usize;
+    for &b in raw_key {
+        if b == b'_' || b == b'-' || b == b' ' {
+            continue;
+        }
+        if len >= norm.len() {
+            return false;
+        }
+        norm[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let s = &norm[..len];
+    matches!(
+        s,
+        b"password"
+            | b"passwd"
+            | b"secret"
+            | b"token"
+            | b"apikey"
+            | b"accesstoken"
+            | b"refreshtoken"
+            | b"clientsecret"
+            | b"dbpassword"
+            | b"cookie"
+            | b"setcookie"
+            | b"authorization"
+            | b"privatekey"
+            | b"awssecretaccesskey"
+            | b"xapikey"
+    ) || s.ends_with(b"password")
+        || s.ends_with(b"secret")
+        || s.ends_with(b"token")
+        || s.ends_with(b"apikey")
+}
+
+fn is_authorization_key(raw_key: &[u8]) -> bool {
+    raw_key.eq_ignore_ascii_case(b"authorization")
 }
 
 fn try_match_url_creds(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -194,7 +265,10 @@ fn try_match_url_creds(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         }
         if b == b':' {
             saw_colon = true;
-        } else if b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'') {
+        } else if b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'')
+            || is_escaped_delimiter_at(bytes, k)
+        {
             return None;
         }
         k += 1;
@@ -202,37 +276,23 @@ fn try_match_url_creds(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     None
 }
 
-const SECRET_FIELD_KEYS: &[&[u8]] = &[
-    b"refresh_token",
-    b"access_token",
-    b"client_secret",
-    b"private_key",
-    b"password",
-    b"passwd",
-    b"api_key",
-    b"api-key",
-    b"apikey",
-    b"secret",
-    b"token",
-];
-
 fn try_match_json_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     // Matches `"<key>"\s*:\s*"<value>"` starting at `i` where `bytes[i] == b'"'`.
     if bytes.get(i) != Some(&b'"') {
         return None;
     }
     let key_start = i + 1;
-    let mut matched_key_len = None;
-    for key in SECRET_FIELD_KEYS {
-        if starts_with_ignore_ascii_case(&bytes[key_start..], key)
-            && bytes.get(key_start + key.len()) == Some(&b'"')
-        {
-            matched_key_len = Some(key.len());
-            break;
-        }
+    let key_limit = (key_start + 64).min(bytes.len());
+    let mut k = key_start;
+    while k < key_limit
+        && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b' '))
+    {
+        k += 1;
     }
-    let key_len = matched_key_len?;
-    let mut j = key_start + key_len + 1; // right after closing quote of key
+    if k == key_start || bytes.get(k) != Some(&b'"') || !is_sensitive_key(&bytes[key_start..k]) {
+        return None;
+    }
+    let mut j = k + 1; // right after closing quote of key
     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
         j += 1;
     }
@@ -263,25 +323,81 @@ fn try_match_json_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)>
     Some((val_open_quote + 1, bytes.len()))
 }
 
-fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    // Matches `key=value` or `key: value` at a word boundary.
-    if !is_word_boundary_before(bytes, i) {
+fn try_match_escaped_json_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Matches `\"<key>\"\s*:\s*\"<value>\"` starting at `i` where `bytes[i..i+2] == b"\\\""`.
+    if bytes.get(i..i + 2) != Some(b"\\\"") {
         return None;
     }
-    let mut matched_key_len = None;
-    for key in SECRET_FIELD_KEYS {
-        if starts_with_ignore_ascii_case(&bytes[i..], key) {
-            let after = i + key.len();
-            if matches!(bytes.get(after), Some(b'=')) {
-                matched_key_len = Some((key.len(), true));
-                break;
-            }
-        }
+    let key_start = i + 2;
+    let key_limit = (key_start + 64).min(bytes.len());
+    let mut k = key_start;
+    while k < key_limit
+        && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b' '))
+    {
+        k += 1;
     }
-    let (key_len, _is_eq) = matched_key_len?;
-    let val_start = i + key_len + 1; // right after '='
+    if k == key_start
+        || bytes.get(k..k + 2) != Some(b"\\\"")
+        || !is_sensitive_key(&bytes[key_start..k])
+    {
+        return None;
+    }
+    let mut j = k + 2;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j..j + 2) != Some(b"\\\"") {
+        return None;
+    }
+    let val_content_start = j + 2;
+    j = val_content_start;
+    while j < bytes.len() {
+        if bytes.get(j..j + 2) == Some(b"\\\"") {
+            return Some((val_content_start, j + 2));
+        }
+        if bytes[j] == b'"' {
+            return Some((val_content_start, j));
+        }
+        j += 1;
+    }
+    Some((val_content_start, bytes.len()))
+}
+
+fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Matches `key=value`, `key = value`, or `key: value` at a word boundary.
+    if !is_word_boundary_before(bytes, i) || !bytes[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let key_limit = (i + 64).min(bytes.len());
+    let mut k = i;
+    while k < key_limit && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-')) {
+        k += 1;
+    }
+    let key = &bytes[i..k];
+    if !is_sensitive_key(key) {
+        return None;
+    }
+    let mut sep = k;
+    while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+        sep += 1;
+    }
+    let sep_byte = *bytes.get(sep)?;
+    if sep_byte != b'=' && sep_byte != b':' {
+        return None;
+    }
+    let mut val_start = sep + 1;
+    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+        val_start += 1;
+    }
     if val_start >= bytes.len() {
-        return Some((val_start, val_start));
+        return None;
     }
     let val_end = if matches!(bytes[val_start], b'"' | b'\'') {
         let quote = bytes[val_start];
@@ -298,9 +414,27 @@ fn try_match_kv_secret_field(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
             j += 1;
         }
         j
+    } else if is_authorization_key(key) {
+        // Consume optional auth scheme (`Bearer`, `Basic`, `Token`, `Digest`) + whitespace + credential token.
+        let mut j = val_start;
+        for scheme in [&b"bearer"[..], &b"basic"[..], &b"token"[..], &b"digest"[..]] {
+            if starts_with_ignore_ascii_case(&bytes[j..], scheme)
+                && matches!(bytes.get(j + scheme.len()), Some(b' ' | b'\t'))
+            {
+                j += scheme.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                break;
+            }
+        }
+        scan_token_end(bytes, j)
     } else {
         scan_token_end(bytes, val_start)
     };
+    if val_end <= val_start {
+        return None;
+    }
     Some((val_start, val_end))
 }
 
@@ -320,20 +454,75 @@ fn try_match_cookie_header(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         val_start += 1;
     }
     let mut val_end = val_start;
-    while val_end < bytes.len() && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'' | b'}') {
+    while val_end < bytes.len()
+        && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'' | b'}')
+        && !is_escaped_delimiter_at(bytes, val_end)
+    {
         val_end += 1;
     }
     Some((val_start, val_end))
+}
+
+fn is_likely_base64_credential(token: &[u8]) -> bool {
+    if token.len() < 12 {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_b64_sym = false;
+    let mut saw_lower = false;
+    let mut saw_internal_upper = false;
+    let mut eq_seen = false;
+    let mut eq_count = 0usize;
+
+    for (idx, &b) in token.iter().enumerate() {
+        if b == b'=' {
+            eq_seen = true;
+            eq_count += 1;
+            if eq_count > 2 {
+                return false;
+            }
+            saw_b64_sym = true;
+            continue;
+        }
+        if eq_seen {
+            // `=` is only valid as trailing base64 padding.
+            return false;
+        }
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'+' || b == b'/' {
+            saw_b64_sym = true;
+        } else if b.is_ascii_lowercase() {
+            saw_lower = true;
+        } else if b.is_ascii_uppercase() {
+            if idx > 0 {
+                saw_internal_upper = true;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    saw_digit || saw_b64_sym || (saw_lower && saw_internal_upper)
+}
+
+fn preceded_by_authorization_header(bytes: &[u8], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') {
+        j -= 1;
+    }
+    let needle = b"authorization:";
+    j >= needle.len() && bytes[j - needle.len()..j].eq_ignore_ascii_case(needle)
 }
 
 fn try_match_auth_scheme(bytes: &[u8], i: usize) -> Option<usize> {
     if !is_word_boundary_before(bytes, i) {
         return None;
     }
-    let scheme_len = if starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
-        6
+    let (scheme_len, is_basic) = if starts_with_ignore_ascii_case(&bytes[i..], b"bearer") {
+        (6, false)
     } else if starts_with_ignore_ascii_case(&bytes[i..], b"basic") {
-        5
+        (5, true)
     } else {
         return None;
     };
@@ -345,6 +534,15 @@ fn try_match_auth_scheme(bytes: &[u8], i: usize) -> Option<usize> {
         j += 1;
     }
     let token_end = scan_token_end(bytes, j);
+    if token_end <= j {
+        return None;
+    }
+    if is_basic
+        && !preceded_by_authorization_header(bytes, i)
+        && !is_likely_base64_credential(&bytes[j..token_end])
+    {
+        return None;
+    }
     Some(token_end)
 }
 
@@ -381,10 +579,65 @@ fn try_match_token_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+const MAX_JSON_REDACT_DEPTH: usize = 32;
+
+fn redact_json_value(val: &mut serde_json::Value, depth: usize) {
+    if depth >= MAX_JSON_REDACT_DEPTH {
+        return;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_key(k.as_bytes()) {
+                    *v = serde_json::Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_json_value(v, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item, depth + 1);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim_start();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(mut nested) = serde_json::from_str::<serde_json::Value>(s)
+            {
+                redact_json_value(&mut nested, depth + 1);
+                if let Ok(serialised) = serde_json::to_string(&nested) {
+                    *s = serialised;
+                    return;
+                }
+            }
+            *s = redact_text_secrets(s);
+        }
+        _ => {}
+    }
+}
+
 /// Redacts common credential patterns (bearer/basic tokens, API keys, PEM
 /// blocks, cookies, URL credentials, JSON/KV secret fields, JWTs) from
-/// diagnostic/telemetry strings in a single O(n) pass.
+/// diagnostic/telemetry strings.
+///
+/// When `input` parses as valid JSON, walks the JSON tree recursively to redact
+/// sensitive keys, nested JSON strings, and decoded string values. Falls back
+/// to a single O(n) text scanner for non-JSON or truncated inputs.
 pub fn redact_secrets(input: &str) -> String {
+    let trimmed = input.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(input)
+    {
+        redact_json_value(&mut val, 0);
+        if let Ok(serialised) = serde_json::to_string(&val) {
+            return serialised;
+        }
+    }
+    redact_text_secrets(input)
+}
+
+fn redact_text_secrets(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -393,7 +646,7 @@ pub fn redact_secrets(input: &str) -> String {
         let b = bytes[i];
 
         // Fast-path non-trigger bytes (whitespace, punctuation, digits, etc.)
-        if b < 0x80 && !b.is_ascii_alphabetic() && b != b'-' && b != b'"' {
+        if b < 0x80 && !b.is_ascii_alphabetic() && b != b'-' && b != b'"' && b != b'\\' {
             out.push(b as char);
             i += 1;
             continue;
@@ -441,6 +694,26 @@ pub fn redact_secrets(input: &str) -> String {
             continue;
         }
 
+        // 2b. Escaped JSON secret fields (`\"password\":\"...\"`) in raw/truncated strings
+        if b == b'\\' {
+            if let Some((val_content_start, after_closing_quote)) =
+                try_match_escaped_json_secret_field(bytes, i)
+            {
+                out.push_str(&input[i..val_content_start]);
+                out.push_str("[REDACTED]");
+                if after_closing_quote >= val_content_start + 2
+                    && bytes.get(after_closing_quote - 2..after_closing_quote) == Some(b"\\\"")
+                {
+                    out.push_str("\\\"");
+                }
+                i = after_closing_quote;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+
         // All remaining patterns require a word boundary before `i` and ASCII alpha start.
         if b.is_ascii_alphabetic() && is_word_boundary_before(bytes, i) {
             // 3. Token prefixes (`sk-`, `sk_live_`, `glpat-`, `ghp_`, `AIza`, `eyJ`, etc.)
@@ -471,12 +744,9 @@ pub fn redact_secrets(input: &str) -> String {
                 continue;
             }
 
-            // 6. Key=value secret fields (`refresh_token=...`, `access_token=...`, `password=...`, etc.)
-            if matches!(
-                b,
-                b'r' | b'R' | b'a' | b'A' | b'c' | b'C' | b'p' | b'P' | b's' | b'S' | b't' | b'T'
-            ) && let Some((val_start, val_end)) = try_match_kv_secret_field(bytes, i)
-            {
+            // 6. Key=value and Key: value secret fields (`password=...`, `password: ...`,
+            //    `X-Api-Key: ...`, `AWS_SECRET_ACCESS_KEY=...`, `Authorization: ...`, etc.)
+            if let Some((val_start, val_end)) = try_match_kv_secret_field(bytes, i) {
                 out.push_str(&input[i..val_start]);
                 out.push_str("[REDACTED]");
                 i = val_end;

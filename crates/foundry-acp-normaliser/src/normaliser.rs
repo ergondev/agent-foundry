@@ -10,8 +10,7 @@ use crate::types::{
     MAX_BOUNDED_STDERR_CHARS, RecoveryLifecycleState, VendorTelemetryV1,
 };
 use crate::validate::{
-    is_valid_rfc3339, redact_and_bound_bytes, redact_and_bound_chars, truncate_utf8_bytes,
-    truncate_utf8_chars,
+    is_valid_rfc3339, redact_and_bound_bytes, redact_and_bound_chars, truncate_utf8_chars,
 };
 
 /// Maximum raw input bytes scanned before redacting a `reason` or diagnostic string.
@@ -496,21 +495,29 @@ impl StdioFrameReader {
         frames
     }
 
-    /// Feeds a chunk of raw bytes from the harness's stderr into a bounded buffer.
+    /// Feeds a chunk of raw bytes from the harness's stderr into a bounded tail
+    /// buffer, keeping the LAST `max_stderr_bytes` so late fatal markers (e.g.
+    /// `SQLITE_BUSY` or `OOMKilled` after verbose output) are preserved.
     pub fn push_stderr(&mut self, chunk: &[u8]) {
-        if self.stderr_buf.len() >= self.max_stderr_bytes {
-            if !chunk.is_empty() {
-                self.stderr_truncated = true;
-            }
+        if chunk.is_empty() {
             return;
         }
-        let remaining = self.max_stderr_bytes - self.stderr_buf.len();
-        if chunk.len() > remaining {
-            self.stderr_buf.extend_from_slice(&chunk[..remaining]);
-            self.stderr_truncated = true;
-        } else {
-            self.stderr_buf.extend_from_slice(chunk);
+        if chunk.len() >= self.max_stderr_bytes {
+            let start = chunk.len() - self.max_stderr_bytes;
+            if !self.stderr_buf.is_empty() || start > 0 {
+                self.stderr_truncated = true;
+            }
+            self.stderr_buf.clear();
+            self.stderr_buf.extend_from_slice(&chunk[start..]);
+            return;
         }
+        let total = self.stderr_buf.len().saturating_add(chunk.len());
+        if total > self.max_stderr_bytes {
+            let excess = total - self.max_stderr_bytes;
+            self.stderr_buf.drain(..excess);
+            self.stderr_truncated = true;
+        }
+        self.stderr_buf.extend_from_slice(chunk);
     }
 
     /// Flushes any trailing partial stdout line (or active oversized discard)
@@ -575,6 +582,9 @@ pub struct AcpNormaliser {
     /// Persistent set of finished tool call IDs across turns so late updates
     /// can never reopen finished tool cards even after a subsequent turn starts.
     completed_tool_calls: BTreeSet<String>,
+    /// Maps `turn_id` -> `prompt_id` so every terminal path (`end_turn`,
+    /// steering/cancellation, `promote_jsonrpc_error`) closes the associated prompt.
+    turn_prompts: BTreeMap<String, String>,
     open_prompts: BTreeSet<String>,
     answered_prompts: BTreeSet<String>,
     last_activity_ms: u64,
@@ -594,6 +604,7 @@ impl AcpNormaliser {
             active_resume: None,
             active_turn: None,
             completed_tool_calls: BTreeSet::new(),
+            turn_prompts: BTreeMap::new(),
             open_prompts: BTreeSet::new(),
             answered_prompts: BTreeSet::new(),
             last_activity_ms: 0,
@@ -652,6 +663,20 @@ impl AcpNormaliser {
         }
     }
 
+    /// Closes the prompt associated with `turn_id` (if tracked) so keepalives
+    /// stop and subsequent process exits do not emit a duplicate outcome.
+    fn close_prompt_for_turn(&mut self, turn_id: &str) {
+        if let Some(pid) = self.turn_prompts.remove(turn_id) {
+            self.open_prompts.remove(&pid);
+            self.answered_prompts.insert(pid);
+        } else if let Some(turn) = &self.active_turn
+            && turn.turn_id == turn_id
+        {
+            self.open_prompts.remove(&turn.prompt_id);
+            self.answered_prompts.insert(turn.prompt_id.clone());
+        }
+    }
+
     /// Starts tracking a new user turn and registers its prompt ID as open.
     ///
     /// Note: completed tool-call fences are preserved across turns so late
@@ -664,6 +689,7 @@ impl AcpNormaliser {
     ) {
         let turn_id = turn_id.into();
         let prompt_id = prompt_id.into();
+        self.turn_prompts.insert(turn_id.clone(), prompt_id.clone());
         self.active_turn = Some(TurnContext {
             turn_id,
             prompt_id: prompt_id.clone(),
@@ -673,12 +699,14 @@ impl AcpNormaliser {
         self.last_activity_ms = now_ms;
     }
 
-    /// Resets process-scoped prompt/resume/backoff state when the harness
-    /// process is respawned so reused prompt IDs after a respawn are answered.
-    /// Completed tool-call fences remain intact.
+    /// Resets process-scoped prompt/resume/backoff/tool-fence state when the
+    /// harness process is respawned so reused prompt IDs and tool call IDs
+    /// after a respawn are handled cleanly.
     pub fn reset_for_respawn(&mut self) {
         self.active_resume = None;
         self.active_turn = None;
+        self.completed_tool_calls.clear();
+        self.turn_prompts.clear();
         self.open_prompts.clear();
         self.answered_prompts.clear();
         self.busy_backoff.reset();
@@ -789,7 +817,9 @@ impl AcpNormaliser {
             sanitise_telemetry_ident(&extract_vendor_prefix(&frame.method), "_vendor_unknown");
 
         let is_zcode_turn_summary = frame.method == "_zcode_turn_summary";
+        let is_xai_prompt_complete = frame.method == "_x.ai/session/prompt_complete";
         let is_known_prefix = is_zcode_turn_summary
+            || is_xai_prompt_complete
             || self
                 .profile
                 .known_vendor_prefixes
@@ -803,15 +833,22 @@ impl AcpNormaliser {
         );
 
         match serde_json::from_str::<Value>(&frame.raw_payload) {
-            Ok(_) if is_known_prefix => {
-                let kind = classify_known_vendor_event_kind(&frame.method);
+            Ok(parsed) if is_known_prefix => {
+                let kind = classify_known_vendor_event_kind(&frame.method, &parsed);
                 if let Some(turn) = &mut self.active_turn {
-                    turn.turn_accepted = true;
-                    if kind == AcpEventKind::TurnSummary {
-                        turn.emitted_output_bytes = turn
-                            .emitted_output_bytes
-                            .saturating_add(bounded_payload.len());
-                        turn.final_answer_delivered = true;
+                    let frame_matches_active_turn = frame
+                        .turn_id
+                        .as_deref()
+                        .is_some_and(|tid| tid == turn.turn_id);
+                    if frame_matches_active_turn {
+                        turn.turn_accepted = true;
+                        if kind == AcpEventKind::TurnSummary
+                            && let Some(summary_text) = extract_non_empty_summary_text(&parsed)
+                        {
+                            turn.emitted_output_bytes =
+                                turn.emitted_output_bytes.saturating_add(summary_text.len());
+                            turn.final_answer_delivered = true;
+                        }
                     }
                 }
                 self.make_event(
@@ -909,22 +946,32 @@ impl AcpNormaliser {
             .map_or(0, |t| t.emitted_output_bytes);
         let has_assistant_output = summary_non_empty || prior_output_bytes > 0;
 
-        // Complete the prompt in `open_prompts` on end_turn.
-        let completed_prompt_id = self
-            .active_turn
-            .as_ref()
-            .filter(|t| t.turn_id == turn_id)
-            .map(|t| t.prompt_id.clone());
+        // ADR 4.2.3a: user-cancelled or steered empty turns get no failure notice.
+        if !has_assistant_output
+            && self.classify_zero_output_turn() == ZeroOutputClassification::CancelledOrSteered
+        {
+            self.close_prompt_for_turn(turn_id);
+            return self.make_event(
+                AcpEventKind::TurnDiagnostic,
+                Some(turn_id.to_string()),
+                occurred_at,
+                Some(
+                    r#"{"reason":"turn ended with zero output after user cancellation or steering"}"#
+                        .to_string(),
+                ),
+                false,
+                None,
+                None,
+            );
+        }
 
+        // Complete the prompt in `open_prompts` on end_turn.
         if !has_assistant_output && self.profile.false_end_turn_requires_log_check {
             for entry in log_reader.recent_errors(&self.session_id, turn_id) {
                 if let Some(status) = sanitise_http_status(entry.http_status)
                     && (status == 400 || status == 429 || status >= 500)
                 {
-                    if let Some(pid) = &completed_prompt_id {
-                        self.open_prompts.remove(pid);
-                        self.answered_prompts.insert(pid.clone());
-                    }
+                    self.close_prompt_for_turn(turn_id);
                     let failure = classify_http_failure(
                         status,
                         entry.is_quota_exhausted,
@@ -947,26 +994,33 @@ impl AcpNormaliser {
         }
 
         if !has_assistant_output {
-            // ADR 4.2.3: never turn a zero-output end_turn into silent delivered success.
+            // ADR 4.2.3 & 4.2.3a: never turn a zero-output end_turn into silent
+            // delivered success; cancelled/steered turns get no failure notice.
             let classification = self.classify_zero_output_turn();
-            if let Some(pid) = &completed_prompt_id {
-                self.open_prompts.remove(pid);
-                self.answered_prompts.insert(pid.clone());
+            self.close_prompt_for_turn(turn_id);
+            if classification == ZeroOutputClassification::CancelledOrSteered {
+                return self.make_event(
+                    AcpEventKind::TurnDiagnostic,
+                    Some(turn_id.to_string()),
+                    occurred_at,
+                    Some(
+                        r#"{"reason":"turn ended with zero output after user cancellation or steering"}"#
+                            .to_string(),
+                    ),
+                    false,
+                    None,
+                    None,
+                );
             }
             let (origin, category, retryable, reason) = match classification {
-                ZeroOutputClassification::CancelledOrSteered => (
-                    FailureOrigin::Agent,
-                    FailureCategory::ProcessExit,
-                    false,
-                    "turn ended with zero output after user cancellation or steering",
-                ),
                 ZeroOutputClassification::BackgroundBusy => (
                     FailureOrigin::Agent,
                     FailureCategory::ProtocolError,
                     true,
                     "turn ended with zero output while harness background work was active",
                 ),
-                ZeroOutputClassification::UnknownEmpty => (
+                ZeroOutputClassification::UnknownEmpty
+                | ZeroOutputClassification::CancelledOrSteered => (
                     FailureOrigin::Agent,
                     FailureCategory::ProtocolError,
                     false,
@@ -994,7 +1048,11 @@ impl AcpNormaliser {
 
         let (payload, truncated) = match summary_text {
             Some(text) => {
-                let (b, t) = truncate_utf8_bytes(text, MAX_BOUNDED_PAYLOAD_BYTES);
+                let (b, t) = redact_and_bound_bytes(
+                    text,
+                    MAX_PAYLOAD_REDACT_INPUT_BYTES,
+                    MAX_BOUNDED_PAYLOAD_BYTES,
+                );
                 (Some(b), t)
             }
             None => (None, false),
@@ -1008,10 +1066,7 @@ impl AcpNormaliser {
             turn.final_answer_delivered = true;
             turn.turn_accepted = true;
         }
-        if let Some(pid) = &completed_prompt_id {
-            self.open_prompts.remove(pid);
-            self.answered_prompts.insert(pid.clone());
-        }
+        self.close_prompt_for_turn(turn_id);
         self.make_event(
             AcpEventKind::TurnSummary,
             Some(turn_id.to_string()),
@@ -1034,6 +1089,11 @@ impl AcpNormaliser {
         turn_id: Option<String>,
         occurred_at: &str,
     ) -> AcpNormalisedEventV1 {
+        if let Some(tid) = turn_id.as_deref() {
+            self.close_prompt_for_turn(tid);
+        } else if let Some(active_tid) = self.active_turn.as_ref().map(|t| t.turn_id.clone()) {
+            self.close_prompt_for_turn(&active_tid);
+        }
         if code == -32054 {
             let failure = FailureEnvelopeV1::new(
                 FailureOrigin::Protocol,
@@ -1156,10 +1216,16 @@ impl AcpNormaliser {
         }
     }
 
-    /// Marks the active turn as cancelled or steered by the user.
+    /// Marks the active turn as cancelled or steered by the user and closes
+    /// its open prompt so keepalives stop and later process exits do not emit
+    /// a duplicate failure for the cancelled/steered turn (ADR 4.2.8).
     pub fn mark_cancelled_or_steered(&mut self) {
+        let tid = self.active_turn.as_ref().map(|t| t.turn_id.clone());
         if let Some(turn) = &mut self.active_turn {
             turn.cancelled_or_steered = true;
+        }
+        if let Some(tid) = tid {
+            self.close_prompt_for_turn(&tid);
         }
     }
 
@@ -1227,7 +1293,9 @@ impl AcpNormaliser {
 
     /// Handles a reply for `attempt_id` at `now_ms`, directly enforcing the
     /// resume timeout even if [`Self::check_resume_timeout`] was not polled
-    /// first, and dropping late replies for timed-out or superseded attempts.
+    /// first. Returns `TimedOut(failure)` once if the timeout elapsed before
+    /// `check_resume_timeout` was polled, and `DroppedLateReply` for subsequent
+    /// or superseded replies.
     pub fn handle_resume_reply(&mut self, attempt_id: u64, now_ms: u64) -> ResumeOutcome {
         let timeout_ms = self
             .profile
@@ -1240,7 +1308,21 @@ impl AcpNormaliser {
                 }
                 if now_ms.saturating_sub(attempt.started_at_ms) >= timeout_ms {
                     attempt.timed_out = true;
-                    return ResumeOutcome::DroppedLateReply { attempt_id };
+                    let failure = FailureEnvelopeV1::new(
+                        FailureOrigin::Transport,
+                        FailureStage::SessionResume,
+                        FailureCategory::ProtocolError,
+                        false,
+                        true,
+                        sanitise_reason(
+                            &format!(
+                                "session/resume timed out after {}s for session '{}'",
+                                self.profile.session_resume_timeout_secs, attempt.session_id
+                            ),
+                            "session/resume timed out",
+                        ),
+                    );
+                    return ResumeOutcome::TimedOut(failure);
                 }
                 self.active_resume = None;
                 ResumeOutcome::Accepted { attempt_id }
@@ -1335,6 +1417,12 @@ impl AcpNormaliser {
             .active_turn
             .as_ref()
             .is_some_and(|t| t.final_answer_delivered);
+        let turn_accepted = self.active_turn.as_ref().is_some_and(|t| {
+            t.turn_accepted
+                || t.final_answer_delivered
+                || t.emitted_output_bytes > 0
+                || !t.completed_tool_calls.is_empty()
+        });
         let stage = if delivered {
             FailureStage::PostOutput
         } else {
@@ -1344,7 +1432,7 @@ impl AcpNormaliser {
             FailureOrigin::Transport,
             stage,
             FailureCategory::ProcessExit,
-            true,
+            turn_accepted,
             false,
             sanitise_reason(reason, "late transport failure"),
         );
@@ -1399,6 +1487,7 @@ impl AcpNormaliser {
             }
         }
         self.open_prompts.clear();
+        self.turn_prompts.clear();
         outcomes
     }
 }
@@ -1414,6 +1503,26 @@ fn append_reset_note(reason: &str, unparseable_reset: Option<&str>) -> String {
     }
 }
 
+fn has_ascii_word(haystack: &str, word: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    if word.is_empty() || bytes.len() < word.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + word.len() <= bytes.len() {
+        if &bytes[i..i + word.len()] == word {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_ok =
+                i + word.len() == bytes.len() || !bytes[i + word.len()].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_rate_limit_message(lower: &str) -> bool {
     const RATE_LIMIT_TOKENS: &[&str] = &[
         "requests per minute",
@@ -1423,19 +1532,15 @@ fn is_rate_limit_message(lower: &str) -> bool {
         "rate_limit",
         "ratelimit",
         "too many requests",
-        "rpm",
-        "tpm",
         "throttl",
     ];
     RATE_LIMIT_TOKENS.iter().any(|tok| lower.contains(tok))
+        || has_ascii_word(lower, b"rpm")
+        || has_ascii_word(lower, b"tpm")
 }
 
 fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
-    // Explicit rate-limit phrasing (e.g. "Quota exceeded: requests per minute")
-    // takes precedence over generic "quota" substrings.
-    if is_rate_limit_message(lower) {
-        return false;
-    }
+    // Explicit structured quota flag takes highest precedence over text heuristics.
     if explicit_flag {
         return true;
     }
@@ -1443,6 +1548,9 @@ fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
         "quota exhausted",
         "quota_exhausted",
         "insufficient_quota",
+        "exceeded your current quota",
+        "check your plan and billing details",
+        "weekly usage exhausted",
         "billing quota",
         "monthly quota",
         "daily quota",
@@ -1457,6 +1565,9 @@ fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
 fn is_recoverable_mid_stream_400(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     const TERMINAL_PATTERNS: &[&str] = &[
+        "input token count",
+        "exceeds the maximum",
+        "prompt is too long",
         "context length",
         "context_length",
         "maximum context",
@@ -1471,9 +1582,11 @@ fn is_recoverable_mid_stream_400(reason: &str) -> bool {
         "unauthenticated",
         "permission_denied",
         "permission denied",
+        "permission",
         "billing",
         "insufficient_quota",
         "quota",
+        "api key not valid",
         "invalid_api_key",
         "invalid api key",
         "invalid_request_error",
@@ -1486,19 +1599,14 @@ fn is_recoverable_mid_stream_400(reason: &str) -> bool {
     }
 
     const TRANSIENT_PATTERNS: &[&str] = &[
-        "transient",
-        "stream",
-        "poison",
-        "incomplete",
-        "tool_result",
-        "tool result",
-        "tool_use",
-        "tool call",
+        "transient stream poison",
+        "transient stream chunk",
+        "malformed tool result",
+        "incomplete stream chunk",
+        "poison chunk",
         "thought_signature",
         "thought signature",
         "malformed chunk",
-        "truncated",
-        "corrupted",
     ];
     TRANSIENT_PATTERNS.iter().any(|p| lower.contains(p))
 }
@@ -1511,23 +1619,57 @@ fn has_oom_stderr_marker(lower: &str) -> bool {
     {
         return true;
     }
-    // Check standalone word `\boom\b` so "no room left" / "zoom failed" never match.
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        if &bytes[i..i + 3] == b"oom" {
-            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let after_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    has_ascii_word(lower, b"oom")
 }
 
-fn classify_known_vendor_event_kind(method: &str) -> AcpEventKind {
+fn extract_non_empty_summary_text(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    for key in ["summary", "text", "content", "message"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn has_limit_metadata(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("limit")
+        || obj.contains_key("limits")
+        || obj.contains_key("rateLimit")
+        || obj.contains_key("rate_limit")
+        || obj.contains_key("quota")
+        || obj.contains_key("resetAt")
+        || obj.contains_key("reset_at")
+        || obj.contains_key("remaining")
+}
+
+fn has_usage_metadata(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("usage")
+        || obj.contains_key("tokens")
+        || obj.contains_key("inputTokens")
+        || obj.contains_key("outputTokens")
+        || obj.contains_key("input_tokens")
+        || obj.contains_key("output_tokens")
+}
+
+fn classify_known_vendor_event_kind(method: &str, payload: &Value) -> AcpEventKind {
+    if method == "_x.ai/session/prompt_complete" {
+        if has_limit_metadata(payload) {
+            return AcpEventKind::TurnLimit;
+        }
+        if has_usage_metadata(payload) {
+            return AcpEventKind::ModelUsage;
+        }
+        return AcpEventKind::TurnSummary;
+    }
     if method == "_zcode_turn_summary" || method.ends_with("_turn_summary") {
         return AcpEventKind::TurnSummary;
     }
@@ -1563,9 +1705,12 @@ pub fn classify_http_failure(
     let (valid_reset_at, unparseable_reset) = sanitise_reset_at(reset_at);
     let final_reason = append_reset_note(&base_reason, unparseable_reset.as_deref());
 
+    let can_classify_rate_limit_from_text = !matches!(safe_status, Some(400 | 401));
     let (category, retryable) = if is_quota_exhausted_message(&lower, is_quota_exhausted) {
         (FailureCategory::QuotaExhausted, false)
-    } else if safe_status == Some(429) || is_rate_limit_message(&lower) {
+    } else if safe_status == Some(429)
+        || (can_classify_rate_limit_from_text && is_rate_limit_message(&lower))
+    {
         (FailureCategory::RateLimit, true)
     } else if safe_status.is_some_and(|s| s >= 500) {
         (FailureCategory::ProtocolError, true)
@@ -1623,11 +1768,11 @@ pub fn classify_process_exit_with_acceptance(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let safe_signal = signal.and_then(|s| {
-        let (bounded, _) = truncate_utf8_chars(s, 64);
-        if bounded.trim().is_empty() {
+        let (redacted, _) = redact_and_bound_chars(s, 1024, 64);
+        if redacted.trim().is_empty() {
             None
         } else {
-            Some(bounded)
+            Some(redacted)
         }
     });
 
@@ -1645,6 +1790,7 @@ pub fn classify_process_exit_with_acceptance(
         return env;
     }
 
+    let effective_turn_accepted = final_answer_delivered || turn_accepted;
     let stage = if final_answer_delivered {
         FailureStage::PostOutput
     } else {
@@ -1659,7 +1805,7 @@ pub fn classify_process_exit_with_acceptance(
             FailureOrigin::Host,
             stage,
             FailureCategory::OomKill,
-            true,
+            effective_turn_accepted,
             false,
             "process terminated due to out-of-memory (SIGKILL / exit 137)",
         );
@@ -1674,7 +1820,7 @@ pub fn classify_process_exit_with_acceptance(
             FailureOrigin::Runtime,
             stage,
             FailureCategory::SqliteBusy,
-            true,
+            effective_turn_accepted,
             true,
             "runtime sqlite store reported SQLITE_BUSY",
         );
@@ -1684,13 +1830,17 @@ pub fn classify_process_exit_with_acceptance(
         return env;
     }
 
+    let reason = sanitise_reason(
+        &format!("harness process ended unexpectedly (exit={exit_code:?}, signal={safe_signal:?})"),
+        "harness process ended unexpectedly",
+    );
     let mut env = FailureEnvelopeV1::new(
         FailureOrigin::Runtime,
         stage,
         FailureCategory::ProcessExit,
-        true,
+        effective_turn_accepted,
         false,
-        format!("harness process ended unexpectedly (exit={exit_code:?}, signal={signal:?})"),
+        reason,
     );
     env.exit_code = exit_code;
     env.signal = safe_signal;

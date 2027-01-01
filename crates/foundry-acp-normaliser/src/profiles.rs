@@ -103,7 +103,7 @@ impl AgentQuirkProfile {
             session_resume_timeout_secs: 45,
             keepalive_interval_secs: 30,
             max_agent_busy_retries: 3,
-            known_vendor_prefixes: vec!["_vendor_grok".to_string()],
+            known_vendor_prefixes: vec!["_vendor_grok".to_string(), "_x.ai/".to_string()],
         }
     }
 
