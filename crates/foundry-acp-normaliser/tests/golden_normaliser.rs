@@ -2175,3 +2175,52 @@ fn r6_blocking_1_and_2_authorization_comma_params_doubly_escaped_and_non_eq_quot
     let stderr = drain.bounded_stderr.expect("bounded stderr present");
     assert!(!stderr.contains("S3CRETX"), "stderr leaked: {stderr:?}");
 }
+
+#[test]
+fn r7_blocking_1_to_3_doubly_escaped_keys_non_auth_escaped_params_and_rfc7616() {
+    let cases = [
+        // R7-1: doubly-escaped JSON key & value
+        r#"ERROR body="{\"b\":\"{\\\"password\\\":\\\"S3CRETX\\\"}\"}""#,
+        r#"ERROR body="{\"b\":\"{\\\"api key\\\":\\\"S3CRETX\\\"}\"}""#,
+        // R7-2: escaped param quotes on sensitive keys other than Authorization
+        r#"x-api-key: Digest a=\\\"u\\\", response=\\\"S3CRETX\\\""#,
+        r#"x-api-key: AWS4-HMAC-SHA256 Credential=\"a\", Signature=\"S3CRETX\""#,
+        r#"api_key: ApiKey id=\\\"u\\\", sig=\\\"S3CRETX\\\""#,
+        // R7-3: RFC 7616 ext-value username*=UTF-8''J
+        r#"Authorization: Digest username*=UTF-8''J, realm="r", response="S3CRETX""#,
+        r#"Authorization: Digest username*=UTF-8'en'J, realm="r", response="S3CRETX""#,
+        r#"x-api-key: Digest username*=UTF-8''J, realm="r", response="S3CRETX""#,
+    ];
+
+    for input in cases {
+        let out = foundry_acp_normaliser::redact_secrets(input);
+        assert!(
+            !out.contains("S3CRETX"),
+            "R7 secret leaked for input {input:?} -> {out:?}"
+        );
+        assert!(
+            out.contains("[REDACTED]"),
+            "R7 expected [REDACTED] for input {input:?} -> {out:?}"
+        );
+    }
+
+    // Ensure enclosing JSON/Python dicts do not over-redact adjacent non-sensitive fields
+    let json_dict = r#"{"Authorization": "Digest username*=UTF-8''J, realm=\"r\", response=\"S3CRETX\"", "status": 200}"#;
+    let out_json = foundry_acp_normaliser::redact_secrets(json_dict);
+    assert!(
+        !out_json.contains("S3CRETX"),
+        "leaked in json_dict: {out_json:?}"
+    );
+    assert!(
+        out_json.contains("\"status\":200") || out_json.contains("\"status\": 200"),
+        "over-redacted non-sensitive field: {out_json:?}"
+    );
+
+    let py_dict = r#"{'Authorization': 'Digest username*=UTF-8\'\'J, realm="r", response="S3CRETX"', 'status': 200}"#;
+    let out_py = foundry_acp_normaliser::redact_secrets(py_dict);
+    assert!(!out_py.contains("S3CRETX"), "leaked in py_dict: {out_py:?}");
+    assert!(
+        out_py.contains("'status': 200"),
+        "over-redacted non-sensitive field: {out_py:?}"
+    );
+}
