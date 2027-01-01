@@ -710,11 +710,12 @@ struct CoordinatorState {
     messages: HashMap<String, MessageDeliveryEnvelopeV1>,
     queue: VecDeque<String>,
     /// Client message IDs currently in `queue` forming the steer-ordering
-    /// barrier: steers requeued from an earlier run's unconsumed `steering`
-    /// state, plus any later messages queued while the barrier is non-empty
-    /// (including between runs or while the steering window is closed). While
-    /// non-empty, newly arriving steers queue behind them instead of
-    /// overtaking them until all barrier entries leave the queue.
+    /// barrier: any `queued` message on the thread (including steers requeued
+    /// from an earlier run's unconsumed `steering` state, messages queued
+    /// between runs or while the steering window is closed, and later steers
+    /// held behind them). While any queued message remains in the queue or
+    /// barrier, newly arriving steers queue behind it instead of overtaking it
+    /// until the queue drains.
     steer_barrier: HashSet<String>,
 }
 
@@ -1210,13 +1211,13 @@ impl ThreadDeliveryCoordinator {
     /// Server acknowledgement under the single-owner steering-window lock.
     ///
     /// - If the target run (or active run) is active and inside its steering
-    ///   window AND no requeued or held steers remain in the FIFO queue
-    ///   barrier, allocates the next monotonic `sequenceOrdinal` and
+    ///   window AND no earlier `queued` message remains in the FIFO queue or
+    ///   steer barrier, allocates the next monotonic `sequenceOrdinal` and
     ///   transitions the message to `steering`.
     /// - Otherwise, appends the message to the FIFO queue lane (`queued` with
-    ///   1-based `queuePosition`). If the barrier is non-empty when the message
-    ///   arrives (even between runs or while the steering window is closed), it
-    ///   joins the barrier until drained so later steers cannot overtake it.
+    ///   1-based `queuePosition`) and records it in the barrier so later steers
+    ///   cannot overtake it until the queue drains (even if it arrived between
+    ///   runs or while the steering window was closed).
     /// - Idempotent: if the message is already `queued`, `steering`, or
     ///   `committed`, returns its current snapshot with `None`.
     pub fn acknowledge(
@@ -1263,7 +1264,8 @@ impl ThreadDeliveryCoordinator {
             DeliveryState::Sending => {}
         }
 
-        let updated = if st.steer_barrier.is_empty()
+        let updated = if st.queue.is_empty()
+            && st.steer_barrier.is_empty()
             && let Some(run_id) = st.can_steer_into(preferred_run_id)
         {
             let ordinal = st.alloc_ordinal()?;
@@ -1280,9 +1282,7 @@ impl ThreadDeliveryCoordinator {
                 consumed_by_model_step: None,
             }
         } else {
-            if !st.steer_barrier.is_empty() {
-                st.steer_barrier.insert(client_message_id.to_string());
-            }
+            st.steer_barrier.insert(client_message_id.to_string());
             st.queue.push_back(client_message_id.to_string());
             let queue_pos = st.queue.len() as u64;
             MessageDeliveryEnvelopeV1 {

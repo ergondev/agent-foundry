@@ -166,58 +166,67 @@ fn coordinator_handles_idempotency_queue_and_run_completion() {
     let (q2, _) = coord.acknowledge("c2", "m2", None, ts).expect("ack c2");
     assert_eq!(q2.queue_position, Some(2));
 
-    // Begin run -> steer c3 directly and promote c1 from queue.
+    // Begin run -> c3 must queue behind already-queued c1 and c2 (FIFO barrier).
     coord.begin_run("run_1").expect("begin run_1");
     coord.submit_local("c3", ts).expect("submit c3");
     let (st3, est3) = coord
         .acknowledge("c3", "m3", Some("run_1"), ts)
-        .expect("steer c3");
-    assert_eq!(st3.delivery_state, DeliveryState::Steering);
-    assert_eq!(st3.bound_run_id.as_deref(), Some("run_1"));
-    assert_eq!(st3.sequence_ordinal, Some(0));
+        .expect("queue c3 behind c1/c2");
+    assert_eq!(st3.delivery_state, DeliveryState::Queued);
+    assert_eq!(st3.bound_run_id, None);
+    assert_eq!(st3.sequence_ordinal, None);
+    assert_eq!(st3.queue_position, Some(3));
     validate_transition_event(&est3.expect("event")).expect("valid event");
 
+    // Promote c1 first (ordinal 0); c2 shifts to 1, c3 shifts to 2.
     let prom_evt = coord
         .promote_queued_to_steering("c1", "run_1", ts)
         .expect("promote c1");
     validate_transition_event(&prom_evt).expect("valid promote event");
-    assert_eq!(prom_evt.envelope.sequence_ordinal, Some(1));
-    // c2 shifted to queuePosition 1.
+    assert_eq!(prom_evt.envelope.sequence_ordinal, Some(0));
     assert_eq!(coord.get_envelope("c2").unwrap().queue_position, Some(1));
+    assert_eq!(coord.get_envelope("c3").unwrap().queue_position, Some(2));
 
-    // Mark both steering messages as actually consumed by model steps before completing run_1.
+    // Promote c2 (ordinal 1) and c3 (ordinal 2) in FIFO order.
+    let prom_c2 = coord
+        .promote_queued_to_steering("c2", "run_1", ts)
+        .expect("promote c2");
+    assert_eq!(prom_c2.envelope.sequence_ordinal, Some(1));
+    let prom_c3 = coord
+        .promote_queued_to_steering("c3", "run_1", ts)
+        .expect("promote c3");
+    assert_eq!(prom_c3.envelope.sequence_ordinal, Some(2));
+
+    // Mark c1 and c3 consumed; c2 stays unconsumed so it requeues on completion.
     coord
-        .mark_consumed_by_model_step("c3", "run_1", "step_1", ts)
-        .expect("consume c3");
-    coord
-        .mark_consumed_by_model_step("c1", "run_1", "step_2", ts)
+        .mark_consumed_by_model_step("c1", "run_1", "step_1", ts)
         .expect("consume c1");
+    coord
+        .mark_consumed_by_model_step("c3", "run_1", "step_2", ts)
+        .expect("consume c3");
 
-    // Completing the run commits both steering messages preserving exact ordinals.
-    let committed = coord.complete_run("run_1", ts).expect("complete run_1");
-    assert_eq!(committed.len(), 2);
-    assert_eq!(committed[0].client_message_id, "c3");
+    // Completing the run commits c1 and c3 preserving exact ordinals, and requeues c2.
+    let done = coord.complete_run("run_1", ts).expect("complete run_1");
+    assert_eq!(done.len(), 3);
+    assert_eq!(done[0].client_message_id, "c1");
+    assert_eq!(done[0].envelope.delivery_state, DeliveryState::Committed);
+    assert_eq!(done[0].envelope.sequence_ordinal, Some(0));
     assert_eq!(
-        committed[0].envelope.delivery_state,
-        DeliveryState::Committed
-    );
-    assert_eq!(committed[0].envelope.sequence_ordinal, Some(0));
-    assert_eq!(
-        committed[0].envelope.consumed_by_model_step.as_deref(),
+        done[0].envelope.consumed_by_model_step.as_deref(),
         Some("step_1")
     );
-    assert_eq!(committed[1].client_message_id, "c1");
+    assert_eq!(done[1].client_message_id, "c3");
+    assert_eq!(done[1].envelope.delivery_state, DeliveryState::Committed);
+    assert_eq!(done[1].envelope.sequence_ordinal, Some(2));
     assert_eq!(
-        committed[1].envelope.delivery_state,
-        DeliveryState::Committed
-    );
-    assert_eq!(committed[1].envelope.sequence_ordinal, Some(1));
-    assert_eq!(
-        committed[1].envelope.consumed_by_model_step.as_deref(),
+        done[1].envelope.consumed_by_model_step.as_deref(),
         Some("step_2")
     );
+    assert_eq!(done[2].client_message_id, "c2");
+    assert_eq!(done[2].envelope.delivery_state, DeliveryState::Queued);
+    assert_eq!(done[2].envelope.queue_position, Some(1));
 
-    // Subsequent ack after completion must queue, never bind to closed run.
+    // Subsequent ack after completion must queue behind requeued c2, never bind to closed run.
     coord.submit_local("c4", ts).expect("submit c4");
     let (q4, _) = coord
         .acknowledge("c4", "m4", Some("run_1"), ts)
@@ -620,6 +629,10 @@ fn mark_consumed_by_model_step_guards_and_idempotency() {
         coord.mark_consumed_by_model_step("c_queued", "run_1", "step_1", ts),
         Err(CoordinatorError::ForbiddenTransition { .. })
     ));
+    // Clear c_queued so direct steering on c_steer is not held behind the FIFO queue.
+    coord
+        .fail_message("c_queued", "cleared before steering test", ts)
+        .expect("fail c_queued");
 
     // failed state rejected.
     coord.submit_local("c_failed", ts).expect("submit");
@@ -697,12 +710,24 @@ fn commit_message_enforces_watermark_and_run_binding() {
         Err(CoordinatorError::UnconsumedSteerCannotCommit { .. })
     ));
 
-    // Steering without watermark or with mismatched run_id cannot be committed.
+    // Commit queued c_send with explicit step watermark first so the queue is clear
+    // before testing direct steering guards on c_steer.
     coord.begin_run("run_1").expect("begin");
+    let q_evt = coord
+        .commit_message_with_step("c_send", None, "run_1", "step_10", ts)
+        .expect("commit queued with step");
+    validate_transition_event(&q_evt).expect("valid queued commit event");
+    assert_eq!(
+        q_evt.envelope.consumed_by_model_step.as_deref(),
+        Some("step_10")
+    );
+
+    // Steering without watermark or with mismatched run_id cannot be committed.
     coord.submit_local("c_steer", ts).expect("submit");
-    coord
+    let (st_env, _) = coord
         .acknowledge("c_steer", "m_steer", Some("run_1"), ts)
         .expect("steer");
+    assert_eq!(st_env.delivery_state, DeliveryState::Steering);
     assert!(matches!(
         coord.commit_message("c_steer", None, "run_other", ts),
         Err(CoordinatorError::RunNotActive { .. })
@@ -726,15 +751,7 @@ fn commit_message_enforces_watermark_and_run_binding() {
         Some("step_9")
     );
 
-    // commit_message_with_step succeeds for queued and sending with explicit step watermark.
-    let q_evt = coord
-        .commit_message_with_step("c_send", None, "run_1", "step_10", ts)
-        .expect("commit queued with step");
-    validate_transition_event(&q_evt).expect("valid queued commit event");
-    assert_eq!(
-        q_evt.envelope.consumed_by_model_step.as_deref(),
-        Some("step_10")
-    );
+    // commit_message_with_step succeeds for sending with explicit step watermark.
     coord.submit_local("c_direct", ts).expect("submit direct");
     let s_evt = coord
         .commit_message_with_step("c_direct", Some("m_direct"), "run_1", "step_11", ts)
@@ -1274,7 +1291,7 @@ fn promote_queued_to_steering_enforces_fifo_order() {
         vec!["q1", "q2"]
     );
 
-    // Promoting q1 then q2 succeeds in strict FIFO order.
+    // Promoting q1 then q2 yields strict FIFO order ["q1", "q2"].
     coord
         .promote_queued_to_steering("q1", "r1", ts)
         .expect("promote q1");
@@ -1288,5 +1305,155 @@ fn promote_queued_to_steering_enforces_fifo_order() {
             .map(|e| e.client_message_id.as_str())
             .collect::<Vec<_>>(),
         vec!["q1", "q2"]
+    );
+}
+
+#[test]
+fn steer_cannot_overtake_message_queued_while_barrier_was_empty() {
+    let ts = "2027-01-01T12:23:00Z";
+
+    // Case A: M1 queued between runs while steer_barrier is empty; then r1 begins
+    // with steering window open and M2 arrives as a steer for r1.
+    let c_between = ThreadDeliveryCoordinator::new("thr_b2_between_runs");
+    c_between.submit_local("m1", ts).expect("submit m1");
+    let (m1_env, _) = c_between
+        .acknowledge("m1", "msg_1", None, ts)
+        .expect("ack m1");
+    assert_eq!(m1_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(m1_env.queue_position, Some(1));
+
+    c_between.begin_run("r1").expect("begin r1");
+    c_between.submit_local("m2", ts).expect("submit m2");
+    let (m2_env, _) = c_between
+        .acknowledge("m2", "msg_2", Some("r1"), ts)
+        .expect("ack m2");
+    assert_eq!(m2_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(m2_env.queue_position, Some(2));
+    assert_eq!(
+        c_between
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+
+    // Promote m1 then m2 -> strict FIFO transcript order ["m1", "m2"].
+    c_between
+        .promote_queued_to_steering("m1", "r1", ts)
+        .expect("promote m1");
+    c_between
+        .promote_queued_to_steering("m2", "r1", ts)
+        .expect("promote m2");
+    c_between
+        .mark_consumed_by_model_step("m1", "r1", "step_1", ts)
+        .expect("consume m1");
+    c_between
+        .mark_consumed_by_model_step("m2", "r1", "step_2", ts)
+        .expect("consume m2");
+    c_between.complete_run("r1", ts).expect("complete r1");
+    assert_eq!(
+        c_between
+            .transcript_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+
+    // Once queue and barrier are fully drained, direct steering resumes.
+    c_between.begin_run("r2").expect("begin r2");
+    c_between.submit_local("m3", ts).expect("submit m3");
+    let (m3_env, _) = c_between
+        .acknowledge("m3", "msg_3", Some("r2"), ts)
+        .expect("ack m3");
+    assert_eq!(m3_env.delivery_state, DeliveryState::Steering);
+
+    // Case B: M1 queued while r1 steering window is closed and steer_barrier is empty;
+    // then r1 completes, r2 starts with steering window open, and M2 arrives as a steer.
+    let c_closed = ThreadDeliveryCoordinator::new("thr_b2_closed_window");
+    c_closed.begin_run("r1").expect("begin r1");
+    c_closed
+        .close_steering_window("r1")
+        .expect("close r1 window");
+    c_closed.submit_local("m1", ts).expect("submit m1");
+    let (m1_c, _) = c_closed
+        .acknowledge("m1", "msg_1", Some("r1"), ts)
+        .expect("ack m1");
+    assert_eq!(m1_c.delivery_state, DeliveryState::Queued);
+    assert_eq!(m1_c.queue_position, Some(1));
+    c_closed.complete_run("r1", ts).expect("complete r1");
+
+    // Even if caller uses begin_run instead of begin_run_with_next_follow_up,
+    // m2 MUST NOT overtake m1.
+    c_closed.begin_run("r2").expect("begin r2");
+    c_closed.submit_local("m2", ts).expect("submit m2");
+    let (m2_c, _) = c_closed
+        .acknowledge("m2", "msg_2", Some("r2"), ts)
+        .expect("ack m2");
+    assert_eq!(m2_c.delivery_state, DeliveryState::Queued);
+    assert_eq!(m2_c.queue_position, Some(2));
+    assert_eq!(c_closed.next_follow_up().unwrap().client_message_id, "m1");
+
+    // fail_run and cancel_run keep m1 ahead of m2 in strict FIFO order.
+    c_closed
+        .fail_run("r2", "provider error", ts)
+        .expect("fail r2");
+    let prom_m1 = c_closed
+        .begin_run_with_next_follow_up("r3", ts)
+        .expect("begin r3")
+        .expect("promote m1");
+    assert_eq!(prom_m1.client_message_id, "m1");
+    assert_eq!(
+        c_closed
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m2"]
+    );
+    c_closed
+        .cancel_run("r3", "user cancelled", ts)
+        .expect("cancel r3");
+    assert_eq!(
+        c_closed
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+
+    // Case C: begin_run_with_next_follow_up promotes m1; m2 still queues behind any
+    // remaining queued message m1_b that was queued while barrier was empty.
+    let c_atomic = ThreadDeliveryCoordinator::new("thr_b2_atomic_followup");
+    c_atomic.submit_local("m1_a", ts).expect("submit m1_a");
+    c_atomic
+        .acknowledge("m1_a", "msg_1a", None, ts)
+        .expect("ack m1_a");
+    c_atomic.submit_local("m1_b", ts).expect("submit m1_b");
+    c_atomic
+        .acknowledge("m1_b", "msg_1b", None, ts)
+        .expect("ack m1_b");
+
+    let p_a = c_atomic
+        .begin_run_with_next_follow_up("r1", ts)
+        .expect("begin r1")
+        .expect("promote m1_a");
+    assert_eq!(p_a.client_message_id, "m1_a");
+
+    c_atomic.submit_local("m2", ts).expect("submit m2");
+    let (m2_a, _) = c_atomic
+        .acknowledge("m2", "msg_2", Some("r1"), ts)
+        .expect("ack m2");
+    assert_eq!(m2_a.delivery_state, DeliveryState::Queued);
+    assert_eq!(m2_a.queue_position, Some(2));
+    assert_eq!(
+        c_atomic
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1_b", "m2"]
     );
 }
