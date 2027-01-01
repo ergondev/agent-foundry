@@ -1,0 +1,603 @@
+//! T3 Code `binaryPath` provider shim.
+//!
+//! T3 Code invokes a configured provider `binaryPath` (for example
+//! `/usr/local/bin/t3-providers/claude`, `codex`, `gemini`, or `agy`) as if it were
+//! the local provider CLI. This module translates that process invocation into
+//! a hardened, ephemeral Kubernetes Pod session via [`KubernetesPodBackend`],
+//! streaming stdin/stdout/stderr over Kubernetes `v5.channel.k8s.io`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use foundry_session::{
+    GatewayConfigV1, ResourceBudgetV1, RuntimeBackendKind, RuntimeBackendTargetV1, SCHEMA_VERSION,
+    SessionLaunchSpecV1,
+};
+use sha2::{Digest, Sha256};
+
+use crate::backend::KubernetesPodBackend;
+use crate::config::K8sRuntimeConfig;
+use crate::k8s_client::K8sTransport;
+use crate::pod_spec::ExecInvocation;
+use crate::scrub::{classify_provider_env, extract_secret_config_args};
+
+/// Supported provider binaries that can be fronted by `foundry-t3-shim`.
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "agy",
+    "antigravity",
+    "opencode",
+    "cursor",
+    "cursor-agent",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ShimError {
+    #[error("unsupported provider `{provider}` (supported: {supported})")]
+    UnsupportedProvider { provider: String, supported: String },
+    #[error("argument scrubbing rejected invocation: {0}")]
+    ScrubRejected(String),
+    #[error("working directory `{cwd}` is outside FOUNDRY_WORKSPACE_HOST_ROOT `{root}`")]
+    WorkspaceOutsideRoot { cwd: String, root: String },
+    #[error("session error: {0}")]
+    Session(#[from] foundry_session::SessionError),
+}
+
+/// Result of inspecting a T3 `binaryPath` invocation before launching a Pod.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShimAction {
+    /// Fast-path response for non-session version/help probes so T3 provider
+    /// discovery does not spawn ephemeral Kubernetes Pods.
+    ProbeResponse { exit_code: i32, stdout: String },
+    /// Full interactive Pod session launch.
+    LaunchPod {
+        provider: String,
+        spec: Box<SessionLaunchSpecV1>,
+        invocation: ExecInvocation,
+    },
+}
+
+/// Resolve the logical provider name from `FOUNDRY_SHIM_PROVIDER` or `argv[0]`.
+pub fn resolve_provider(argv0: &str, env: &BTreeMap<String, String>) -> Result<String, ShimError> {
+    let raw = env
+        .get("FOUNDRY_SHIM_PROVIDER")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            Path::new(argv0)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        });
+
+    let lower = raw.to_ascii_lowercase();
+    if SUPPORTED_PROVIDERS.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(ShimError::UnsupportedProvider {
+            provider: raw,
+            supported: SUPPORTED_PROVIDERS.join(", "),
+        })
+    }
+}
+
+/// Map a logical provider name to the container binary inside the agent image.
+pub fn provider_container_binary(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "claude",
+        "codex" => "codex",
+        "gemini" => "gemini",
+        "agy" | "antigravity" => "agy",
+        "opencode" => "opencode",
+        "cursor" | "cursor-agent" => "cursor-agent",
+        _ => "claude",
+    }
+}
+
+/// Map a logical provider name to the canonical `GatewayConfigV1.provider` value.
+fn canonical_gateway_provider(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "claude",
+        "codex" => "codex",
+        "gemini" | "agy" | "antigravity" => "gemini",
+        "opencode" => "opencode",
+        "cursor" | "cursor-agent" => "cursor",
+        _ => "claude",
+    }
+}
+
+/// Detect lightweight CLI capability probes (`--version`, `-V`, `-v`, `--help`)
+/// unless `FOUNDRY_SHIM_PROBE_MODE=pod` forces remote execution.
+fn maybe_probe_response(
+    provider: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<ShimAction> {
+    if env
+        .get("FOUNDRY_SHIM_PROBE_MODE")
+        .map(|s| s.eq_ignore_ascii_case("pod"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "--version" | "-V" | "-v" | "version" => {
+                let version = env
+                    .get("FOUNDRY_SHIM_SYNTHETIC_VERSION")
+                    .cloned()
+                    .unwrap_or_else(|| format!("{provider} 2.0.0 (foundry-t3-shim)"));
+                return Some(ShimAction::ProbeResponse {
+                    exit_code: 0,
+                    stdout: format!("{version}\n"),
+                });
+            }
+            "--help" | "-h" => {
+                return Some(ShimAction::ProbeResponse {
+                    exit_code: 0,
+                    stdout: format!(
+                        "foundry-t3-shim ({provider}): launches an isolated Kubernetes Pod session\n"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Derives a safe relative workspace path from `FOUNDRY_WORKSPACE_SUBPATH` or by
+/// stripping `cfg.workspace_host_root` from the current working directory.
+///
+/// Fails closed if `FOUNDRY_WORKSPACE_HOST_ROOT` is configured and `cwd` is missing,
+/// escapes `host_root`, or points at `host_root` itself.
+fn derive_workspace_rel_path(
+    cfg: &K8sRuntimeConfig,
+    cwd: Option<&Path>,
+) -> Result<Option<String>, ShimError> {
+    if let Some(ref sub) = cfg.workspace_subpath {
+        let Some(clean) = validate_rel_subpath(sub) else {
+            return Err(ShimError::WorkspaceOutsideRoot {
+                cwd: sub.clone(),
+                root: cfg
+                    .workspace_host_root
+                    .clone()
+                    .unwrap_or_else(|| "<workspace_subpath>".to_string()),
+            });
+        };
+        return Ok(Some(clean));
+    }
+
+    let Some(host_root) = cfg.workspace_host_root.as_deref() else {
+        return Ok(None);
+    };
+
+    let Some(cwd_path) = cwd else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: "<unknown>".to_string(),
+            root: host_root.to_string(),
+        });
+    };
+
+    let Ok(rel) = cwd_path.strip_prefix(Path::new(host_root)) else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: cwd_path.display().to_string(),
+            root: host_root.to_string(),
+        });
+    };
+
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let Some(clean) = validate_rel_subpath(&rel_str) else {
+        return Err(ShimError::WorkspaceOutsideRoot {
+            cwd: cwd_path.display().to_string(),
+            root: host_root.to_string(),
+        });
+    };
+    Ok(Some(clean))
+}
+
+fn validate_rel_subpath(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Build the [`ShimAction`] from a T3 provider invocation (`argv0`, `args`, `env`).
+pub fn plan_shim_invocation(
+    argv0: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cfg: &K8sRuntimeConfig,
+) -> Result<ShimAction, ShimError> {
+    let cwd = std::env::current_dir().ok();
+    plan_shim_invocation_with_cwd(argv0, args, env, cfg, cwd.as_deref())
+}
+
+/// Same as [`plan_shim_invocation`] with an explicit working directory for deterministic tests.
+pub fn plan_shim_invocation_with_cwd(
+    argv0: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cfg: &K8sRuntimeConfig,
+    cwd: Option<&Path>,
+) -> Result<ShimAction, ShimError> {
+    let provider = resolve_provider(argv0, env)?;
+
+    if let Some(probe) = maybe_probe_response(&provider, args, env) {
+        return Ok(probe);
+    }
+
+    let (scrubbed_args, secret_files) =
+        extract_secret_config_args(args).map_err(ShimError::ScrubRejected)?;
+    let (plain_env, secret_env) = classify_provider_env(&provider, env, &cfg.forward_env_allowlist);
+
+    // Derive deterministic or unique session identifiers from T3 Code env vars (`T3CODE_*` first).
+    let thread_id = env
+        .get("T3CODE_THREAD_ID")
+        .or_else(|| env.get("T3_THREAD_ID"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("thread-{provider}"));
+    let run_id = env
+        .get("T3CODE_RUN_ID")
+        .or_else(|| env.get("T3_RUN_ID"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("run-{}-{nanos}", std::process::id())
+        });
+    let session_id = env
+        .get("FOUNDRY_SESSION_ID")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut h = Sha256::new();
+            h.update(provider.as_bytes());
+            h.update(b":");
+            h.update(thread_id.as_bytes());
+            h.update(b":");
+            h.update(run_id.as_bytes());
+            let hex = format!("{:x}", h.finalize());
+            format!("sess-{}-{}", provider, &hex[..16])
+        });
+
+    let image_ref = cfg
+        .default_agent_image
+        .clone()
+        .or_else(|| {
+            env.get("FOUNDRY_AGENT_IMAGE")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
+        .ok_or_else(|| {
+            ShimError::Session(foundry_session::SessionError::Invalid(
+                foundry_session::ValidationError {
+                    violations: vec![
+                        "FOUNDRY_AGENT_IMAGE or default_agent_image must be set".to_string(),
+                    ],
+                },
+            ))
+        })?;
+
+    let model = env
+        .get("T3CODE_MODEL")
+        .or_else(|| env.get("FOUNDRY_MODEL"))
+        .or_else(|| env.get("T3_MODEL"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("{provider}-default"));
+
+    let auth_ref = env
+        .get("FOUNDRY_GATEWAY_AUTH_REF")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "secret://foundry-session/gateway-token".to_string());
+
+    let endpoint_ref = env
+        .get("FOUNDRY_GATEWAY_ENDPOINT_REF")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+
+    let cpu_mc = u64::from(
+        parse_env_u32(env, "FOUNDRY_MAX_CPU_MILLICORES").unwrap_or(cfg.default_cpu_millicores),
+    );
+    let mem_mib =
+        u64::from(parse_env_u32(env, "FOUNDRY_MAX_MEMORY_MIB").unwrap_or(cfg.default_memory_mib));
+    let disk_mib =
+        u64::from(parse_env_u32(env, "FOUNDRY_MAX_DISK_MIB").unwrap_or(cfg.default_disk_mib));
+    let timeout_secs = u64::from(
+        parse_env_u32(env, "FOUNDRY_TIMEOUT_SECONDS").unwrap_or(cfg.default_timeout_secs),
+    );
+
+    let role = env
+        .get("FOUNDRY_ROLE")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "worker".to_string());
+
+    let workspace_rel_path = derive_workspace_rel_path(cfg, cwd)?;
+
+    let spec = SessionLaunchSpecV1 {
+        schema_version: SCHEMA_VERSION.to_string(),
+        session_id,
+        thread_id,
+        run_id,
+        role,
+        delegated: env
+            .get("FOUNDRY_DELEGATED")
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        backend: RuntimeBackendTargetV1 {
+            kind: RuntimeBackendKind::KubernetesPod,
+            target_ref: Some(cfg.namespace.clone()),
+            image_ref: Some(image_ref),
+            workspace_rel_path,
+            annotations: None,
+        },
+        resources: ResourceBudgetV1 {
+            cpu_millicores_request: Some(cpu_mc.clamp(50, 250)),
+            cpu_millicores_limit: Some(cpu_mc),
+            memory_bytes_request: Some(mem_mib.clamp(64, 256) * 1024 * 1024),
+            memory_bytes_limit: Some(mem_mib * 1024 * 1024),
+            disk_bytes_request: None,
+            disk_bytes_limit: Some(disk_mib * 1024 * 1024),
+            timeout_seconds: timeout_secs.max(10),
+            max_processes: None,
+        },
+        gateway: GatewayConfigV1 {
+            provider: canonical_gateway_provider(&provider).to_string(),
+            model,
+            auth_ref,
+            endpoint_ref,
+        },
+        toolset: None,
+        guard: None,
+        compaction: None,
+        stop_hook: None,
+        delivery: None,
+        dots: None,
+        pinned_skills: None,
+        secret_refs: None,
+        created_at: None,
+    };
+
+    // Always resolve the container binary deterministically from the allowlisted provider.
+    let container_bin = provider_container_binary(&provider).to_string();
+
+    let invocation = ExecInvocation {
+        command: vec![container_bin],
+        args: scrubbed_args,
+        plain_env,
+        secret_env,
+        secret_files,
+        interactive_stdin: true,
+    };
+
+    Ok(ShimAction::LaunchPod {
+        provider,
+        spec: Box::new(spec),
+        invocation,
+    })
+}
+
+/// Execute a planned [`ShimAction`] using the given [`KubernetesPodBackend`].
+pub async fn execute_shim_action<T: K8sTransport>(
+    action: ShimAction,
+    backend: &KubernetesPodBackend<T>,
+) -> Result<i32, ShimError> {
+    match action {
+        ShimAction::ProbeResponse { exit_code, stdout } => {
+            print!("{stdout}");
+            Ok(exit_code)
+        }
+        ShimAction::LaunchPod {
+            spec, invocation, ..
+        } => {
+            let outcome = backend.run_interactive_session(&spec, &invocation).await?;
+            Ok(outcome.exit_code)
+        }
+    }
+}
+
+/// Convenience helper for CLI entrypoints using an injected transport.
+pub async fn run_shim_with_transport<T: K8sTransport>(
+    argv0: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cfg: K8sRuntimeConfig,
+    transport: Arc<T>,
+) -> Result<i32, ShimError> {
+    let action = plan_shim_invocation(argv0, args, env, &cfg)?;
+    if let ShimAction::ProbeResponse { exit_code, stdout } = action {
+        print!("{stdout}");
+        return Ok(exit_code);
+    }
+    let backend = KubernetesPodBackend::new(cfg, transport)?;
+    execute_shim_action(action, &backend).await
+}
+
+fn parse_env_u32(env: &BTreeMap<String, String>, key: &str) -> Option<u32> {
+    env.get(key).and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s_client::MockK8sTransport;
+
+    fn test_cfg() -> K8sRuntimeConfig {
+        K8sRuntimeConfig {
+            namespace: "agent-dev".to_string(),
+            default_agent_image: Some("ghcr.io/ergondev/agent-runtime:v1".to_string()),
+            ..K8sRuntimeConfig::default()
+        }
+    }
+
+    #[test]
+    fn resolves_provider_from_argv0_or_env() {
+        let mut env = BTreeMap::new();
+        assert_eq!(
+            resolve_provider("/usr/local/bin/t3-providers/claude", &env).unwrap(),
+            "claude"
+        );
+        assert_eq!(resolve_provider("agy", &env).unwrap(), "agy");
+        assert!(resolve_provider("/usr/bin/bash", &env).is_err());
+
+        env.insert("FOUNDRY_SHIM_PROVIDER".to_string(), "codex".to_string());
+        assert_eq!(
+            resolve_provider("/usr/local/bin/foundry-t3-shim", &env).unwrap(),
+            "codex"
+        );
+    }
+
+    #[test]
+    fn version_probe_fast_paths_without_spawning_pod() {
+        let env = BTreeMap::new();
+        let action = plan_shim_invocation(
+            "/usr/local/bin/t3-providers/claude",
+            &["--version".to_string()],
+            &env,
+            &test_cfg(),
+        )
+        .unwrap();
+        match action {
+            ShimAction::ProbeResponse { exit_code, stdout } => {
+                assert_eq!(exit_code, 0);
+                assert!(stdout.contains("claude"));
+            }
+            other => panic!("expected ProbeResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_file_path_mcp_config_fail_closed() {
+        let env = BTreeMap::new();
+        let args = vec!["--mcp-config".to_string(), "/tmp/mcp.json".to_string()];
+        let err = plan_shim_invocation(
+            "/usr/local/bin/t3-providers/claude",
+            &args,
+            &env,
+            &test_cfg(),
+        )
+        .expect_err("file path mcp-config must be rejected");
+        assert!(err.to_string().contains("inline JSON"));
+    }
+
+    #[test]
+    fn derives_workspace_rel_path_and_fails_closed_outside_host_root() {
+        let mut cfg = test_cfg();
+        cfg.workspace_host_root = Some("/srv/workspaces".to_string());
+        let env = BTreeMap::new();
+
+        let action = plan_shim_invocation_with_cwd(
+            "/usr/local/bin/t3-providers/codex",
+            &["app-server".to_string()],
+            &env,
+            &cfg,
+            Some(Path::new("/srv/workspaces/org/repo-a")),
+        )
+        .expect("planned");
+        match action {
+            ShimAction::LaunchPod { spec, .. } => {
+                assert_eq!(
+                    spec.backend.workspace_rel_path.as_deref(),
+                    Some("org/repo-a")
+                );
+            }
+            other => panic!("expected LaunchPod, got {other:?}"),
+        }
+
+        // Outside host_root MUST fail closed instead of mounting the entire PVC root.
+        let err = plan_shim_invocation_with_cwd(
+            "/usr/local/bin/t3-providers/codex",
+            &["app-server".to_string()],
+            &env,
+            &cfg,
+            Some(Path::new("/etc")),
+        )
+        .expect_err("cwd outside host root must fail closed");
+        assert!(err.to_string().contains("FOUNDRY_WORKSPACE_HOST_ROOT"));
+    }
+
+    #[tokio::test]
+    async fn shim_projects_mcp_config_into_secret_and_reads_t3code_env() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "T3CODE_THREAD_ID".to_string(),
+            "thread-t3code-1".to_string(),
+        );
+        env.insert("T3CODE_RUN_ID".to_string(), "run-t3code-9".to_string());
+        env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string());
+        env.insert("OPENAI_API_KEY".to_string(), "sk-openai-other".to_string());
+        env.insert(
+            "NODE_OPTIONS".to_string(),
+            "--require=/tmp/evil.js".to_string(),
+        );
+
+        let args = vec![
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--mcp-config".to_string(),
+            r#"{"mcpServers":{"t3":{"headers":{"Authorization":"Bearer t3-live-secret"}}}}"#
+                .to_string(),
+        ];
+
+        let mock = Arc::new(MockK8sTransport::with_exit_code(0));
+        let exit = run_shim_with_transport(
+            "/usr/local/bin/t3-providers/claude",
+            &args,
+            &env,
+            test_cfg(),
+            mock.clone(),
+        )
+        .await
+        .expect("shim run");
+        assert_eq!(exit, 0);
+
+        let pods = mock.deleted_pods();
+        assert_eq!(pods.len(), 1);
+        let pod = mock.created_pod(&pods[0]).expect("pod created");
+        assert_eq!(
+            pod["metadata"]["annotations"]["agent-foundry.ergondev.io/thread-id"],
+            serde_json::json!("thread-t3code-1")
+        );
+        assert_eq!(
+            pod["metadata"]["annotations"]["agent-foundry.ergondev.io/run-id"],
+            serde_json::json!("run-t3code-9")
+        );
+
+        let pod_text = serde_json::to_string(&pod).unwrap();
+        assert!(!pod_text.contains("t3-live-secret"));
+        assert!(!pod_text.contains("sk-ant-secret"));
+        assert!(!pod_text.contains("sk-openai-other"));
+        assert!(!pod_text.contains("NODE_OPTIONS"));
+        assert!(!pod_text.contains("hostPath"));
+        assert!(pod_text.contains("/run/foundry-secrets/mcp-config-0.json"));
+
+        // Verify cross-provider secret isolation and projected MCP config file in Secret.
+        let secrets = mock.deleted_secrets();
+        assert_eq!(secrets.len(), 1);
+        let sec = mock.created_secret(&secrets[0]).expect("secret created");
+        let sec_data = sec["stringData"].as_object().unwrap();
+        assert!(sec_data.contains_key("ANTHROPIC_API_KEY"));
+        assert!(sec_data.contains_key("mcp-config-0.json"));
+        assert!(!sec_data.contains_key("OPENAI_API_KEY"));
+    }
+}

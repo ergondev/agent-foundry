@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -13,12 +15,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}-k8s-runtime
+
 jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      container: ${{ steps.filter.outputs.container }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -26,11 +33,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect Rust, schema, fixture, and CI changes
+      - name: Detect Rust, schema, fixture, container, and CI changes
         id: filter
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "container=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
@@ -38,10 +46,15 @@ jobs:
           CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}")
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^"?(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.cargo/|rust-toolchain|\.?rustfmt\.toml|\.?clippy\.toml|\.github/workflows/ci\.yml)'; then
+          if echo "$CHANGED" | grep -Eq '^"?(Cargo\.(toml|lock)|crates/|schemas/|compatibility\.json|\.cargo/|rust-toolchain|\.?rustfmt\.toml|\.?clippy\.toml|Dockerfile|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -Eq '^"?(Cargo\.(toml|lock)|crates/|Dockerfile|\.github/workflows/ci\.yml)'; then
+            echo "container=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "container=false" >> "$GITHUB_OUTPUT"
           fi
 
   validate-schemas:
@@ -106,6 +119,8 @@ jobs:
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -116,8 +131,94 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace
 
-  ci-gate:
+  container-build:
+    name: Build Container Image (PR)
     needs: [changes, validate-schemas, rust-check]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.container == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha
+
+      - name: Build container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  container-publish:
+    name: Publish Container Image
+    needs: [changes, validate-schemas, rust-check]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - name: Build and push container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+
+  ci-gate:
+    needs: [changes, validate-schemas, rust-check, container-build, container-publish]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -139,5 +240,20 @@ jobs:
           else
             echo "rust-check did not pass as required (result=${{ needs.rust-check.result }}, rust=${{ needs.changes.outputs.rust }})"
             exit 1
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ "${{ needs.container-build.result }}" = "success" ]; then
+              :
+            elif [ "${{ needs.container-build.result }}" = "skipped" ] && [ "${{ needs.changes.outputs.container }}" = "false" ]; then
+              :
+            else
+              echo "container-build did not pass as required (result=${{ needs.container-build.result }}, container=${{ needs.changes.outputs.container }})"
+              exit 1
+            fi
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            if [ "${{ needs.container-publish.result }}" != "success" ]; then
+              echo "container-publish did not pass as required (result=${{ needs.container-publish.result }})"
+              exit 1
+            fi
           fi
           echo "All CI gates passed."
