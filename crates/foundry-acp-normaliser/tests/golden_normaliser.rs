@@ -1237,9 +1237,59 @@ fn case_22_b6_provider_error_classification_probes() {
 
 #[test]
 fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
-    // ADR 4.2.6: Grok `_x.ai/session/prompt_complete` mapped as known vendor frame
+    // ADR 4.2.6: Grok `_x.ai/session/prompt_complete` mapped from real upstream shape
     let mut grok = make_normaliser("grok");
     grok.start_turn("turn-grok-1", "prompt-grok-1", 1_000);
+    let real_grok_limit = grok.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            raw_payload: r#"{"sessionId":"s1","stopReason":"rate_limit","agentResult":"You've hit your usage limit. Resets at 2027-01-01T12:00:00Z."}"#.to_string(),
+            turn_id: Some("turn-grok-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:05Z".to_string(),
+        },
+        5_000,
+    );
+    assert_eq!(real_grok_limit.event_kind, AcpEventKind::TurnLimit);
+    assert!(real_grok_limit.telemetry.is_none());
+    let limit_payload: serde_json::Value =
+        serde_json::from_str(real_grok_limit.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        limit_payload.get("resetAt").and_then(|v| v.as_str()),
+        Some("2027-01-01T12:00:00Z")
+    );
+    validate_acp_normalised_event(&real_grok_limit).unwrap();
+
+    // Negative: `{"limit":null,"usage":{...}}` must classify as ModelUsage, NOT TurnLimit
+    let null_limit = grok.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            raw_payload: r#"{"limit":null,"usage":{"inputTokens":1200,"outputTokens":300}}"#
+                .to_string(),
+            turn_id: Some("turn-grok-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:05Z".to_string(),
+        },
+        5_500,
+    );
+    assert_eq!(null_limit.event_kind, AcpEventKind::ModelUsage);
+    validate_acp_normalised_event(&null_limit).unwrap();
+
+    // Negative: `{"remaining":500,"stopReason":"end_turn"}` must classify as TurnSummary, NOT TurnLimit
+    let remaining_ok = grok.ingest_vendor_frame(
+        &RawAcpFrame {
+            method: "_x.ai/session/prompt_complete".to_string(),
+            raw_payload: r#"{"remaining":500,"stopReason":"end_turn"}"#.to_string(),
+            turn_id: Some("turn-grok-1".to_string()),
+            tool_call_id: None,
+            occurred_at: "2027-01-01T10:00:05Z".to_string(),
+        },
+        5_700,
+    );
+    assert_eq!(remaining_ok.event_kind, AcpEventKind::TurnSummary);
+    validate_acp_normalised_event(&remaining_ok).unwrap();
+
+    // Existing exhausted limit shape still maps to TurnLimit
     let limit_evt = grok.ingest_vendor_frame(
         &RawAcpFrame {
             method: "_x.ai/session/prompt_complete".to_string(),
@@ -1248,7 +1298,7 @@ fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
             tool_call_id: None,
             occurred_at: "2027-01-01T10:00:05Z".to_string(),
         },
-        5_000,
+        5_800,
     );
     assert_eq!(limit_evt.event_kind, AcpEventKind::TurnLimit);
     assert!(limit_evt.telemetry.is_none());
@@ -1273,6 +1323,7 @@ fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
         JournalConfig {
             max_records: 3,
             max_bytes: 64,
+            max_committed_prompts: 3,
         },
     );
 
@@ -1349,7 +1400,7 @@ fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
         })
     );
 
-    // 7. Explicit `no_prompt_replay` guard
+    // 7. Explicit `no_prompt_replay` guard + bounded FIFO eviction (NB 5)
     journal.guard_no_prompt_replay("prompt-abc").unwrap();
     assert!(journal.is_prompt_committed("prompt-abc"));
     assert_eq!(
@@ -1358,6 +1409,14 @@ fn case_23_b7_grok_xai_prompt_complete_and_recoverable_stdio_journal() {
             prompt_id: "prompt-abc".to_string(),
         })
     );
+    journal.guard_no_prompt_replay("prompt-2").unwrap();
+    journal.guard_no_prompt_replay("prompt-3").unwrap();
+    journal.guard_no_prompt_replay("prompt-4").unwrap();
+    assert!(
+        !journal.is_prompt_committed("prompt-abc"),
+        "oldest committed prompt must be evicted when max_committed_prompts=3 is exceeded"
+    );
+    assert!(journal.is_prompt_committed("prompt-4"));
 }
 
 #[test]
@@ -1421,4 +1480,249 @@ fn case_24_non_blocking_stderr_tail_tool_fence_respawn_signal_and_summary_redact
         "end_turn summary must redact secrets"
     );
     validate_acp_normalised_event(&summary).unwrap();
+}
+
+#[test]
+fn case_25_r3_blocking_findings_1_to_3_redaction_regressions() {
+    // Finding 1a: JSON redaction fails closed at MAX_JSON_REDACT_DEPTH (32)
+    let mut deep = r#"{"password":"DEEP_SECRET","log":"Bearer DEEP_BEARER"}"#.to_string();
+    for _ in 0..34 {
+        deep = format!("[{deep}]");
+    }
+    let deep_redacted = redact_secrets(&deep);
+    assert!(
+        !deep_redacted.contains("DEEP_SECRET"),
+        "deep JSON password leaked: {deep_redacted}"
+    );
+    assert!(
+        !deep_redacted.contains("DEEP_BEARER"),
+        "deep JSON bearer leaked: {deep_redacted}"
+    );
+    assert!(deep_redacted.contains("[REDACTED]"));
+
+    // Finding 1b: Secret-bearing JSON object keys must be redacted
+    let obj_keys =
+        redact_secrets(r#"{"sk-ant-api03-KEYSECRET":true,"Authorization: Bearer HDRKEY":1}"#);
+    assert!(
+        !obj_keys.contains("KEYSECRET"),
+        "object key secret leaked: {obj_keys}"
+    );
+    assert!(
+        !obj_keys.contains("HDRKEY"),
+        "object key bearer leaked: {obj_keys}"
+    );
+
+    // Finding 2: Key/value scanner consumes auth scheme + credential
+    for (input, secret) in [
+        ("access_token: Bearer ACT_SECRET_1", "ACT_SECRET_1"),
+        ("X-Auth-Token: Bearer XAUTH_SECRET_2", "XAUTH_SECRET_2"),
+        (r#"{"log":"token = Bearer LOG_SECRET_3"}"#, "LOG_SECRET_3"),
+        ("Authorization: ApiKey APIKEY_SECRET_4", "APIKEY_SECRET_4"),
+    ] {
+        let out = redact_secrets(input);
+        assert!(
+            !out.contains(secret),
+            "auth scheme credential '{secret}' leaked in: {out}"
+        );
+    }
+
+    // Finding 3: Escaped-quote values and Python dict form
+    let escaped_probes = [
+        (r#"PASSWORD=\"ESC_PW_1\""#, "ESC_PW_1"),
+        (r#"INFO {"cmd":"api_key=\"ESC_AK_2\" run"}"#, "ESC_AK_2"),
+        ("{'password': 'PY_DICT_PW_3'}", "PY_DICT_PW_3"),
+    ];
+    for (input, secret) in escaped_probes {
+        let out = redact_secrets(input);
+        assert!(
+            !out.contains(secret),
+            "escaped/python-dict secret '{secret}' leaked in: {out}"
+        );
+    }
+
+    // Finding 3b: >80 KiB payload with escaped quotes
+    let padding = "x".repeat(82_000);
+    let huge_escaped = format!(r#"INFO {{"pad":"{padding}","cmd":"api_key=\"HUGE_ESC_4\" run"}}"#);
+    let huge_out = redact_secrets(&huge_escaped);
+    assert!(
+        !huge_out.contains("HUGE_ESC_4"),
+        "escaped secret in >80 KiB payload leaked"
+    );
+}
+
+#[test]
+fn case_26_r3_blocking_finding_4_stderr_tail_truncation_redacts_straddling_secrets() {
+    use foundry_acp_normaliser::MAX_BOUNDED_STDERR_CHARS;
+
+    // 1. PEM private key straddling the default 64 KiB truncation boundary
+    let mut reader = StdioFrameReader::with_defaults();
+    let prefix = "noise line before pem\n".repeat(3_000); // ~66,000 bytes
+    let pem_body = "MIIEowIBAAKCAQEA0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n";
+    let pem = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{pem_body}-----END RSA PRIVATE KEY-----\nfinal error line\n"
+    );
+    let prefix_len = MAX_BOUNDED_STDERR_CHARS.saturating_sub(pem.len() - 10);
+    let padded_prefix = if prefix.len() >= prefix_len {
+        prefix[..prefix_len].to_string()
+    } else {
+        "a\n".repeat(prefix_len / 2 + 1)
+    };
+    reader.push_stderr(padded_prefix.as_bytes());
+    reader.push_stderr(pem.as_bytes());
+    let drain = reader.finish_eof();
+    assert!(drain.stderr_truncated);
+    let tail = drain.bounded_stderr.expect("tail stderr present");
+    assert!(
+        !tail.contains("MIIEowIBAAKCAQEA"),
+        "truncated PEM body leaked in stderr tail: {tail}"
+    );
+    assert!(tail.contains("final error line"));
+
+    // 2. sk-ant-... token straddling the default 64 KiB truncation boundary
+    let mut reader2 = StdioFrameReader::with_defaults();
+    let lead = "x".repeat(MAX_BOUNDED_STDERR_CHARS - 20);
+    let token_line = format!(
+        "\ntoken=sk-ant-api03-STRADDLE_SECRET_999\n{}\n",
+        "y\n".repeat(32_760)
+    );
+    reader2.push_stderr(lead.as_bytes());
+    reader2.push_stderr(token_line.as_bytes());
+    let drain2 = reader2.finish_eof();
+    assert!(drain2.stderr_truncated);
+    let tail2 = drain2.bounded_stderr.expect("tail stderr present");
+    assert!(
+        !tail2.contains("STRADDLE_SECRET_999"),
+        "truncated sk-ant token leaked in stderr tail"
+    );
+}
+
+#[test]
+fn case_27_r3_blocking_findings_5_and_7_per_turn_cancel_and_prompt_closure() {
+    let logs_429 = StubLogReader {
+        entries: vec![AgentLogEntry {
+            http_status: Some(429),
+            message: "429 too many requests".to_string(),
+            reset_at: None,
+            is_quota_exhausted: false,
+        }],
+    };
+
+    // Finding 5a: Normal steer order: start(t1) + streamed output -> cancel t1 -> start(t2)
+    // -> late empty end_turn(t1) MUST NOT emit turn.failure for t1.
+    let mut norm = make_normaliser("claude");
+    norm.start_turn("t1", "p1", 1_000);
+    norm.record_assistant_output(12, 1_500);
+    norm.mark_cancelled_or_steered();
+    norm.start_turn("t2", "p2", 2_000);
+    let late_t1 = norm.handle_end_turn("t1", None, "2027-01-01T10:00:02Z", &logs_429, 2_500);
+    assert_eq!(late_t1.event_kind, AcpEventKind::TurnDiagnostic);
+    assert!(late_t1.failure.is_none());
+    validate_acp_normalised_event(&late_t1).unwrap();
+
+    // Finding 5b: Reverse order: t1 fails with logged 429, t2 is cancelled
+    // -> t1 MUST still emit turn.failure (must NOT be hidden by t2's cancel).
+    let mut rev = make_normaliser("claude");
+    rev.start_turn("t1", "p1", 1_000);
+    rev.start_turn("t2", "p2", 2_000);
+    rev.mark_cancelled_or_steered();
+    let t1_end = rev.handle_end_turn("t1", None, "2027-01-01T10:00:03Z", &logs_429, 3_000);
+    assert_eq!(t1_end.event_kind, AcpEventKind::TurnFailure);
+    assert_eq!(
+        t1_end.failure.as_ref().unwrap().category,
+        FailureCategory::RateLimit
+    );
+    validate_acp_normalised_event(&t1_end).unwrap();
+
+    // Finding 5c: JSON-RPC -32800 on a cancelled turn emits TurnDiagnostic, not TurnFailure
+    let mut rpc = make_normaliser("codex");
+    rpc.start_turn("tc", "pc", 1_000);
+    rpc.mark_cancelled_or_steered();
+    let cancelled_rpc = rpc.promote_jsonrpc_error(
+        -32800,
+        "Request cancelled",
+        None,
+        Some("tc".to_string()),
+        "2027-01-01T10:00:04Z",
+    );
+    assert_eq!(cancelled_rpc.event_kind, AcpEventKind::TurnDiagnostic);
+    assert!(cancelled_rpc.failure.is_none());
+    validate_acp_normalised_event(&cancelled_rpc).unwrap();
+
+    // Finding 7a: handle_invalid_argument_400 returning SurfaceFailure closes prompt
+    let mut p400 = make_normaliser("antigravity");
+    p400.start_turn("t400", "p400", 1_000);
+    assert!(matches!(
+        p400.handle_invalid_argument_400("INVALID_ARGUMENT: malformed request"),
+        InvalidArgumentAction::SurfaceFailure(_)
+    ));
+    assert!(
+        p400.poll_keepalive(60_000, "2027-01-01T10:01:00Z")
+            .is_none()
+    );
+    assert!(p400.on_process_end(Some(1), None, None).is_empty());
+
+    // Finding 7b: record_late_transport_failure before delivery closes prompt
+    let mut late = make_normaliser("codex");
+    late.start_turn("tlate", "plate", 1_000);
+    let late_evt = late.record_late_transport_failure("broken pipe", "2027-01-01T10:00:02Z");
+    assert_eq!(late_evt.event_kind, AcpEventKind::TurnFailure);
+    assert_eq!(
+        late_evt.failure.as_ref().unwrap().stage,
+        FailureStage::MidStream
+    );
+    assert!(
+        late.poll_keepalive(60_000, "2027-01-01T10:01:00Z")
+            .is_none()
+    );
+    assert!(late.on_process_end(Some(1), None, None).is_empty());
+}
+
+#[test]
+fn case_28_r3_non_blocking_findings_1_to_4_regressions() {
+    // NB 1: Per-minute / retry-in wording wins over "exceeded your current quota"
+    let rpm_quota = classify_http_failure(
+        429,
+        false,
+        None,
+        "You exceeded your current quota ... 15 requests per minute. Please retry in 23s.",
+        FailureStage::MidStream,
+        true,
+    );
+    assert_eq!(rpm_quota.category, FailureCategory::RateLimit);
+    assert!(rpm_quota.retryable);
+
+    // NB 2: JSON-RPC "429 Too Many Requests" without httpStatus classifies as retryable rate_limit
+    let mut norm = make_normaliser("codex");
+    let rpc_429 = norm.promote_jsonrpc_error(
+        -32603,
+        "429 Too Many Requests",
+        None,
+        Some("t-429".to_string()),
+        "2027-01-01T10:00:00Z",
+    );
+    let fail_429 = rpc_429.failure.as_ref().unwrap();
+    assert_eq!(fail_429.category, FailureCategory::RateLimit);
+    assert!(fail_429.retryable);
+    assert_eq!(fail_429.http_status, Some(429));
+
+    // NB 3: Clean JSON preserves formatting/key order/large int, and numeric maxToken is NOT redacted
+    let clean_json = "{\n  \"z\": 9007199254740993,\n  \"maxToken\": 4096,\n  \"a\": \"ok\"\n}";
+    assert_eq!(redact_secrets(clean_json), clean_json);
+
+    // NB 4: secret_key, passphrase, xai- tokens, >64 char values, and ASIA Pacific false positive
+    let nb4 = redact_secrets(
+        "secret_key=SK_VAL_1 passphrase=PP_VAL_2 xai-XAI_VAL_3 region=ASIA Pacific key=AKIAIOSFODNN7EXAMPLE",
+    );
+    assert!(!nb4.contains("SK_VAL_1"));
+    assert!(!nb4.contains("PP_VAL_2"));
+    assert!(!nb4.contains("XAI_VAL_3"));
+    assert!(!nb4.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(
+        nb4.contains("ASIA Pacific"),
+        "ASIA Pacific must not be falsely redacted: {nb4}"
+    );
+
+    let long_key = format!("custom_{}_secret_key", "a".repeat(80));
+    let long_input = format!("{long_key}=LONG_KEY_SECRET_4");
+    assert!(!redact_secrets(&long_input).contains("LONG_KEY_SECRET_4"));
 }

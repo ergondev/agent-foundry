@@ -3,6 +3,10 @@ use std::collections::{BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Default maximum number of committed prompt IDs retained in memory by
+/// [`RecoverableStdioJournal`] for `no_prompt_replay` enforcement.
+pub const DEFAULT_MAX_COMMITTED_PROMPTS: usize = 10_000;
+
 /// Configuration for [`RecoverableStdioJournal`] retention bounds (ADR 4.2.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalConfig {
@@ -10,6 +14,9 @@ pub struct JournalConfig {
     pub max_records: usize,
     /// Maximum aggregate payload bytes retained in memory before evicting oldest.
     pub max_bytes: usize,
+    /// Maximum number of committed prompt IDs retained in memory for
+    /// `no_prompt_replay` checks before evicting oldest (FIFO).
+    pub max_committed_prompts: usize,
 }
 
 impl Default for JournalConfig {
@@ -17,6 +24,7 @@ impl Default for JournalConfig {
         Self {
             max_records: 1_024,
             max_bytes: 4 * 1024 * 1024,
+            max_committed_prompts: DEFAULT_MAX_COMMITTED_PROMPTS,
         }
     }
 }
@@ -81,6 +89,14 @@ pub enum JournalError {
 /// - bounded retention (max records and max bytes, evicting oldest)
 /// - acknowledged input cursor tracking (`ack_seq`)
 /// - explicit `no_prompt_replay` guard preventing reconnect prompt replay
+///
+/// Note on scope and durability:
+/// - Each direction (inbound vs outbound) uses its own `RecoverableStdioJournal`
+///   instance for `ack_seq` and sequence numbering.
+/// - `committed_prompts` is in-memory per journal instance and bounded by
+///   `JournalConfig::max_committed_prompts` (FIFO eviction). Callers requiring
+///   cross-restart durability must replay committed prompt IDs from persistent
+///   storage on startup.
 #[derive(Debug, Clone)]
 pub struct RecoverableStdioJournal {
     boot_id: String,
@@ -90,6 +106,7 @@ pub struct RecoverableStdioJournal {
     retained_bytes: usize,
     records: VecDeque<JournalRecord>,
     committed_prompts: BTreeSet<String>,
+    committed_prompt_order: VecDeque<String>,
 }
 
 impl RecoverableStdioJournal {
@@ -100,12 +117,14 @@ impl RecoverableStdioJournal {
             config: JournalConfig {
                 max_records: config.max_records.max(1),
                 max_bytes: config.max_bytes.max(1),
+                max_committed_prompts: config.max_committed_prompts.max(1),
             },
             next_seq: 1,
             ack_seq: 0,
             retained_bytes: 0,
             records: VecDeque::new(),
             committed_prompts: BTreeSet::new(),
+            committed_prompt_order: VecDeque::new(),
         }
     }
 
@@ -239,6 +258,9 @@ impl RecoverableStdioJournal {
 
     /// Explicit `no_prompt_replay` guard: records `prompt_id` as committed and
     /// rejects any duplicate/reconnect replay of an already-committed prompt.
+    ///
+    /// Retention is bounded by `JournalConfig::max_committed_prompts` with FIFO
+    /// eviction; this set is in-memory per journal instance.
     pub fn guard_no_prompt_replay(
         &mut self,
         prompt_id: impl Into<String>,
@@ -246,6 +268,12 @@ impl RecoverableStdioJournal {
         let prompt_id = prompt_id.into();
         if !self.committed_prompts.insert(prompt_id.clone()) {
             return Err(JournalError::PromptReplayForbidden { prompt_id });
+        }
+        self.committed_prompt_order.push_back(prompt_id);
+        while self.committed_prompt_order.len() > self.config.max_committed_prompts {
+            if let Some(evicted) = self.committed_prompt_order.pop_front() {
+                self.committed_prompts.remove(&evicted);
+            }
         }
         Ok(())
     }

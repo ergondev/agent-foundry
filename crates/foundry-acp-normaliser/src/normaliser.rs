@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -498,6 +498,8 @@ impl StdioFrameReader {
     /// Feeds a chunk of raw bytes from the harness's stderr into a bounded tail
     /// buffer, keeping the LAST `max_stderr_bytes` so late fatal markers (e.g.
     /// `SQLITE_BUSY` or `OOMKilled` after verbose output) are preserved.
+    /// When truncating, drops through the first newline `\n` (when present) so
+    /// no partial secret prefix/line is severed before redaction.
     pub fn push_stderr(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
@@ -509,6 +511,9 @@ impl StdioFrameReader {
             }
             self.stderr_buf.clear();
             self.stderr_buf.extend_from_slice(&chunk[start..]);
+            if self.stderr_truncated {
+                Self::drop_partial_leading_line(&mut self.stderr_buf);
+            }
             return;
         }
         let total = self.stderr_buf.len().saturating_add(chunk.len());
@@ -516,8 +521,17 @@ impl StdioFrameReader {
             let excess = total - self.max_stderr_bytes;
             self.stderr_buf.drain(..excess);
             self.stderr_truncated = true;
+            self.stderr_buf.extend_from_slice(chunk);
+            Self::drop_partial_leading_line(&mut self.stderr_buf);
+        } else {
+            self.stderr_buf.extend_from_slice(chunk);
         }
-        self.stderr_buf.extend_from_slice(chunk);
+    }
+
+    fn drop_partial_leading_line(buf: &mut Vec<u8>) {
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            buf.drain(..=nl);
+        }
     }
 
     /// Flushes any trailing partial stdout line (or active oversized discard)
@@ -579,6 +593,11 @@ pub struct AcpNormaliser {
     next_resume_attempt: u64,
     active_resume: Option<ResumeAttempt>,
     active_turn: Option<TurnContext>,
+    /// Bounded per-turn state map so steered/cancelled/completed turns keep
+    /// their own `cancelled_or_steered` and output counters independent of
+    /// whichever turn is currently active.
+    turns: BTreeMap<String, TurnContext>,
+    turn_order: VecDeque<String>,
     /// Persistent set of finished tool call IDs across turns so late updates
     /// can never reopen finished tool cards even after a subsequent turn starts.
     completed_tool_calls: BTreeSet<String>,
@@ -603,6 +622,8 @@ impl AcpNormaliser {
             next_resume_attempt: 1,
             active_resume: None,
             active_turn: None,
+            turns: BTreeMap::new(),
+            turn_order: VecDeque::new(),
             completed_tool_calls: BTreeSet::new(),
             turn_prompts: BTreeMap::new(),
             open_prompts: BTreeSet::new(),
@@ -677,6 +698,29 @@ impl AcpNormaliser {
         }
     }
 
+    /// Maximum number of per-turn contexts retained for late `end_turn` or
+    /// error classification after a turn is superseded.
+    const MAX_TRACKED_TURNS: usize = 256;
+
+    fn upsert_turn_context(&mut self, ctx: TurnContext) {
+        let tid = ctx.turn_id.clone();
+        if !self.turns.contains_key(&tid) {
+            self.turn_order.push_back(tid.clone());
+            while self.turn_order.len() > Self::MAX_TRACKED_TURNS {
+                if let Some(evicted) = self.turn_order.pop_front() {
+                    self.turns.remove(&evicted);
+                }
+            }
+        }
+        self.turns.insert(tid, ctx);
+    }
+
+    fn sync_active_turn_to_map(&mut self) {
+        if let Some(turn) = self.active_turn.clone() {
+            self.turns.insert(turn.turn_id.clone(), turn);
+        }
+    }
+
     /// Starts tracking a new user turn and registers its prompt ID as open.
     ///
     /// Note: completed tool-call fences are preserved across turns so late
@@ -687,14 +731,17 @@ impl AcpNormaliser {
         prompt_id: impl Into<String>,
         now_ms: u64,
     ) {
+        self.sync_active_turn_to_map();
         let turn_id = turn_id.into();
         let prompt_id = prompt_id.into();
         self.turn_prompts.insert(turn_id.clone(), prompt_id.clone());
-        self.active_turn = Some(TurnContext {
+        let ctx = TurnContext {
             turn_id,
             prompt_id: prompt_id.clone(),
             ..TurnContext::default()
-        });
+        };
+        self.upsert_turn_context(ctx.clone());
+        self.active_turn = Some(ctx);
         self.open_prompts.insert(prompt_id);
         self.last_activity_ms = now_ms;
     }
@@ -705,6 +752,8 @@ impl AcpNormaliser {
     pub fn reset_for_respawn(&mut self) {
         self.active_resume = None;
         self.active_turn = None;
+        self.turns.clear();
+        self.turn_order.clear();
         self.completed_tool_calls.clear();
         self.turn_prompts.clear();
         self.open_prompts.clear();
@@ -835,6 +884,24 @@ impl AcpNormaliser {
         match serde_json::from_str::<Value>(&frame.raw_payload) {
             Ok(parsed) if is_known_prefix => {
                 let kind = classify_known_vendor_event_kind(&frame.method, &parsed);
+                let mut event_payload = bounded_payload;
+                let mut event_truncated = truncated;
+                if is_xai_prompt_complete
+                    && kind == AcpEventKind::TurnLimit
+                    && let Some(reset_at) = extract_xai_reset_at(&parsed)
+                    && let Ok(mut redacted_val) = serde_json::from_str::<Value>(&event_payload)
+                    && let Some(obj) = redacted_val.as_object_mut()
+                {
+                    obj.entry("resetAt".to_string())
+                        .or_insert_with(|| Value::String(reset_at));
+                    if let Ok(serialised) = serde_json::to_string(&redacted_val)
+                        && serialised.len() <= MAX_BOUNDED_PAYLOAD_BYTES
+                    {
+                        event_payload = serialised;
+                    } else {
+                        event_truncated = true;
+                    }
+                }
                 if let Some(turn) = &mut self.active_turn {
                     let frame_matches_active_turn = frame
                         .turn_id
@@ -855,8 +922,8 @@ impl AcpNormaliser {
                     kind,
                     frame.turn_id.clone(),
                     &frame.occurred_at,
-                    Some(bounded_payload),
-                    truncated,
+                    Some(event_payload),
+                    event_truncated,
                     None,
                     None,
                 )
@@ -939,17 +1006,15 @@ impl AcpNormaliser {
         self.last_activity_ms = now_ms;
 
         let summary_non_empty = summary_text.is_some_and(|t| !t.trim().is_empty());
-        let prior_output_bytes = self
-            .active_turn
-            .as_ref()
-            .filter(|t| t.turn_id == turn_id)
-            .map_or(0, |t| t.emitted_output_bytes);
+        let turn_ctx = self.turn_context_for(turn_id);
+        let prior_output_bytes = turn_ctx.map_or(0, |t| t.emitted_output_bytes);
+        let is_cancelled = turn_ctx.is_some_and(|t| t.cancelled_or_steered);
         let has_assistant_output = summary_non_empty || prior_output_bytes > 0;
 
-        // ADR 4.2.3a: user-cancelled or steered empty turns get no failure notice.
-        if !has_assistant_output
-            && self.classify_zero_output_turn() == ZeroOutputClassification::CancelledOrSteered
-        {
+        // ADR 4.2.3a: user-cancelled or steered turns get no failure notice,
+        // even if a late end_turn arrives after a new turn started or after
+        // partial output had already streamed.
+        if is_cancelled && !summary_non_empty {
             self.close_prompt_for_turn(turn_id);
             return self.make_event(
                 AcpEventKind::TurnDiagnostic,
@@ -996,7 +1061,7 @@ impl AcpNormaliser {
         if !has_assistant_output {
             // ADR 4.2.3 & 4.2.3a: never turn a zero-output end_turn into silent
             // delivered success; cancelled/steered turns get no failure notice.
-            let classification = self.classify_zero_output_turn();
+            let classification = self.classify_zero_output_turn_for(turn_id);
             self.close_prompt_for_turn(turn_id);
             if classification == ZeroOutputClassification::CancelledOrSteered {
                 return self.make_event(
@@ -1094,6 +1159,25 @@ impl AcpNormaliser {
         } else if let Some(active_tid) = self.active_turn.as_ref().map(|t| t.turn_id.clone()) {
             self.close_prompt_for_turn(&active_tid);
         }
+        let target_cancelled = turn_id
+            .as_deref()
+            .and_then(|tid| self.turn_context_for(tid))
+            .or(self.active_turn.as_ref())
+            .is_some_and(|t| t.cancelled_or_steered);
+        if code == -32800 && target_cancelled {
+            return self.make_event(
+                AcpEventKind::TurnDiagnostic,
+                turn_id,
+                occurred_at,
+                Some(
+                    r#"{"reason":"request cancelled after user cancellation or steering"}"#
+                        .to_string(),
+                ),
+                false,
+                None,
+                None,
+            );
+        }
         if code == -32054 {
             let failure = FailureEnvelopeV1::new(
                 FailureOrigin::Protocol,
@@ -1169,6 +1253,20 @@ impl AcpNormaliser {
             );
             env.reset_at = reset_at;
             env
+        } else if has_ascii_word(&reason_lower, b"429") || is_rate_limit_message(&reason_lower) {
+            let (reset_at, unparseable_reset) = sanitise_reset_at(raw_reset_at);
+            let final_reason = append_reset_note(&promoted_reason, unparseable_reset.as_deref());
+            let mut env = FailureEnvelopeV1::new(
+                FailureOrigin::Provider,
+                FailureStage::MidStream,
+                FailureCategory::RateLimit,
+                true,
+                true,
+                final_reason,
+            );
+            env.http_status = has_ascii_word(&reason_lower, b"429").then_some(429);
+            env.reset_at = reset_at;
+            env
         } else if reason_lower.contains("sqlite_busy")
             || reason_lower.contains("database is locked")
         {
@@ -1202,6 +1300,27 @@ impl AcpNormaliser {
         )
     }
 
+    fn turn_context_for(&self, turn_id: &str) -> Option<&TurnContext> {
+        self.active_turn
+            .as_ref()
+            .filter(|t| t.turn_id == turn_id)
+            .or_else(|| self.turns.get(turn_id))
+    }
+
+    /// Classifies a specific turn ID that ended with zero assistant output.
+    pub fn classify_zero_output_turn_for(&self, turn_id: &str) -> ZeroOutputClassification {
+        let Some(turn) = self.turn_context_for(turn_id) else {
+            return ZeroOutputClassification::UnknownEmpty;
+        };
+        if turn.cancelled_or_steered {
+            ZeroOutputClassification::CancelledOrSteered
+        } else if turn.background_active && self.profile.can_start_own_turns {
+            ZeroOutputClassification::BackgroundBusy
+        } else {
+            ZeroOutputClassification::UnknownEmpty
+        }
+    }
+
     /// Classifies a turn that ended with zero assistant output.
     pub fn classify_zero_output_turn(&self) -> ZeroOutputClassification {
         let Some(turn) = &self.active_turn else {
@@ -1224,6 +1343,7 @@ impl AcpNormaliser {
         if let Some(turn) = &mut self.active_turn {
             turn.cancelled_or_steered = true;
         }
+        self.sync_active_turn_to_map();
         if let Some(tid) = tid {
             self.close_prompt_for_turn(&tid);
         }
@@ -1365,6 +1485,10 @@ impl AcpNormaliser {
         } else {
             FailureStage::PromptDispatch
         };
+        let active_tid = self.active_turn.as_ref().map(|t| t.turn_id.clone());
+        if let Some(tid) = active_tid {
+            self.close_prompt_for_turn(&tid);
+        }
         let mut failure = FailureEnvelopeV1::new(
             FailureOrigin::Provider,
             stage,
@@ -1437,6 +1561,9 @@ impl AcpNormaliser {
             sanitise_reason(reason, "late transport failure"),
         );
         let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
+        if let Some(tid) = turn_id.as_deref() {
+            self.close_prompt_for_turn(tid);
+        }
         self.make_event(
             AcpEventKind::TurnFailure,
             turn_id,
@@ -1539,16 +1666,11 @@ fn is_rate_limit_message(lower: &str) -> bool {
         || has_ascii_word(lower, b"tpm")
 }
 
-fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
-    // Explicit structured quota flag takes highest precedence over text heuristics.
-    if explicit_flag {
-        return true;
-    }
-    const QUOTA_TOKENS: &[&str] = &[
+fn has_explicit_period_quota_exhaustion(lower: &str) -> bool {
+    const EXPLICIT_PERIOD_TOKENS: &[&str] = &[
         "quota exhausted",
         "quota_exhausted",
         "insufficient_quota",
-        "exceeded your current quota",
         "check your plan and billing details",
         "weekly usage exhausted",
         "billing quota",
@@ -1559,7 +1681,39 @@ fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
         "credits exhausted",
         "hard limit reached",
     ];
-    QUOTA_TOKENS.iter().any(|tok| lower.contains(tok))
+    EXPLICIT_PERIOD_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+fn is_short_window_rate_limit(lower: &str) -> bool {
+    const SHORT_WINDOW_TOKENS: &[&str] = &[
+        "requests per minute",
+        "tokens per minute",
+        "requests per second",
+        "tokens per second",
+        "please retry in",
+        "retry in ",
+        "try again in ",
+    ];
+    SHORT_WINDOW_TOKENS.iter().any(|tok| lower.contains(tok))
+        || has_ascii_word(lower, b"rpm")
+        || has_ascii_word(lower, b"tpm")
+}
+
+fn is_quota_exhausted_message(lower: &str, explicit_flag: bool) -> bool {
+    // Explicit structured quota flag takes highest precedence over text heuristics.
+    if explicit_flag {
+        return true;
+    }
+    if has_explicit_period_quota_exhaustion(lower) {
+        return true;
+    }
+    if lower.contains("exceeded your current quota") {
+        // Short-window wording ("15 requests per minute. Please retry in 23s")
+        // is a retryable rate limit unless an explicit period/account quota
+        // exhaustion marker is present.
+        return !is_short_window_rate_limit(lower);
+    }
+    false
 }
 
 fn is_recoverable_mid_stream_400(reason: &str) -> bool {
@@ -1634,18 +1788,36 @@ fn extract_non_empty_summary_text(val: &Value) -> Option<&str> {
     None
 }
 
-fn has_limit_metadata(val: &Value) -> bool {
+fn extract_xai_stop_reason(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    obj.get("stopReason")
+        .or_else(|| obj.get("stop_reason"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("update").and_then(|u| {
+                u.get("stopReason")
+                    .or_else(|| u.get("stop_reason"))
+                    .and_then(Value::as_str)
+            })
+        })
+}
+
+fn has_exhausted_limit_signal(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
-    obj.contains_key("limit")
-        || obj.contains_key("limits")
-        || obj.contains_key("rateLimit")
-        || obj.contains_key("rate_limit")
-        || obj.contains_key("quota")
-        || obj.contains_key("resetAt")
-        || obj.contains_key("reset_at")
-        || obj.contains_key("remaining")
+    if let Some(stop) = extract_xai_stop_reason(val)
+        && matches!(stop, "rate_limit" | "quota_exceeded" | "usage_limit")
+    {
+        return true;
+    }
+    if let Some(limit) = obj.get("limit")
+        && let Some(limit_obj) = limit.as_object()
+        && limit_obj.get("remaining").and_then(Value::as_u64) == Some(0)
+    {
+        return true;
+    }
+    obj.get("remaining").and_then(Value::as_u64) == Some(0)
 }
 
 fn has_usage_metadata(val: &Value) -> bool {
@@ -1660,9 +1832,31 @@ fn has_usage_metadata(val: &Value) -> bool {
         || obj.contains_key("output_tokens")
 }
 
+/// Extracts an RFC 3339 or descriptive reset timestamp from a Grok
+/// `_x.ai/session/prompt_complete` `agentResult` string (e.g.
+/// `"You've hit your usage limit. Resets at 2027-01-01T12:00:00Z."`).
+pub fn extract_xai_reset_at(payload: &Value) -> Option<String> {
+    let result = payload
+        .get("agentResult")
+        .or_else(|| payload.get("update").and_then(|u| u.get("agent_result")))
+        .and_then(Value::as_str)?;
+    let lower = result.to_ascii_lowercase();
+    let idx = lower.find("resets at ")?;
+    let after = result[idx + "resets at ".len()..].trim_start();
+    let end = after
+        .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .unwrap_or(after.len());
+    let candidate = after[..end].trim_end_matches('.');
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
 fn classify_known_vendor_event_kind(method: &str, payload: &Value) -> AcpEventKind {
     if method == "_x.ai/session/prompt_complete" {
-        if has_limit_metadata(payload) {
+        if has_exhausted_limit_signal(payload) {
             return AcpEventKind::TurnLimit;
         }
         if has_usage_metadata(payload) {
