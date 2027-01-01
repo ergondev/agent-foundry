@@ -1110,3 +1110,183 @@ fn steer_barrier_clears_after_promote_fail_and_commit() {
         .expect("ack after");
     assert_eq!(env.delivery_state, DeliveryState::Steering);
 }
+
+#[test]
+fn barrier_holds_messages_arriving_between_runs_and_while_window_closed() {
+    let ts = "2027-01-01T12:20:00Z";
+
+    // Case A: message arrives between runs while barrier holds requeued steer s1.
+    let c_between = ThreadDeliveryCoordinator::new("thr_barrier_between_runs");
+    c_between.begin_run("r1").expect("begin r1");
+    c_between.submit_local("s1", ts).expect("submit s1");
+    c_between
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    c_between.complete_run("r1", ts).expect("complete r1");
+
+    // No active run: n_between must still join the steer barrier.
+    c_between
+        .submit_local("n_between", ts)
+        .expect("submit n_between");
+    let (nb_env, _) = c_between
+        .acknowledge("n_between", "m_between", None, ts)
+        .expect("ack n_between");
+    assert_eq!(nb_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(nb_env.queue_position, Some(2));
+
+    // r2 promotes s1; n_between is still queued in the barrier, so n_after must queue behind it.
+    c_between
+        .begin_run_with_next_follow_up("r2", ts)
+        .expect("begin r2")
+        .expect("promote s1");
+    c_between
+        .submit_local("n_after", ts)
+        .expect("submit n_after");
+    let (na_env, _) = c_between
+        .acknowledge("n_after", "m_after", Some("r2"), ts)
+        .expect("ack n_after");
+    assert_eq!(na_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(na_env.queue_position, Some(2));
+    assert_eq!(
+        c_between
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["n_between", "n_after"]
+    );
+
+    // Case B: message arrives while steering window is closed and barrier is non-empty.
+    let c_closed = ThreadDeliveryCoordinator::new("thr_barrier_closed_window");
+    c_closed.begin_run("r1").expect("begin r1");
+    c_closed.submit_local("s1", ts).expect("submit s1");
+    c_closed
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    c_closed.complete_run("r1", ts).expect("complete r1");
+
+    c_closed.begin_run("r2").expect("begin r2");
+    c_closed
+        .close_steering_window("r2")
+        .expect("close r2 window");
+    c_closed
+        .submit_local("n_closed", ts)
+        .expect("submit n_closed");
+    let (nc_env, _) = c_closed
+        .acknowledge("n_closed", "m_closed", Some("r2"), ts)
+        .expect("ack n_closed");
+    assert_eq!(nc_env.delivery_state, DeliveryState::Queued);
+    assert_eq!(nc_env.queue_position, Some(2));
+    c_closed.complete_run("r2", ts).expect("complete r2");
+
+    // r3 promotes s1; n_closed must still block n_after from overtaking it.
+    c_closed
+        .begin_run_with_next_follow_up("r3", ts)
+        .expect("begin r3")
+        .expect("promote s1");
+    c_closed
+        .submit_local("n_after", ts)
+        .expect("submit n_after");
+    let (na_closed, _) = c_closed
+        .acknowledge("n_after", "m_after", Some("r3"), ts)
+        .expect("ack n_after");
+    assert_eq!(na_closed.delivery_state, DeliveryState::Queued);
+    assert_eq!(na_closed.queue_position, Some(2));
+    assert_eq!(
+        c_closed
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["n_closed", "n_after"]
+    );
+}
+
+#[test]
+fn non_empty_string_matches_json_schema_bom_and_nel_parity() {
+    let ts = "2027-01-01T12:21:00Z";
+
+    // Envelope validation: BOM (\u{FEFF}) is rejected as whitespace; NEL (\u{0085}) is accepted.
+    let bom_env = MessageDeliveryEnvelopeV1 {
+        schema_version: SCHEMA_VERSION.to_string(),
+        client_message_id: "c_bom".to_string(),
+        message_id: Some("m_bom".to_string()),
+        delivery_state: DeliveryState::Steering,
+        bound_run_id: Some("r1".to_string()),
+        sequence_ordinal: Some(0),
+        queue_position: None,
+        failure_reason: None,
+        updated_at: ts.to_string(),
+        consumed_by_model_step: Some("\u{FEFF}".to_string()),
+    };
+    assert!(validate_envelope(&bom_env).is_err());
+
+    let nel_env = MessageDeliveryEnvelopeV1 {
+        consumed_by_model_step: Some("\u{0085}".to_string()),
+        ..bom_env
+    };
+    validate_envelope(&nel_env).expect("NEL should be treated as non-whitespace");
+
+    // Coordinator method validation: BOM rejected, NEL accepted for model_step_id.
+    let coord = ThreadDeliveryCoordinator::new("thr_bom_nel");
+    coord.begin_run("r1").expect("begin r1");
+    coord.submit_local("s1", ts).expect("submit s1");
+    coord
+        .acknowledge("s1", "m1", Some("r1"), ts)
+        .expect("ack s1");
+    assert!(matches!(
+        coord.mark_consumed_by_model_step("s1", "r1", "\u{FEFF}", ts),
+        Err(CoordinatorError::InvalidArgument(_))
+    ));
+    let marked = coord
+        .mark_consumed_by_model_step("s1", "r1", "\u{0085}", ts)
+        .expect("NEL model_step_id accepted");
+    assert_eq!(marked.consumed_by_model_step.as_deref(), Some("\u{0085}"));
+}
+
+#[test]
+fn promote_queued_to_steering_enforces_fifo_order() {
+    let ts = "2027-01-01T12:22:00Z";
+    let coord = ThreadDeliveryCoordinator::new("thr_promote_fifo");
+
+    coord.submit_local("q1", ts).expect("submit q1");
+    coord.acknowledge("q1", "m1", None, ts).expect("ack q1");
+    coord.submit_local("q2", ts).expect("submit q2");
+    coord.acknowledge("q2", "m2", None, ts).expect("ack q2");
+
+    coord.begin_run("r1").expect("begin r1");
+
+    // Promoting q2 past waiting q1 must fail without modifying queue state.
+    assert!(matches!(
+        coord.promote_queued_to_steering("q2", "r1", ts),
+        Err(CoordinatorError::ForbiddenTransition {
+            client_message_id,
+            from: Some(DeliveryState::Queued),
+            to: DeliveryState::Steering,
+        }) if client_message_id == "q2"
+    ));
+    assert_eq!(
+        coord
+            .queue_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q1", "q2"]
+    );
+
+    // Promoting q1 then q2 succeeds in strict FIFO order.
+    coord
+        .promote_queued_to_steering("q1", "r1", ts)
+        .expect("promote q1");
+    coord
+        .promote_queued_to_steering("q2", "r1", ts)
+        .expect("promote q2");
+    assert_eq!(
+        coord
+            .transcript_snapshot()
+            .iter()
+            .map(|e| e.client_message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q1", "q2"]
+    );
+}
